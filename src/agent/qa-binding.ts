@@ -1,0 +1,93 @@
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-system-prompt'
+import type {} from '@deepseek-ai/dsh-tools'
+import type { SourceExtractorService } from '../extract/service.ts'
+import type { KnowledgeBaseRegistry } from '../host/registry.ts'
+import type { LocalKnowledgeIndex } from '../search/local-index.ts'
+import type { KnowledgeBaseId } from '../shared/types.ts'
+import type { KbSessionStateService } from './projection.ts'
+import { createReadOnlyKbTools, type ToolImageAttachmentRef } from './tools.ts'
+
+export interface QaBindingDeps {
+  readonly registry: KnowledgeBaseRegistry
+  readonly extractor: SourceExtractorService
+  readonly searchIndex: LocalKnowledgeIndex
+  readonly sessionState: KbSessionStateService
+}
+
+/**
+ * Install main-Chat read-only Knowledge Base tools and dynamic per-session context injection.
+ * Sessions with no attached knowledge bases receive zero extra system prompt tokens.
+ * Per DSH Core Guideline P.1, single-tool parameter details live on each tool's schema description;
+ * this context section carries only attached KB inventory, cross-tool workflow, and `kb://` citation rules.
+ * @param ctx - Host Cordis context.
+ * @param deps - Host services.
+ */
+export function installMainChatQaBinding(ctx: Context, deps: QaBindingDeps): void {
+  const saveImage = async (input: { data: Uint8Array; mediaType: 'image/png'; name: string }) => {
+    const attachments = ctx.get('attachments') as { saveImage?: (arg: { data: Uint8Array; mediaType: 'image/png'; name: string }) => Promise<ToolImageAttachmentRef> } | undefined
+    if (attachments?.saveImage === undefined) return undefined
+    return await attachments.saveImage(input)
+  }
+
+  const readOnlyTools = createReadOnlyKbTools({ ...deps, saveImage })
+
+  ctx.inject(['tools'], (scope) => {
+    for (const tool of readOnlyTools) {
+      scope.effect(() => scope.tools.register(tool), `oh-my-knowledge: tool ${tool.name}`)
+    }
+  })
+
+  ctx.inject(['systemPrompt'], (scope) => {
+    scope.effect(() => scope.systemPrompt.context({
+      name: 'oh-my-knowledge:context',
+      order: 115,
+      interpolate: false,
+      text: ({ agent }) => {
+        if (agent === undefined) return ''
+        const state = deps.sessionState.stateOf(agent.session)
+
+        if (state.mode === 'kb-editor' && state.editorKbId !== null) {
+          const all = deps.registry.listSync()
+          const kb = all.find(item => item.id === state.editorKbId)
+          if (kb === undefined) return ''
+          const lines = [
+            '## Knowledge Base Editor Mode',
+            `Active knowledge base: "${kb.name}" (id: ${kb.id}, notes: ${kb.markdownCount}, read-only references: ${kb.sourceCount}).`,
+            kb.description ? `Description: ${kb.description}` : '',
+            'Read a note with `kb_read` before editing it with `kb_edit` or `kb_write`. Reference files (PDF/Word/Excel/CSV/PPT) are strictly read-only: inspect them and synthesize notes into `.md` files.',
+          ].filter(Boolean)
+
+          if (state.editorContext !== null) {
+            lines.push(
+              `Currently open in user's editor: "${state.editorContext.path}" (${state.editorContext.fileKind}).`,
+            )
+            if (state.editorContext.selection != null && state.editorContext.selection.text.trim() !== '') {
+              lines.push(
+                `User's current selection (lines ${state.editorContext.selection.startLine}–${state.editorContext.selection.endLine}):\n\`\`\`\n${state.editorContext.selection.text}\n\`\`\``,
+              )
+            }
+          }
+          return lines.join('\n')
+        }
+
+        if (state.kbIds.length === 0) return ''
+
+        const all = deps.registry.listSync()
+        const attached = all.filter(kb => state.kbIds.includes(kb.id as KnowledgeBaseId))
+        if (attached.length === 0) return ''
+
+        const listLines = attached.map(kb =>
+          `- "${kb.name}" (id: ${kb.id}, notes: ${kb.markdownCount}, references: ${kb.sourceCount})${kb.description ? `: ${kb.description}` : ''}`,
+        )
+
+        return [
+          '## Attached Knowledge Bases',
+          ...listLines,
+          'Locate relevant files with `kb_search` or `kb_list` before reading passages with `kb_read` (or `kb_render_page` when `kb_read` reports `lowTextPages`).',
+          'Cite sources with clickable links: `[Title](kb://<kbId>/<encodedPath>#L<line>)` for Markdown, `#page=<N>` for PDF/Word/PPT, `#sheet=<name>` for Excel, or `#row=<N>` for CSV/TSV.',
+        ].join('\n')
+      },
+    }), 'oh-my-knowledge: system prompt context')
+  })
+}

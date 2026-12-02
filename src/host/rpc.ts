@@ -1,0 +1,495 @@
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-client-connection'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { ZodError } from 'zod'
+import {
+  bindingsSetRequestSchema,
+  docCreateRequestSchema,
+  docDeleteRequestSchema,
+  docMkdirRequestSchema,
+  docMoveRequestSchema,
+  docReadRequestSchema,
+  docSaveRequestSchema,
+  docTreeRequestSchema,
+  editsRevertRequestSchema,
+  KB_FETCH_ROUTES,
+  KB_RPC_CHANNEL,
+  KB_RPC_METHODS,
+  kbCreateRequestSchema,
+  kbMountRequestSchema,
+  kbRemoveRequestSchema,
+  kbSessionContextRequestSchema,
+  kbSessionRequestSchema,
+  kbUpdateRequestSchema,
+  searchQueryRequestSchema,
+  searchReindexRequestSchema,
+  sourceExtractedRequestSchema,
+  sourceTablePageRequestSchema,
+  type PingResponse,
+} from '../shared/protocol.ts'
+import type { KbEditorSessionService } from '../agent/kb-session.ts'
+import type { KbSessionStateService } from '../agent/projection.ts'
+import type { SourceExtractorService } from '../extract/service.ts'
+import type { LocalKnowledgeIndex } from '../search/local-index.ts'
+import type { KnowledgeBaseId } from '../shared/types.ts'
+import type { ResolvedKnowledgeConfig } from './config.ts'
+import { httpStatusForKbError, KbError } from './errors.ts'
+import { saveMarkdownImage, serveMarkdownAsset } from './assets.ts'
+import type { KnowledgeEventBus } from './events-stream.ts'
+import {
+  createFolder,
+  createMarkdownDoc,
+  deleteEntry,
+  listKnowledgeTree,
+  moveEntry,
+  readMarkdownDoc,
+  saveMarkdownDoc,
+} from './fs-store.ts'
+import type { KnowledgeBaseRegistry } from './registry.ts'
+import { saveSourceFile, serveSourceFile } from './sources.ts'
+import type { KbUndoLog } from './undo-log.ts'
+import type { KnowledgeWatcher } from './watcher.ts'
+
+export interface HostTransportDeps {
+  readonly pluginVersion: string
+  readonly readyAt: number
+  readonly config: ResolvedKnowledgeConfig
+  readonly registry: KnowledgeBaseRegistry
+  readonly extractor: SourceExtractorService
+  readonly searchIndex: LocalKnowledgeIndex
+  readonly sessionState: KbSessionStateService
+  readonly kbSessions: KbEditorSessionService
+  readonly undoLog: KbUndoLog
+  readonly events: KnowledgeEventBus
+  readonly watcher: KnowledgeWatcher
+  readonly onRegistryChanged?: () => void
+  readonly onDocumentChanged?: (kbId: string, path?: string) => void
+}
+
+function errorToJsonResponse(error: unknown): Response {
+  if (error instanceof KbError) {
+    return Response.json(
+      { ok: false, error: { code: error.code, message: error.message, details: error.details } },
+      { status: httpStatusForKbError(error.code) },
+    )
+  }
+  const message = error instanceof Error ? error.message : 'Unexpected server error'
+  return Response.json(
+    { ok: false, error: { code: 'kb/bad-request', message, details: {} } },
+    { status: 500 },
+  )
+}
+
+async function readUploadPayload(request: Request, fallbackName: string): Promise<{
+  readonly filename: string
+  readonly mimeType: string | undefined
+  readonly bytes: Uint8Array
+}> {
+  const contentType = request.headers.get('content-type') ?? ''
+  if (contentType.toLowerCase().includes('multipart/form-data')) {
+    const form = await request.formData()
+    const file = form.get('file')
+    if (file === null || typeof file === 'string') {
+      throw new KbError('kb/bad-request', 'Missing multipart "file" field')
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    return {
+      filename: file.name || fallbackName,
+      mimeType: file.type || undefined,
+      bytes,
+    }
+  }
+  const url = new URL(request.url)
+  const filename = url.searchParams.get('filename') ?? request.headers.get('x-filename') ?? fallbackName
+  const bytes = new Uint8Array(await request.arrayBuffer())
+  return {
+    filename,
+    mimeType: contentType || undefined,
+    bytes,
+  }
+}
+
+/**
+ * Register the `/oh-my-knowledge` RPC channel and authenticated Fetch routes on `ctx.connection`.
+ * @param ctx - Cordis Host context.
+ * @param deps - core Host services.
+ */
+export function registerHostTransport(ctx: Context, deps: HostTransportDeps): void {
+  const { config, registry, events, watcher } = deps
+
+  const syncWatchers = async () => {
+    const list = await registry.list()
+    watcher.sync(list)
+    deps.onRegistryChanged?.()
+  }
+
+  // 1. Authenticated unary RPC channel (requires webServer to be mounted on DSH Host)
+  ctx.inject(['connection', 'webServer' as never], (scope) => {
+    scope.effect(() => scope.connection.rpc.handle(KB_RPC_CHANNEL, async (method, payload, signal, peer) => {
+      if (peer.principal.kind !== 'owner') {
+        return {
+          ok: false,
+          error: {
+            code: 'kb/forbidden',
+            message: 'Knowledge Base requests require owner access.',
+            details: {},
+          },
+        }
+      }
+      signal.throwIfAborted()
+      try {
+        switch (method) {
+          case KB_RPC_METHODS.ping: {
+            const value: PingResponse = {
+              plugin: 'oh-my-knowledge',
+              version: deps.pluginVersion,
+              defaultRoot: config.defaultRoot,
+              defaultAssetsDir: config.defaultAssetsDir,
+              maxImageBytes: config.maxImageBytes,
+              maxSourceFileBytes: config.maxSourceFileBytes,
+              maxIndexedTableRows: config.maxIndexedTableRows,
+              readyAt: deps.readyAt,
+            }
+            return { ok: true, value }
+          }
+          case KB_RPC_METHODS.kbList: {
+            const items = await registry.list()
+            watcher.sync(items)
+            return { ok: true, value: items }
+          }
+          case KB_RPC_METHODS.kbCreate: {
+            const req = kbCreateRequestSchema.parse(payload)
+            const created = await registry.createManaged(req)
+            await syncWatchers()
+            events.emit({ type: 'kb/changed', reason: 'created', kbId: created.id })
+            return { ok: true, value: created }
+          }
+          case KB_RPC_METHODS.kbMount: {
+            const req = kbMountRequestSchema.parse(payload)
+            const mounted = await registry.mountLocal(req)
+            await syncWatchers()
+            events.emit({ type: 'kb/changed', reason: 'mounted', kbId: mounted.id })
+            return { ok: true, value: mounted }
+          }
+          case KB_RPC_METHODS.kbUpdate: {
+            const req = kbUpdateRequestSchema.parse(payload)
+            const updated = await registry.update(req.kbId, req)
+            await syncWatchers()
+            events.emit({ type: 'kb/changed', reason: 'updated', kbId: updated.id })
+            return { ok: true, value: updated }
+          }
+          case KB_RPC_METHODS.kbRemove: {
+            const req = kbRemoveRequestSchema.parse(payload)
+            const removed = await registry.remove(req.kbId, { deleteFiles: req.deleteFiles })
+            await syncWatchers()
+            events.emit({ type: 'kb/changed', reason: 'removed', kbId: removed.record.id })
+            return { ok: true, value: removed }
+          }
+          case KB_RPC_METHODS.docTree: {
+            const req = docTreeRequestSchema.parse(payload)
+            const kb = await registry.get(req.kbId)
+            const tree = await listKnowledgeTree(kb)
+            return { ok: true, value: tree }
+          }
+          case KB_RPC_METHODS.docRead: {
+            const req = docReadRequestSchema.parse(payload)
+            const kb = await registry.get(req.kbId)
+            const doc = await readMarkdownDoc(kb, req.path)
+            return { ok: true, value: doc }
+          }
+          case KB_RPC_METHODS.docSave: {
+            const req = docSaveRequestSchema.parse(payload)
+            const kb = await registry.get(req.kbId)
+            watcher.markInternalWrite(kb.id, req.path)
+            const saved = await saveMarkdownDoc(kb, req.path, req.content, req.expectedVersion)
+            events.emit({ type: 'doc/changed', kbId: kb.id, path: saved.path, origin: 'self', version: saved.version })
+            deps.onDocumentChanged?.(kb.id, saved.path)
+            return { ok: true, value: saved }
+          }
+          case KB_RPC_METHODS.docCreate: {
+            const req = docCreateRequestSchema.parse(payload)
+            const kb = await registry.get(req.kbId)
+            watcher.markInternalWrite(kb.id, req.path)
+            const created = await createMarkdownDoc(kb, req.path, req.content ?? '')
+            events.emit({ type: 'tree/changed', kbId: kb.id, path: created.path })
+            deps.onDocumentChanged?.(kb.id, created.path)
+            return { ok: true, value: created }
+          }
+          case KB_RPC_METHODS.docMkdir: {
+            const req = docMkdirRequestSchema.parse(payload)
+            const kb = await registry.get(req.kbId)
+            const folderPath = await createFolder(kb, req.path)
+            events.emit({ type: 'tree/changed', kbId: kb.id, path: folderPath })
+            return { ok: true, value: { path: folderPath } }
+          }
+          case KB_RPC_METHODS.docMove: {
+            const req = docMoveRequestSchema.parse(payload)
+            const kb = await registry.get(req.kbId)
+            watcher.markInternalWrite(kb.id, req.fromPath)
+            watcher.markInternalWrite(kb.id, req.toPath)
+            const moved = await moveEntry(kb, req.fromPath, req.toPath, { allowSource: true })
+            events.emit({ type: 'tree/changed', kbId: kb.id, path: moved.toPath })
+            deps.onDocumentChanged?.(kb.id)
+            return { ok: true, value: moved }
+          }
+          case KB_RPC_METHODS.docDelete: {
+            const req = docDeleteRequestSchema.parse(payload)
+            const kb = await registry.get(req.kbId)
+            watcher.markInternalWrite(kb.id, req.path)
+            const deleted = await deleteEntry(kb, req.path, { allowSource: true, recursive: req.recursive })
+            events.emit({ type: 'tree/changed', kbId: kb.id, path: deleted.path })
+            deps.onDocumentChanged?.(kb.id)
+            return { ok: true, value: deleted }
+          }
+          case KB_RPC_METHODS.sourceExtracted: {
+            const req = sourceExtractedRequestSchema.parse(payload)
+            const kb = await registry.get(req.kbId)
+            const extracted = await deps.extractor.extract(kb, req.path, signal)
+            return { ok: true, value: extracted }
+          }
+          case KB_RPC_METHODS.sourceTablePage: {
+            const req = sourceTablePageRequestSchema.parse(payload)
+            const kb = await registry.get(req.kbId)
+            const page = await deps.extractor.readTablePage(kb, req.path, {
+              sheet: req.sheet,
+              rowOffset: req.rowOffset,
+              pageSize: req.pageSize,
+            })
+            return { ok: true, value: page }
+          }
+          case KB_RPC_METHODS.searchQuery: {
+            const req = searchQueryRequestSchema.parse(payload)
+            const hits = await deps.searchIndex.search({
+              query: req.query,
+              kbIds: req.kbIds as KnowledgeBaseId[] | undefined,
+              fileKinds: req.fileKinds,
+              limit: req.limit,
+            }, signal)
+            return { ok: true, value: hits }
+          }
+          case KB_RPC_METHODS.searchReindex: {
+            const req = searchReindexRequestSchema.parse(payload)
+            if (req.kbId !== undefined) {
+              const kb = await registry.get(req.kbId)
+              await deps.searchIndex.syncKnowledgeBase(kb, true)
+            } else {
+              const all = await registry.list()
+              for (const kb of all) {
+                if (kb.available) await deps.searchIndex.syncKnowledgeBase(kb, true)
+              }
+            }
+            return { ok: true, value: { ok: true } }
+          }
+          case KB_RPC_METHODS.bindingsSet: {
+            const req = bindingsSetRequestSchema.parse(payload)
+            const sessionId = req.sessionId as SessionId
+            // Validate every requested KB exists before persisting to the Session log.
+            const validIds: KnowledgeBaseId[] = []
+            for (const id of req.kbIds) {
+              const kb = await registry.get(id)
+              validIds.push(kb.id)
+            }
+            const sessionsSvc = ctx.get('sessions')
+            const agentsSvc = ctx.get('agents')
+            const session = agentsSvc?.get(sessionId)?.session ?? sessionsSvc?.get(sessionId)
+            if (session === undefined) {
+              throw new KbError('doc/not-found', `Open the conversation before attaching knowledge bases ("${sessionId}")`)
+            }
+            const nextState = deps.sessionState.setBindings(session, validIds)
+            const persistence = ctx.get('sessionPersistence' as never) as { flush?(s: Session): Promise<unknown> } | undefined
+            await persistence?.flush?.(session)
+            return { ok: true, value: nextState }
+          }
+          case KB_RPC_METHODS.kbSessionGetOrCreate: {
+            const req = kbSessionRequestSchema.parse(payload)
+            const result = await deps.kbSessions.getOrCreate(req.kbId as KnowledgeBaseId)
+            return { ok: true, value: result }
+          }
+          case KB_RPC_METHODS.kbSessionCreateNew: {
+            const req = kbSessionRequestSchema.parse(payload)
+            const result = await deps.kbSessions.createNew(req.kbId as KnowledgeBaseId)
+            return { ok: true, value: result }
+          }
+          case KB_RPC_METHODS.kbSessionSetEditorContext: {
+            const req = kbSessionContextRequestSchema.parse(payload)
+            deps.kbSessions.setEditorContext(req.sessionId as SessionId, req.context)
+            return { ok: true, value: { ok: true } }
+          }
+          case KB_RPC_METHODS.editsRevert: {
+            const req = editsRevertRequestSchema.parse(payload)
+            const entry = await deps.undoLog.get(req.editId)
+            const kb = await registry.get(entry.kbId)
+            watcher.markInternalWrite(kb.id, entry.path)
+            if (entry.fromPath !== undefined) watcher.markInternalWrite(kb.id, entry.fromPath)
+            const reverted = await deps.undoLog.revert(req.editId, kb, { force: req.force })
+            events.emit({ type: 'doc/changed', kbId: kb.id, path: reverted.restoredPath, origin: 'ai' })
+            events.emit({ type: 'tree/changed', kbId: kb.id, path: reverted.restoredPath })
+            deps.onDocumentChanged?.(kb.id, reverted.restoredPath)
+            return { ok: true, value: reverted }
+          }
+          default:
+            return {
+              ok: false,
+              error: {
+                code: 'kb/unknown-method',
+                message: `Unknown Knowledge Base RPC method "${method}".`,
+                details: { method },
+              },
+            }
+        }
+      } catch (error: unknown) {
+        if (signal.aborted) throw error
+        if (error instanceof KbError) {
+          return { ok: false, error: { code: error.code, message: error.message, details: error.details } }
+        }
+        if (error instanceof ZodError) {
+          return {
+            ok: false,
+            error: { code: 'kb/bad-request', message: error.issues[0]?.message ?? 'Invalid request payload', details: { issues: error.issues } },
+          }
+        }
+        return {
+          ok: false,
+          error: {
+            code: 'kb/bad-request',
+            message: error instanceof Error ? error.message : 'Knowledge Base request failed',
+            details: {},
+          },
+        }
+      }
+    }), 'oh-my-knowledge: rpc channel')
+  })
+
+  // 2–6. Authenticated Fetch routes under /api/oh-my-knowledge/* (owned by connection.fetch)
+  ctx.inject(['connection'], (scope) => {
+    // Guard against minimal test stubs that provide `connection.rpc` without `connection.fetch`.
+    if (scope.connection.fetch === undefined) return
+
+    // 2. Authenticated Markdown image asset route
+    scope.effect(() => scope.connection.fetch.register({
+      path: KB_FETCH_ROUTES.asset,
+      methods: ['GET', 'HEAD'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const url = new URL(request.url)
+          const kbId = url.searchParams.get('kbId') ?? ''
+          const docPath = url.searchParams.get('docPath') ?? ''
+          const src = url.searchParams.get('src') ?? ''
+          const kb = await registry.get(kbId)
+          return await serveMarkdownAsset(kb, docPath, src, request)
+        } catch (error: unknown) {
+          return errorToJsonResponse(error)
+        }
+      },
+    }), 'oh-my-knowledge: asset fetch route')
+
+    // 3. Authenticated Markdown image upload route
+    scope.effect(() => scope.connection.fetch.register({
+      path: KB_FETCH_ROUTES.uploadImage,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const url = new URL(request.url)
+          const kbId = url.searchParams.get('kbId') ?? ''
+          const docPath = url.searchParams.get('docPath') ?? ''
+          const kb = await registry.get(kbId)
+          const payload = await readUploadPayload(request, 'image.png')
+          const saved = await saveMarkdownImage(kb, config, {
+            docPath,
+            filename: payload.filename,
+            mimeType: payload.mimeType,
+            bytes: payload.bytes,
+          })
+          return Response.json({ ok: true, value: saved }, { status: 200 })
+        } catch (error: unknown) {
+          return errorToJsonResponse(error)
+        }
+      },
+    }), 'oh-my-knowledge: image upload route')
+
+    // 4. Authenticated reference file (PDF/Word/Excel/CSV/PPT) upload route
+    scope.effect(() => scope.connection.fetch.register({
+      path: KB_FETCH_ROUTES.uploadSource,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const url = new URL(request.url)
+          const kbId = url.searchParams.get('kbId') ?? ''
+          const dirPath = url.searchParams.get('dirPath') ?? ''
+          const overwrite = url.searchParams.get('overwrite') === '1'
+          const kb = await registry.get(kbId)
+          const payload = await readUploadPayload(request, 'document.pdf')
+          const saved = await saveSourceFile(kb, config, {
+            dirPath,
+            filename: payload.filename,
+            bytes: payload.bytes,
+            overwrite,
+          })
+          watcher.markInternalWrite(kb.id, saved.path)
+          events.emit({ type: 'tree/changed', kbId: kb.id, path: saved.path })
+          deps.onDocumentChanged?.(kb.id, saved.path)
+          return Response.json({ ok: true, value: saved }, { status: 200 })
+        } catch (error: unknown) {
+          return errorToJsonResponse(error)
+        }
+      },
+    }), 'oh-my-knowledge: source upload route')
+
+    // 5. Authenticated reference file read / download route
+    scope.effect(() => scope.connection.fetch.register({
+      path: KB_FETCH_ROUTES.source,
+      methods: ['GET', 'HEAD'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const url = new URL(request.url)
+          const kbId = url.searchParams.get('kbId') ?? ''
+          const path = url.searchParams.get('path') ?? ''
+          const download = url.searchParams.get('download') === '1'
+          const kb = await registry.get(kbId)
+          return await serveSourceFile(kb, path, request, { download })
+        } catch (error: unknown) {
+          return errorToJsonResponse(error)
+        }
+      },
+    }), 'oh-my-knowledge: source download route')
+
+    // 5b. Authenticated Office-to-PDF preview route (uses optional DSH office-kit)
+    scope.effect(() => scope.connection.fetch.register({
+      path: KB_FETCH_ROUTES.sourcePdf,
+      methods: ['GET', 'HEAD'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const url = new URL(request.url)
+          const kbId = url.searchParams.get('kbId') ?? ''
+          const path = url.searchParams.get('path') ?? ''
+          const kb = await registry.get(kbId)
+          const pdfBytes = await deps.extractor.convertToPreviewPdf(kb, path, request.signal)
+          const headers = new Headers({
+            'Content-Type': 'application/pdf',
+            'Content-Length': String(pdfBytes.byteLength),
+            'Cache-Control': 'private, no-cache',
+            'X-Content-Type-Options': 'nosniff',
+          })
+          if (request.method === 'HEAD') return new Response(null, { status: 200, headers })
+          return new Response(new Uint8Array(pdfBytes), { status: 200, headers })
+        } catch (error: unknown) {
+          return errorToJsonResponse(error)
+        }
+      },
+    }), 'oh-my-knowledge: source pdf preview route')
+
+    // 6. Authenticated SSE live change stream
+    scope.effect(() => scope.connection.fetch.register({
+      path: KB_FETCH_ROUTES.events,
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => events.createSseResponse(request),
+    }), 'oh-my-knowledge: sse events route')
+  })
+}

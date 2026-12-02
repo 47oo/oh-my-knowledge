@@ -1,0 +1,227 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { createPortal } from 'react-dom'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import { KB_PROJECTION_KEY } from '../../shared/projection.ts'
+import type { KnowledgeBaseId, KnowledgeBaseSummary } from '../../shared/types.ts'
+import type { KnowledgeClientApi } from '../api.ts'
+import type { NS } from '../locales.ts'
+import { KnowledgeGlyph } from '../workspace/KnowledgeIcon.tsx'
+import css from './ComposerKbPicker.module.css'
+
+export interface ChatKbInjected {
+  readonly api: KnowledgeClientApi
+  readonly openKnowledgePanel: (kbId?: KnowledgeBaseId) => void
+}
+
+type ComposerKbPickerProps =
+  PropsRuntime<'conversation.input.left'>
+  & PropsLocale<typeof NS>
+  & InjectFace<ChatKbInjected>
+
+const POPOVER_WIDTH = 280
+const POPOVER_MAX_HEIGHT = 340
+const VIEWPORT_MARGIN = 8
+
+/**
+ * Multi-KB selector button rendered in Main Chat's `conversation.input.left` composer toolbar.
+ * Portals its popover to `document.body` to avoid ancestor clipping and flips vertically when space above is tight.
+ */
+export function ComposerKbPicker({
+  sessionId,
+  useProjection,
+  t,
+  api,
+  openKnowledgePanel,
+}: ComposerKbPickerProps) {
+  const projection = useProjection(KB_PROJECTION_KEY)
+  const [open, setOpen] = useState(false)
+  const [items, setItems] = useState<KnowledgeBaseSummary[]>([])
+  const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [errorText, setErrorText] = useState<string | null>(null)
+  const [popoverStyle, setPopoverStyle] = useState<CSSProperties>({})
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const popoverRef = useRef<HTMLDivElement | null>(null)
+
+  const refresh = useCallback(async () => {
+    setLoading(true)
+    setErrorText(null)
+    try {
+      const list = await api.listKnowledgeBases()
+      setItems(list)
+    } catch (error: unknown) {
+      setErrorText(error instanceof Error ? error.message : String(error))
+    } finally {
+      setLoading(false)
+    }
+  }, [api])
+
+  useEffect(() => {
+    if (!open) return
+    void refresh()
+  }, [open, refresh])
+
+  const updatePosition = useCallback(() => {
+    const btn = triggerRef.current
+    if (btn === null || typeof window === 'undefined') return
+    const rect = btn.getBoundingClientRect()
+    const left = Math.min(
+      Math.max(VIEWPORT_MARGIN, rect.left),
+      Math.max(VIEWPORT_MARGIN, window.innerWidth - POPOVER_WIDTH - VIEWPORT_MARGIN),
+    )
+    const spaceAbove = rect.top - VIEWPORT_MARGIN
+    const spaceBelow = window.innerHeight - rect.bottom - VIEWPORT_MARGIN
+    if (spaceAbove >= 220 || spaceAbove >= spaceBelow) {
+      setPopoverStyle({
+        left,
+        bottom: window.innerHeight - rect.top + 6,
+        maxHeight: Math.min(POPOVER_MAX_HEIGHT, Math.max(160, spaceAbove - 6)),
+      })
+    } else {
+      setPopoverStyle({
+        left,
+        top: rect.bottom + 6,
+        maxHeight: Math.min(POPOVER_MAX_HEIGHT, Math.max(160, spaceBelow - 6)),
+      })
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!open) return
+    updatePosition()
+    window.addEventListener('resize', updatePosition)
+    window.addEventListener('scroll', updatePosition, true)
+    return () => {
+      window.removeEventListener('resize', updatePosition)
+      window.removeEventListener('scroll', updatePosition, true)
+    }
+  }, [open, updatePosition])
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null
+      if (target === null) return
+      if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) return
+      setOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  if (projection?.mode === 'kb-editor') return null
+
+  const attachedIds = (projection?.kbIds ?? []) as KnowledgeBaseId[]
+  const attachedSet = new Set(attachedIds)
+
+  const toggleKb = async (kbId: KnowledgeBaseId) => {
+    if (busy) return
+    setBusy(true)
+    setErrorText(null)
+    const next = attachedSet.has(kbId)
+      ? attachedIds.filter(id => id !== kbId)
+      : [...attachedIds, kbId]
+    try {
+      await api.setSessionBindings(sessionId, next)
+    } catch (error: unknown) {
+      setErrorText(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const label = attachedIds.length > 0
+    ? t('chatKbAttachedCount', { count: attachedIds.length })
+    : t('chatKbButton')
+
+  return (
+    <div className={css.wrapper}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={attachedIds.length > 0 ? `${css.trigger} ${css.triggerActive}` : css.trigger}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        title={t('chatKbPickerTitle')}
+        onClick={() => setOpen(prev => !prev)}
+      >
+        <KnowledgeGlyph size={14} />
+        <span>{label}</span>
+      </button>
+
+      {open && typeof document !== 'undefined' && createPortal(
+        <div
+          ref={popoverRef}
+          className={css.popover}
+          style={popoverStyle}
+          role="dialog"
+          aria-label={t('chatKbPickerTitle')}
+        >
+          <div className={css.header}>{t('chatKbPickerTitle')}</div>
+          <div className={css.list}>
+            {loading && items.length === 0 && (
+              <div className={css.empty}>{t('statusChecking')}</div>
+            )}
+            {errorText !== null && (
+              <div className={css.empty} role="alert">{errorText}</div>
+            )}
+            {!loading && errorText === null && items.length === 0 && (
+              <div className={css.empty}>{t('chatKbPickerEmpty')}</div>
+            )}
+            {items.map((kb) => {
+              const checked = attachedSet.has(kb.id)
+              const inventory = t('kbInventoryMeta', { notes: kb.markdownCount, files: kb.sourceCount })
+              return (
+                <button
+                  key={kb.id}
+                  type="button"
+                  className={css.item}
+                  disabled={busy || !kb.available}
+                  onClick={() => void toggleKb(kb.id)}
+                >
+                  <input
+                    type="checkbox"
+                    className={css.checkbox}
+                    checked={checked}
+                    readOnly
+                    tabIndex={-1}
+                  />
+                  <span className={css.itemBody}>
+                    <span className={css.itemName}>{kb.name}</span>
+                    <span className={css.itemMeta}>
+                      {kb.available
+                        ? `${inventory}${kb.description ? ` · ${kb.description}` : ''}`
+                        : t('kbUnavailable')}
+                    </span>
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+          <div className={css.footer}>
+            <button
+              type="button"
+              className={css.manageBtn}
+              onClick={() => {
+                setOpen(false)
+                openKnowledgePanel()
+              }}
+            >
+              {t('chatKbManage')}
+            </button>
+          </div>
+        </div>,
+        document.body,
+      )}
+    </div>
+  )
+}

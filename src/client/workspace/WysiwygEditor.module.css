@@ -1,0 +1,112 @@
+.root {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 20px 28px 64px;
+}
+
+.surface {
+  max-width: 860px;
+  margin: 0 auto;
+  min-height: 100%;
+  outline: none;
+}
+
+.frontmatterCard {
+  max-width: 860px;
+  margin: 0 auto 18px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2));
+  background: var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.05));
+  font-size: 12px;
+}
+
+.frontmatterSummary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--dsw-alias-text-secondary, #6b7280);
+  user-select: none;
+}
+
+.frontmatterGrid {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 8px 0 0;
+}
+
+.frontmatterKey {
+  color: var(--dsw-alias-text-tertiary, #6b7280);
+  font-weight: 500;
+}
+
+.frontmatterVal {
+  margin: 0;
+  word-break: break-word;
+}
+
+.surface :global(.ProseMirror) {
+  outline: none;
+  min-height: 60vh;
+  line-height: 1.7;
+  font-size: var(--dsh-content-font-size, 15px);
+  color: var(--dsw-alias-text-primary, inherit);
+}
+
+.surface :global(.ProseMirror h1) { font-size: 1.85em; margin: 1.1em 0 0.5em; }
+.surface :global(.ProseMirror h2) { font-size: 1.45em; margin: 1em 0 0.45em; }
+.surface :global(.ProseMirror h3) { font-size: 1.2em; margin: 0.9em 0 0.4em; }
+
+.surface :global(.ProseMirror blockquote) {
+  margin: 12px 0;
+  padding: 4px 14px;
+  border-left: 3px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.35));
+  color: var(--dsw-alias-text-secondary, #6b7280);
+}
+
+.surface :global(.ProseMirror pre) {
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.08));
+  font-family: var(--dsh-font-family-code, ui-monospace, monospace);
+  font-size: 13px;
+  overflow: auto;
+}
+
+.surface :global(.ProseMirror code) {
+  font-family: var(--dsh-font-family-code, ui-monospace, monospace);
+  font-size: 0.9em;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.1));
+}
+
+.surface :global(.ProseMirror pre code) {
+  padding: 0;
+  background: transparent;
+}
+
+.surface :global(.ProseMirror table) {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 12px 0;
+}
+
+.surface :global(.ProseMirror th),
+.surface :global(.ProseMirror td) {
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
+  padding: 6px 10px;
+  text-align: left;
+}
+
+.surface :global(.ProseMirror img) {
+  max-width: 100%;
+  border-radius: 6px;
+}
+
+.loading {
+  padding: 24px;
+  font-size: 13px;
+  color: var(--dsw-alias-text-tertiary, #6b7280);
+}

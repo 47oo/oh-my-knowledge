@@ -1,0 +1,200 @@
+import { z } from 'zod'
+
+/** Authenticated Connection RPC channel owned by oh-my-knowledge. */
+export const KB_RPC_CHANNEL = '/oh-my-knowledge'
+
+/** Authenticated Fetch routes owned by oh-my-knowledge. */
+export const KB_FETCH_ROUTES = {
+  asset: '/api/oh-my-knowledge/asset',
+  uploadImage: '/api/oh-my-knowledge/upload',
+  uploadSource: '/api/oh-my-knowledge/source-upload',
+  source: '/api/oh-my-knowledge/source',
+  sourcePdf: '/api/oh-my-knowledge/source-pdf',
+  events: '/api/oh-my-knowledge/events',
+} as const
+
+/** Main panel and sidebar navigation identifier. */
+export const KB_PANEL_ID = 'knowledge-base'
+
+/** Client locale namespace identifier. */
+export const KB_LOCALE_NS = 'ohMyKnowledge'
+
+/** RPC method names exposed on {@link KB_RPC_CHANNEL}. */
+export const KB_RPC_METHODS = {
+  ping: 'ping',
+  kbList: 'kb.list',
+  kbCreate: 'kb.create',
+  kbMount: 'kb.mount',
+  kbUpdate: 'kb.update',
+  kbRemove: 'kb.remove',
+  docTree: 'doc.tree',
+  docRead: 'doc.read',
+  docSave: 'doc.save',
+  docCreate: 'doc.create',
+  docMkdir: 'doc.mkdir',
+  docMove: 'doc.move',
+  docDelete: 'doc.delete',
+  sourceExtracted: 'source.extracted',
+  sourceTablePage: 'source.tablePage',
+  searchQuery: 'search.query',
+  searchReindex: 'search.reindex',
+  bindingsSet: 'bindings.set',
+  kbSessionGetOrCreate: 'kbSession.getOrCreate',
+  kbSessionCreateNew: 'kbSession.createNew',
+  kbSessionSetEditorContext: 'kbSession.setEditorContext',
+  editsRevert: 'edits.revert',
+} as const
+
+/** Structured error codes returned across Host RPC and Fetch boundaries. */
+export type KbErrorCode =
+  | 'kb/forbidden'
+  | 'kb/unknown-method'
+  | 'kb/bad-request'
+  | 'kb/not-found'
+  | 'kb/path-unavailable'
+  | 'kb/path-outside-root'
+  | 'kb/source-read-only'
+  | 'doc/not-found'
+  | 'doc/already-exists'
+  | 'doc/invalid-extension'
+  | 'doc/version-conflict'
+  | 'asset/unsupported-type'
+  | 'asset/too-large'
+  | 'asset/not-found'
+  | 'source/unsupported-type'
+  | 'source/too-large'
+  | 'source/extract-failed'
+  | 'source/preview-unavailable'
+  | 'source/render-unavailable'
+  | 'edit/not-found'
+  | 'edit/revert-conflict'
+
+export const pingResponseSchema = z.object({
+  plugin: z.literal('oh-my-knowledge'),
+  version: z.string(),
+  defaultRoot: z.string(),
+  defaultAssetsDir: z.string(),
+  maxImageBytes: z.number().int().positive(),
+  maxSourceFileBytes: z.number().int().positive(),
+  maxIndexedTableRows: z.number().int().positive(),
+  readyAt: z.number().int().nonnegative(),
+})
+
+export type PingResponse = z.infer<typeof pingResponseSchema>
+
+export const kbCreateRequestSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(500).optional(),
+  assetsDir: z.string().trim().min(1).max(120).optional(),
+  initReadme: z.boolean().optional(),
+})
+
+export const kbMountRequestSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  rootPath: z.string().trim().min(1),
+  description: z.string().trim().max(500).optional(),
+  assetsDir: z.string().trim().min(1).max(120).optional(),
+})
+
+export const kbUpdateRequestSchema = z.object({
+  kbId: z.string().min(1),
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(500).optional(),
+  rootPath: z.string().trim().min(1).optional(),
+  assetsDir: z.string().trim().min(1).max(120).optional(),
+})
+
+export const kbRemoveRequestSchema = z.object({
+  kbId: z.string().min(1),
+  deleteFiles: z.boolean().optional(),
+})
+
+export const docTreeRequestSchema = z.object({
+  kbId: z.string().min(1),
+})
+
+export const docReadRequestSchema = z.object({
+  kbId: z.string().min(1),
+  path: z.string().min(1),
+})
+
+export const docSaveRequestSchema = z.object({
+  kbId: z.string().min(1),
+  path: z.string().min(1),
+  content: z.string(),
+  expectedVersion: z.string().optional(),
+})
+
+export const docCreateRequestSchema = z.object({
+  kbId: z.string().min(1),
+  path: z.string().min(1),
+  content: z.string().optional(),
+})
+
+export const docMkdirRequestSchema = z.object({
+  kbId: z.string().min(1),
+  path: z.string().min(1),
+})
+
+export const docMoveRequestSchema = z.object({
+  kbId: z.string().min(1),
+  fromPath: z.string().min(1),
+  toPath: z.string().min(1),
+})
+
+export const docDeleteRequestSchema = z.object({
+  kbId: z.string().min(1),
+  path: z.string().min(1),
+  recursive: z.boolean().optional(),
+})
+
+export const sourceExtractedRequestSchema = z.object({
+  kbId: z.string().min(1),
+  path: z.string().min(1),
+})
+
+export const sourceTablePageRequestSchema = z.object({
+  kbId: z.string().min(1),
+  path: z.string().min(1),
+  sheet: z.string().optional(),
+  rowOffset: z.number().int().nonnegative().optional(),
+  pageSize: z.number().int().positive().max(1000).optional(),
+})
+
+export const searchQueryRequestSchema = z.object({
+  query: z.string().max(400),
+  kbIds: z.array(z.string().min(1)).optional(),
+  fileKinds: z.array(z.enum(['markdown', 'pdf', 'word', 'excel', 'csv', 'ppt'])).optional(),
+  limit: z.number().int().positive().max(100).optional(),
+})
+
+export const searchReindexRequestSchema = z.object({
+  kbId: z.string().min(1).optional(),
+})
+
+export const bindingsSetRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  kbIds: z.array(z.string().min(1)),
+})
+
+export const kbSessionRequestSchema = z.object({
+  kbId: z.string().min(1),
+})
+
+export const kbSessionContextRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  context: z.object({
+    path: z.string().min(1),
+    fileKind: z.enum(['markdown', 'pdf', 'word', 'excel', 'csv', 'ppt']),
+    selection: z.object({
+      startLine: z.number().int().positive(),
+      endLine: z.number().int().positive(),
+      text: z.string().max(8000),
+    }).nullable().optional(),
+  }).nullable(),
+})
+
+export const editsRevertRequestSchema = z.object({
+  editId: z.string().min(1),
+  force: z.boolean().optional(),
+})

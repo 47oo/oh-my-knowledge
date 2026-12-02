@@ -1,0 +1,41 @@
+.mirrorRoot {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr);
+}
+
+.editorCol {
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.editorMount {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.editorMount :global(.cm-editor) {
+  height: 100%;
+  font-size: var(--dsh-code-font-size, 14px);
+  font-family: var(--dsh-font-family-code, ui-monospace, monospace);
+}
+
+.editorMount :global(.cm-scroller) {
+  overflow: auto;
+  padding: 12px 0;
+}
+
+.divider {
+  background: var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2));
+}
+
+.previewCol {
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+}

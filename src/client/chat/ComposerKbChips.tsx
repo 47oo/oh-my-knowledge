@@ -1,0 +1,87 @@
+import { useEffect, useState } from 'react'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import { KB_PROJECTION_KEY } from '../../shared/projection.ts'
+import type { KnowledgeBaseId, KnowledgeBaseSummary } from '../../shared/types.ts'
+import type { NS } from '../locales.ts'
+import { KnowledgeGlyph } from '../workspace/KnowledgeIcon.tsx'
+import type { ChatKbInjected } from './ComposerKbPicker.tsx'
+import css from './ComposerKbChips.module.css'
+
+type ComposerKbChipsProps =
+  PropsRuntime<'conversation.input.dock'>
+  & PropsLocale<typeof NS>
+  & InjectFace<ChatKbInjected>
+
+/**
+ * Removable attached-KB chips docked above the Main Chat composer.
+ * Hidden when no KBs are attached or inside isolated KB-editor sessions.
+ */
+export function ComposerKbChips({
+  sessionId,
+  useProjection,
+  t,
+  api,
+  openKnowledgePanel,
+}: ComposerKbChipsProps) {
+  const projection = useProjection(KB_PROJECTION_KEY)
+  const [byId, setById] = useState<Record<string, KnowledgeBaseSummary>>({})
+
+  const attachedIds = (projection?.mode === 'kb-editor' ? [] : (projection?.kbIds ?? [])) as KnowledgeBaseId[]
+  const attachedKey = attachedIds.join(',')
+
+  useEffect(() => {
+    if (attachedKey === '') return
+    let cancelled = false
+    void api.listKnowledgeBases().then(
+      (list) => {
+        if (cancelled) return
+        const next: Record<string, KnowledgeBaseSummary> = {}
+        for (const item of list) next[item.id] = item
+        setById(next)
+      },
+      () => undefined,
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [api, attachedKey])
+
+  if (attachedIds.length === 0) return null
+
+  const detach = (kbId: KnowledgeBaseId) => {
+    const next = attachedIds.filter(id => id !== kbId)
+    void api.setSessionBindings(sessionId, next).catch(() => undefined)
+  }
+
+  return (
+    <div className={css.bar} role="list" aria-label={t('chatKbButton')}>
+      {attachedIds.map((kbId) => {
+        const name = byId[kbId]?.name ?? kbId
+        return (
+          <span key={kbId} className={css.chip} role="listitem">
+            <button
+              type="button"
+              className={css.chipOpen}
+              onClick={() => openKnowledgePanel(kbId)}
+              title={name}
+            >
+              <KnowledgeGlyph size={12} />
+              <span className={css.chipLabel}>{name}</span>
+            </button>
+            <button
+              type="button"
+              className={css.chipRemove}
+              aria-label={t('chatKbRemoveTooltip', { name })}
+              title={t('chatKbRemoveTooltip', { name })}
+              onClick={() => detach(kbId)}
+            >
+              ×
+            </button>
+          </span>
+        )
+      })}
+    </div>
+  )
+}

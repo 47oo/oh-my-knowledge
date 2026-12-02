@@ -1,0 +1,47 @@
+.previewRoot {
+  padding: 20px 28px 48px;
+  max-width: 860px;
+  margin: 0 auto;
+  width: 100%;
+  box-sizing: border-box;
+  line-height: 1.7;
+}
+
+.frontmatterCard {
+  margin-bottom: 18px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2));
+  background: var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.05));
+  font-size: 12px;
+}
+
+.frontmatterSummary {
+  cursor: pointer;
+  font-weight: 500;
+  color: var(--dsw-alias-text-secondary, #6b7280);
+  user-select: none;
+}
+
+.frontmatterGrid {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 8px 0 0;
+}
+
+.frontmatterKey {
+  color: var(--dsw-alias-text-tertiary, #6b7280);
+  font-weight: 500;
+}
+
+.frontmatterVal {
+  margin: 0;
+  word-break: break-word;
+}
+
+.body img {
+  max-width: 100%;
+  border-radius: 6px;
+  cursor: zoom-in;
+}
