@@ -15,37 +15,73 @@ import { KbError } from './errors.ts'
 import { atomicWriteFile, isWithinRoot, resolveKbPath } from './fs-store.ts'
 
 /**
+ * Sniff the canonical file extension of a supported image from its leading magic bytes.
+ * Prevents browser clipboards that label copied JPEG/WebP/GIF images as `image.png` from failing validation.
+ * @param bytes - raw uploaded image bytes.
+ * @returns canonical extension (`.png`, `.jpg`, `.gif`, `.webp`, `.avif`, `.svg`) or `undefined`.
+ */
+export function sniffImageExtension(bytes: Uint8Array): string | undefined {
+  if (bytes.length === 0) return undefined
+  if (
+    bytes.length >= 8
+    && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+    && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  ) {
+    return '.png'
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return '.jpg'
+  }
+  if (
+    bytes.length >= 6
+    && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38
+    && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61
+  ) {
+    return '.gif'
+  }
+  if (
+    bytes.length >= 12
+    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    return '.webp'
+  }
+  if (
+    bytes.length >= 12
+    && bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70
+  ) {
+    const brand = Buffer.from(bytes.subarray(8, 12)).toString('ascii')
+    if (brand === 'avif' || brand === 'avis' || brand === 'mif1') {
+      return '.avif'
+    }
+  }
+  const head = Buffer.from(bytes.subarray(0, Math.min(bytes.length, 1024)))
+    .toString('utf8')
+    .replace(/^\uFEFF/, '')
+    .trimStart()
+  if (
+    !/<html[\s>]/i.test(head)
+    && (
+      head.startsWith('<svg')
+      || ((head.startsWith('<?xml') || head.startsWith('<!DOCTYPE svg') || head.startsWith('<!--')) && head.includes('<svg'))
+    )
+  ) {
+    return '.svg'
+  }
+  return undefined
+}
+
+/**
  * Inspect leading magic bytes to verify an uploaded image matches its declared format.
  * @param bytes - raw uploaded file bytes.
  * @param ext - lowercased extension with leading dot.
  * @returns true when bytes match the allowed image format.
  */
 export function verifyImageMagicBytes(bytes: Uint8Array, ext: string): boolean {
-  if (bytes.length === 0) return false
-  switch (ext) {
-    case '.png':
-      return bytes.length >= 8
-        && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
-        && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
-    case '.jpg':
-    case '.jpeg':
-      return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff
-    case '.gif':
-      return bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38
-    case '.webp':
-      return bytes.length >= 12
-        && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
-        && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
-    case '.avif':
-      return bytes.length >= 12
-        && bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70
-    case '.svg': {
-      const head = Buffer.from(bytes.subarray(0, Math.min(bytes.length, 512))).toString('utf8').trimStart()
-      return head.startsWith('<svg') || head.startsWith('<?xml')
-    }
-    default:
-      return false
-  }
+  const sniffed = sniffImageExtension(bytes)
+  if (sniffed === undefined) return false
+  if (ext === '.jpeg') return sniffed === '.jpg'
+  return sniffed === ext
 }
 
 function extensionFromMime(mimeType: string | undefined): string {
@@ -102,7 +138,9 @@ export async function saveMarkdownImage(
     })
   }
 
-  const ext = lowerExtension(input.filename) || extensionFromMime(input.mimeType)
+  const declaredExt = lowerExtension(input.filename) || extensionFromMime(input.mimeType)
+  const sniffedExt = sniffImageExtension(input.bytes)
+  const ext = sniffedExt ?? declaredExt
   const mimeType = imageMimeTypeForPath(`file${ext}`)
   if (mimeType === undefined || !verifyImageMagicBytes(input.bytes, ext)) {
     throw new KbError('asset/unsupported-type', `Unsupported or corrupted image format "${ext || input.mimeType || 'unknown'}"`, {
@@ -118,7 +156,9 @@ export async function saveMarkdownImage(
 
   const digest = createHash('sha256').update(input.bytes).digest('hex').slice(0, 12)
   const dateTag = new Date().toISOString().slice(0, 10).replaceAll('-', '')
-  const rawStem = input.filename.slice(0, Math.max(0, input.filename.length - ext.length))
+  const rawStem = declaredExt !== '' && input.filename.toLowerCase().endsWith(declaredExt)
+    ? input.filename.slice(0, Math.max(0, input.filename.length - declaredExt.length))
+    : input.filename
   const safeStem = sanitizeSegment(rawStem, 'image').slice(0, 40)
   const storedName = `${dateTag}-${digest}-${safeStem}${ext}`
   const normalizedAssetsDir = kb.assetsDir.replace(/^\/+|\/+$/g, '')
@@ -137,12 +177,12 @@ export async function saveMarkdownImage(
   }
   try {
     await stat(absAssetPath)
-  } catch {
+  } catch (_missingAsset) {
     await atomicWriteFile(absAssetPath, input.bytes)
   }
 
   const relativePath = relativeAssetReference(docPath, assetRelPath)
-  const alt = safeStem === 'image' ? '' : safeStem
+  const alt = safeStem === 'image' || safeStem === 'blob' ? '' : safeStem
   return {
     kbId: kb.id,
     relativePath,

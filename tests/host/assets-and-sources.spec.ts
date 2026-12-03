@@ -12,6 +12,15 @@ const PNG_BYTES = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
   0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
 ])
+// Minimal valid JPEG SOI + APP0 header bytes
+const JPEG_BYTES = new Uint8Array([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+])
+// Minimal valid WebP RIFF....WEBP header bytes
+const WEBP_BYTES = new Uint8Array([
+  0x52, 0x49, 0x46, 0x46, 0x14, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50,
+  0x56, 0x50, 0x38, 0x20,
+])
 const PDF_BYTES = new TextEncoder().encode('%PDF-1.7\n1 0 obj\n<<>>\nendobj\n')
 const CSV_BYTES = new TextEncoder().encode('name,score\nAlice,98\n')
 
@@ -67,6 +76,50 @@ describe('assets and reference sources (M1)', () => {
       new Request('http://localhost/api/oh-my-knowledge/asset', { headers: { 'if-none-match': etag! } }),
     )
     expect(cachedRes.status).toBe(304)
+  })
+
+  it('sniffs true image format when browser clipboards upload JPEG/WebP bytes named image.png or blob', async () => {
+    const jpegClip = await saveMarkdownImage(kb, config, {
+      docPath: 'README.md',
+      filename: 'image.png',
+      mimeType: 'image/png',
+      bytes: JPEG_BYTES,
+    })
+    expect(jpegClip.mimeType).toBe('image/jpeg')
+    expect(jpegClip.relativePath.endsWith('-image.jpg')).toBe(true)
+    expect(jpegClip.markdown).toBe(`![](${jpegClip.relativePath})`)
+
+    const servedJpeg = await serveMarkdownAsset(
+      kb,
+      'README.md',
+      jpegClip.relativePath,
+      new Request('http://localhost/api/oh-my-knowledge/asset'),
+    )
+    expect(servedJpeg.status).toBe(200)
+    expect(servedJpeg.headers.get('content-type')).toBe('image/jpeg')
+
+    const webpBlob = await saveMarkdownImage(kb, config, {
+      docPath: 'notes/daily.md',
+      filename: 'blob',
+      bytes: WEBP_BYTES,
+    })
+    expect(webpBlob.mimeType).toBe('image/webp')
+    expect(webpBlob.relativePath.startsWith('../assets/')).toBe(true)
+    expect(webpBlob.relativePath.endsWith('-blob.webp')).toBe(true)
+    expect(webpBlob.markdown).toBe(`![](${webpBlob.relativePath})`)
+
+    const svgWithHeader = await saveMarkdownImage(kb, config, {
+      docPath: 'README.md',
+      filename: 'diagram.svg',
+      bytes: new TextEncoder().encode('<!-- Figma export -->\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>'),
+    })
+    expect(svgWithHeader.mimeType).toBe('image/svg+xml')
+
+    await expect(saveMarkdownImage(kb, config, {
+      docPath: 'README.md',
+      filename: 'spoof.svg',
+      bytes: new TextEncoder().encode('<!-- x --><!DOCTYPE html><html><body><svg></svg></body></html>'),
+    })).rejects.toMatchObject({ code: 'asset/unsupported-type' })
   })
 
   it('rejects spoofed image bytes, oversized images, and symlink asset escapes', async () => {

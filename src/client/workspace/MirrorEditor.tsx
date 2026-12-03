@@ -9,6 +9,7 @@ import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ResolvedInternalLink } from '../../shared/markdown-utils.ts'
 import type { DocPath, KnowledgeBaseId } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
+import { extractClipboardImages } from '../clipboard-images.ts'
 import type { NS } from '../locales.ts'
 import type { ActiveEditorSelection } from '../store.ts'
 import { MarkdownPreview } from './MarkdownPreview.tsx'
@@ -51,6 +52,7 @@ export function MirrorEditor({
   const previewScrollRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
   const syncingRef = useRef<'editor' | 'preview' | null>(null)
+  const applyingExternalRef = useRef(false)
   const latestOnChange = useRef(onChange)
   const latestOnSelection = useRef(onSelectionChange)
   const latestOnUpload = useRef(onUploadImage)
@@ -70,14 +72,19 @@ export function MirrorEditor({
     const mount = editorMountRef.current
     if (mount === null) return
 
-    const insertImage = async (view: EditorView, file: File) => {
-      const relPath = await latestOnUpload.current(file)
-      if (relPath === null) return
-      const snippet = `![](${relPath})`
-      const { from, to } = view.state.selection.main
+    const insertImages = async (view: EditorView, files: readonly File[], atPos?: number) => {
+      const snippets: string[] = []
+      for (const file of files) {
+        const relPath = await latestOnUpload.current(file)
+        if (relPath !== null) snippets.push(`![](${relPath})`)
+      }
+      if (snippets.length === 0) return
+      const joined = snippets.join('\n')
+      const from = atPos !== undefined ? Math.min(Math.max(0, atPos), view.state.doc.length) : view.state.selection.main.from
+      const to = atPos !== undefined ? from : view.state.selection.main.to
       view.dispatch({
-        changes: { from, to, insert: snippet },
-        selection: { anchor: from + snippet.length },
+        changes: { from, to, insert: joined },
+        selection: { anchor: from + joined.length },
       })
     }
 
@@ -91,7 +98,7 @@ export function MirrorEditor({
         EditorView.lineWrapping,
         keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap]),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
+          if (update.docChanged && !applyingExternalRef.current) {
             latestOnChange.current(update.state.doc.toString())
           }
           if (update.selectionSet) {
@@ -108,21 +115,20 @@ export function MirrorEditor({
         }),
         EditorView.domEventHandlers({
           paste(event, view) {
-            const files = Array.from(event.clipboardData?.files ?? [])
-            const image = files.find(f => f.type.startsWith('image/'))
-            if (image !== undefined) {
+            const images = extractClipboardImages(event.clipboardData)
+            if (images.length > 0) {
               event.preventDefault()
-              void insertImage(view, image)
+              void insertImages(view, images)
               return true
             }
             return false
           },
           drop(event, view) {
-            const files = Array.from(event.dataTransfer?.files ?? [])
-            const image = files.find(f => f.type.startsWith('image/'))
-            if (image !== undefined) {
+            const images = extractClipboardImages(event.dataTransfer)
+            if (images.length > 0) {
               event.preventDefault()
-              void insertImage(view, image)
+              const pos = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? undefined
+              void insertImages(view, images, pos)
               return true
             }
             return false
@@ -157,15 +163,20 @@ export function MirrorEditor({
     }
   }, [kbId, docPath])
 
-  // Apply external document refreshes (SSE / AI edit / conflict reload)
+  // Apply external document refreshes (SSE / AI edit / conflict reload) without echoing dirty state
   useEffect(() => {
     const view = viewRef.current
     if (view === null) return
     const current = view.state.doc.toString()
     if (current === value) return
-    view.dispatch({
-      changes: { from: 0, to: current.length, insert: value },
-    })
+    applyingExternalRef.current = true
+    try {
+      view.dispatch({
+        changes: { from: 0, to: current.length, insert: value },
+      })
+    } finally {
+      applyingExternalRef.current = false
+    }
   }, [externalRevision])
 
   // Jump to requested 1-based source line (e.g. from search hit, TOC, or Chat citation)

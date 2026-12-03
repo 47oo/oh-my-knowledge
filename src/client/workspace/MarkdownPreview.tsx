@@ -57,13 +57,20 @@ export function MarkdownPreview({
 
   const pathImages = useMemo<MarkdownPathImages>(() => ({
     resolve(rawSrc: string): string | undefined {
-      if (rawSrc.startsWith('http://') || rawSrc.startsWith('https://') || rawSrc.startsWith('data:')) {
+      if (
+        rawSrc === ''
+        || rawSrc.startsWith('http://')
+        || rawSrc.startsWith('https://')
+        || rawSrc.startsWith('data:')
+        || rawSrc.startsWith('blob:')
+        || rawSrc.startsWith('/api/oh-my-knowledge/')
+      ) {
         return rawSrc
       }
       const relativeUrl = api.buildAssetUrl(kbId, docPath, rawSrc, cacheTag)
       try {
         return new URL(relativeUrl, window.location.href).href
-      } catch {
+      } catch (_invalidBaseHref) {
         return relativeUrl
       }
     },

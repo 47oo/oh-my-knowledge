@@ -212,12 +212,17 @@ export function EditorPane({
   }, [api, kbId, docPath, onError])
 
   const handleToolbarImageChange = async (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0]
+    const selected = event.target.files !== null ? Array.from(event.target.files) : []
     event.target.value = ''
-    if (file === undefined) return
-    const rel = await handleUploadImage(file)
-    if (rel === null) return
-    const next = `${contentRef.current}${contentRef.current.endsWith('\n') ? '' : '\n'}![](${rel})\n`
+    if (selected.length === 0) return
+    const snippets: string[] = []
+    for (const file of selected) {
+      const rel = await handleUploadImage(file)
+      if (rel !== null) snippets.push(`![](${rel})`)
+    }
+    if (snippets.length === 0) return
+    const prefix = contentRef.current === '' || contentRef.current.endsWith('\n') ? '' : '\n'
+    const next = `${contentRef.current}${prefix}${snippets.join('\n')}\n`
     handleEdit(next)
     setExternalRevision(r => r + 1)
   }
@@ -256,6 +261,7 @@ export function EditorPane({
                 ref={imageInputRef}
                 className={css.hiddenInput}
                 type="file"
+                multiple
                 accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/svg+xml"
                 onChange={e => void handleToolbarImageChange(e)}
               />

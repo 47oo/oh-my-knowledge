@@ -1,12 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { defaultValueCtx, Editor, rootCtx } from '@milkdown/kit/core'
-import { commonmark } from '@milkdown/kit/preset/commonmark'
+import { defaultValueCtx, Editor, rootCtx, schemaCtx, serializerCtx } from '@milkdown/kit/core'
+import { commonmark, imageSchema } from '@milkdown/kit/preset/commonmark'
 import { gfm } from '@milkdown/kit/preset/gfm'
 import { clipboard } from '@milkdown/kit/plugin/clipboard'
 import { history } from '@milkdown/kit/plugin/history'
 import { listener, listenerCtx } from '@milkdown/kit/plugin/listener'
 import { trailing } from '@milkdown/kit/plugin/trailing'
-import { replaceAll } from '@milkdown/kit/utils'
+import { Fragment as ProseFragment, type Node as ProseNode } from '@milkdown/kit/prose/model'
+import { Plugin, PluginKey } from '@milkdown/kit/prose/state'
+import type { EditorView, NodeView } from '@milkdown/kit/prose/view'
+import { $prose, $view, replaceAll } from '@milkdown/kit/utils'
+import { ImageLightbox } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import {
   joinFrontmatterEnvelope,
@@ -16,6 +20,7 @@ import {
 } from '../../shared/markdown-utils.ts'
 import type { DocPath, KnowledgeBaseId } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
+import { extractClipboardImages } from '../clipboard-images.ts'
 import type { NS } from '../locales.ts'
 import type { ActiveEditorSelection } from '../store.ts'
 import css from './WysiwygEditor.module.css'
@@ -34,10 +39,24 @@ export interface WysiwygEditorProps {
   readonly onOpenInternalLink: (target: ResolvedInternalLink) => void
 }
 
+function isDirectExternalImageSrc(src: string): boolean {
+  return (
+    src === ''
+    || src.startsWith('http://')
+    || src.startsWith('https://')
+    || src.startsWith('data:')
+    || src.startsWith('blob:')
+    || src.startsWith('/api/oh-my-knowledge/')
+  )
+}
+
 /**
  * Milkdown (ProseMirror + Remark) WYSIWYG Markdown editor.
- * Preserves leading YAML frontmatter byte-for-byte outside CommonMark serialization,
- * and rewrites DOM `<img>` src to the authenticated Host asset route for live visual preview.
+ * - Uses a dedicated ProseMirror `NodeView` for `image` so `node.attrs.src` stays a pure portable relative path
+ *   (`./assets/...`) while the rendered `<img>` loads from `/api/oh-my-knowledge/asset` without DOMObserver corruption.
+ * - Registers a high-priority ProseMirror paste/drop plugin ahead of `@milkdown/plugin-clipboard` so copied images
+ *   (including browser/chat clipboards that include `text/html` alongside image bytes) upload to `<kb>/assets/` and
+ *   insert right at the cursor.
  */
 export function WysiwygEditor({
   api,
@@ -58,48 +77,160 @@ export function WysiwygEditor({
 
   const parsed = useMemo(() => parseFrontmatter(value), [value])
   const envelopeRef = useRef(parsed.rawEnvelope)
-  const latestBodyRef = useRef(parsed.body)
+  const latestPropBodyRef = useRef(parsed.body)
+  const editorBodyRef = useRef(parsed.body)
   const [ready, setReady] = useState(false)
+  const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null)
 
   latestOnChange.current = onChange
   latestOnUpload.current = onUploadImage
   envelopeRef.current = parsed.rawEnvelope
-  latestBodyRef.current = parsed.body
-
-  const rewriteDomImages = (root: HTMLElement | null) => {
-    if (root === null) return
-    const images = root.querySelectorAll('img')
-    for (const img of images) {
-      const raw = img.getAttribute('data-omk-raw-src') ?? img.getAttribute('src') ?? ''
-      if (raw === '' || raw.startsWith('http://') || raw.startsWith('https://') || raw.startsWith('data:') || raw.startsWith('/api/oh-my-knowledge/')) {
-        continue
-      }
-      img.setAttribute('data-omk-raw-src', raw)
-      img.src = api.buildAssetUrl(kbId, docPath, raw)
-    }
-  }
+  latestPropBodyRef.current = parsed.body
 
   useEffect(() => {
     const mountEl = hostRef.current
     if (mountEl === null) return
     let disposed = false
-    let observer: MutationObserver | null = null
     setReady(false)
 
+    const resolveDisplaySrc = (rawSrc: string): string => {
+      if (isDirectExternalImageSrc(rawSrc)) return rawSrc
+      const relativeRoute = api.buildAssetUrl(kbId, docPath, rawSrc)
+      try {
+        return new URL(relativeRoute, window.location.href).href
+      } catch (_invalidBaseHref) {
+        return relativeRoute
+      }
+    }
+
+    const kbImageNodeView = $view(imageSchema.node, () => (initialNode): NodeView => {
+      let currentNode = initialNode
+      const dom = document.createElement('img')
+      const syncDom = (node: ProseNode) => {
+        const rawSrc = typeof node.attrs.src === 'string' ? node.attrs.src : ''
+        const alt = typeof node.attrs.alt === 'string' ? node.attrs.alt : ''
+        const title = typeof node.attrs.title === 'string' ? node.attrs.title : ''
+        dom.src = resolveDisplaySrc(rawSrc)
+        dom.alt = alt
+        if (title !== '') dom.title = title
+        else dom.removeAttribute('title')
+      }
+      syncDom(currentNode)
+      return {
+        dom,
+        update(nextNode) {
+          if (nextNode.type !== currentNode.type) return false
+          currentNode = nextNode
+          syncDom(nextNode)
+          return true
+        },
+        ignoreMutation: () => true,
+      }
+    })
+
+    const uploadAndInsertImages = async (
+      view: EditorView,
+      serializeDoc: (doc: ProseNode) => string,
+      files: readonly File[],
+      dropPos?: number,
+    ) => {
+      const uploadedPaths: Array<{ relPath: string; alt: string }> = []
+      for (const file of files) {
+        const relPath = await latestOnUpload.current(file)
+        if (disposed || relPath === null) continue
+        const alt = file.name.replace(/\.[^.]+$/, '')
+        uploadedPaths.push({
+          relPath,
+          alt: alt === 'image' || alt === 'blob' || alt.startsWith('pasted-image') ? '' : alt,
+        })
+      }
+      if (disposed || uploadedPaths.length === 0) return
+
+      const imageType = view.state.schema.nodes.image
+      const paragraphType = view.state.schema.nodes.paragraph
+      if (imageType === undefined) return
+
+      const nodes: ProseNode[] = uploadedPaths.map(({ relPath, alt }) =>
+        imageType.create({ src: relPath, alt, title: '' }),
+      )
+      // Wrap in paragraphs when inserting at top-level doc boundaries that disallow bare inline nodes.
+      let tr = view.state.tr
+      const targetPos = dropPos !== undefined
+        ? Math.min(Math.max(0, dropPos), tr.doc.content.size)
+        : tr.selection.from
+      const $pos = tr.doc.resolve(targetPos)
+      const canInsertInline = $pos.parent.inlineContent
+
+      if (canInsertInline) {
+        const frag = ProseFragment.fromArray(nodes)
+        tr = dropPos !== undefined
+          ? tr.insert(targetPos, frag)
+          : tr.replaceSelectionWith(nodes[0]!, false)
+        if (dropPos === undefined && nodes.length > 1) {
+          let insertAt = tr.selection.to
+          for (let i = 1; i < nodes.length; i += 1) {
+            tr = tr.insert(insertAt, nodes[i]!)
+            insertAt += nodes[i]!.nodeSize
+          }
+        }
+      } else if (paragraphType !== undefined) {
+        const blocks = nodes.map(imgNode => paragraphType.create(null, imgNode))
+        tr = tr.insert(targetPos, ProseFragment.fromArray(blocks))
+      }
+
+      view.dispatch(tr.scrollIntoView())
+      const nextMarkdown = serializeDoc(view.state.doc)
+      if (nextMarkdown !== editorBodyRef.current) {
+        editorBodyRef.current = nextMarkdown
+        latestOnChange.current(joinFrontmatterEnvelope(envelopeRef.current, nextMarkdown))
+      }
+    }
+
+    const kbImagePasteDropPlugin = $prose((ctx) => {
+      // Ensure schema is initialized before attaching plugin.
+      ctx.get(schemaCtx)
+      const serializeDoc = (doc: ProseNode) => ctx.get(serializerCtx)(doc)
+      return new Plugin({
+        key: new PluginKey('OMK_IMAGE_PASTE_DROP'),
+        props: {
+          handlePaste(view, event) {
+            const images = extractClipboardImages(event.clipboardData)
+            if (images.length === 0) return false
+            event.preventDefault()
+            void uploadAndInsertImages(view, serializeDoc, images)
+            return true
+          },
+          handleDrop(view, event, _slice, moved) {
+            if (moved) return false
+            const images = extractClipboardImages(event.dataTransfer)
+            if (images.length === 0) return false
+            event.preventDefault()
+            const coords = view.posAtCoords({ left: event.clientX, top: event.clientY })
+            void uploadAndInsertImages(view, serializeDoc, images, coords?.pos)
+            return true
+          },
+        },
+      })
+    })
+
     const boot = async () => {
+      const initialBody = latestPropBodyRef.current
+      editorBodyRef.current = initialBody
       const editor = await Editor.make()
         .config((ctx) => {
           ctx.set(rootCtx, mountEl)
-          ctx.set(defaultValueCtx, latestBodyRef.current)
+          ctx.set(defaultValueCtx, initialBody)
           ctx.get(listenerCtx).markdownUpdated((_ctx, markdown, prevMarkdown) => {
-            if (!disposed && markdown !== prevMarkdown) {
-              latestBodyRef.current = markdown
+            if (!disposed && markdown !== prevMarkdown && markdown !== editorBodyRef.current) {
+              editorBodyRef.current = markdown
               latestOnChange.current(joinFrontmatterEnvelope(envelopeRef.current, markdown))
             }
           })
         })
         .use(commonmark)
         .use(gfm)
+        .use(kbImageNodeView)
+        .use(kbImagePasteDropPlugin)
         .use(history)
         .use(clipboard)
         .use(trailing)
@@ -112,66 +243,33 @@ export function WysiwygEditor({
       }
       editorRef.current = editor
       setReady(true)
-      rewriteDomImages(mountEl)
-
-      observer = new MutationObserver(() => rewriteDomImages(mountEl))
-      observer.observe(mountEl, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] })
     }
 
     void boot()
 
     return () => {
       disposed = true
-      observer?.disconnect()
       const current = editorRef.current
       editorRef.current = null
       if (current !== null) {
         void current.destroy()
       }
     }
-  }, [kbId, docPath])
+  }, [api, kbId, docPath])
 
-  // Apply external reloads (SSE hot-reload, conflict reload, AI edit) without recreating the editor.
+  // Apply external reloads (SSE hot-reload, conflict reload, AI edit, toolbar image button) without echoing dirty state.
   useEffect(() => {
     const editor = editorRef.current
     if (editor === null || !ready) return
-    const freshParsed = parseFrontmatter(value)
-    envelopeRef.current = freshParsed.rawEnvelope
-    if (freshParsed.body === latestBodyRef.current) return
-    latestBodyRef.current = freshParsed.body
-    editor.action(replaceAll(freshParsed.body))
-    rewriteDomImages(hostRef.current)
+    const freshBody = latestPropBodyRef.current
+    if (freshBody === editorBodyRef.current) return
+    editorBodyRef.current = freshBody
+    editor.action(replaceAll(freshBody, true))
   }, [externalRevision, ready])
-
-  const handlePasteOrDropFiles = async (files: readonly File[]) => {
-    const imageFile = files.find(f => f.type.startsWith('image/'))
-    if (imageFile === undefined) return
-    const relativePath = await latestOnUpload.current(imageFile)
-    if (relativePath === null) return
-    const nextBody = `${latestBodyRef.current}${latestBodyRef.current.endsWith('\n') ? '' : '\n'}![](${relativePath})\n`
-    latestBodyRef.current = nextBody
-    latestOnChange.current(joinFrontmatterEnvelope(envelopeRef.current, nextBody))
-    editorRef.current?.action(replaceAll(nextBody))
-    rewriteDomImages(hostRef.current)
-  }
 
   return (
     <div
       className={css.root}
-      onPaste={(event) => {
-        const files = Array.from(event.clipboardData?.files ?? [])
-        if (files.some(f => f.type.startsWith('image/'))) {
-          event.preventDefault()
-          void handlePasteOrDropFiles(files)
-        }
-      }}
-      onDrop={(event) => {
-        const files = Array.from(event.dataTransfer?.files ?? [])
-        if (files.some(f => f.type.startsWith('image/'))) {
-          event.preventDefault()
-          void handlePasteOrDropFiles(files)
-        }
-      }}
       onMouseUp={() => {
         const sel = window.getSelection()?.toString().trim() ?? ''
         if (sel === '') {
@@ -180,8 +278,14 @@ export function WysiwygEditor({
         }
         onSelectionChange({ startLine: parsed.bodyStartLine, endLine: parsed.bodyStartLine, text: sel })
       }}
+      onDoubleClick={(event) => {
+        const target = event.target
+        if (target instanceof HTMLImageElement && target.src) {
+          setLightbox({ src: target.src, alt: target.alt || '' })
+        }
+      }}
       onClick={(event) => {
-        const anchor = (event.target as HTMLElement | null)?.closest('a')
+        const anchor = event.target instanceof Element ? event.target.closest('a') : null
         if (anchor instanceof HTMLAnchorElement && (event.metaKey || event.ctrlKey)) {
           const href = anchor.getAttribute('href') ?? ''
           const resolved = resolveRelativeKbLink(docPath, href)
@@ -211,6 +315,14 @@ export function WysiwygEditor({
       )}
       {!ready && <div className={css.loading}>{t('editorLoading')}</div>}
       <div ref={hostRef} className={css.surface} />
+      {lightbox !== null && (
+        <ImageLightbox
+          src={lightbox.src}
+          alt={lightbox.alt}
+          labels={{ dialog: lightbox.alt || t('mdImagePreview'), close: t('mdClose') }}
+          onClose={() => setLightbox(null)}
+        />
+      )}
     </div>
   )
 }
