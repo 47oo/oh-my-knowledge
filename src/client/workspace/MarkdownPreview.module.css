@@ -11,15 +11,15 @@
   margin-bottom: 18px;
   padding: 10px 14px;
   border-radius: 8px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2));
-  background: var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.05));
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
   font-size: 12px;
 }
 
 .frontmatterSummary {
   cursor: pointer;
   font-weight: 500;
-  color: var(--dsw-alias-text-secondary, #6b7280);
+  color: var(--dsw-alias-label-secondary);
   user-select: none;
 }
 
@@ -31,7 +31,7 @@
 }
 
 .frontmatterKey {
-  color: var(--dsw-alias-text-tertiary, #6b7280);
+  color: var(--dsw-alias-label-tertiary);
   font-weight: 500;
 }
 
@@ -44,4 +44,33 @@
   max-width: 100%;
   border-radius: 6px;
   cursor: zoom-in;
+}
+
+.mermaidErrorCard {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+  font-size: 12px;
+}
+
+.mermaidErrorMsg {
+  color: var(--dsw-alias-state-error-primary);
+  margin-bottom: 6px;
+}
+
+.mermaidSource {
+  margin: 0;
+  overflow: auto;
+}
+
+.mermaidPending {
+  margin: 0;
+  font-size: 12px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.mermaidCanvas {
+  overflow: auto;
+  padding: 8px 0;
 }

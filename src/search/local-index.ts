@@ -93,6 +93,7 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
   private readonly docs = new Map<string, IndexedDocumentRecord>()
   private readonly inverted = new Map<string, Set<string>>()
   private readonly syncedKbs = new Set<KnowledgeBaseId>()
+  private readonly syncInflight = new Map<KnowledgeBaseId, Promise<void>>()
 
   constructor(
     private readonly registry: KnowledgeBaseRegistry,
@@ -163,10 +164,28 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
       buffer = []
     }
 
+    let inFence = false
+    let fenceChar = ''
+
     for (let i = 0; i < lines.length; i += 1) {
       const lineText = lines[i] ?? ''
       const lineNum = parsed.bodyStartLine + i
-      const headingMatch = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(lineText)
+      const fenceMatch = /^\s*(```+|~~~+)/.exec(lineText)
+      if (fenceMatch !== null) {
+        const marker = fenceMatch[1]![0]!
+        if (!inFence) {
+          inFence = true
+          fenceChar = marker
+        } else if (marker === fenceChar) {
+          inFence = false
+          fenceChar = ''
+        }
+        if (buffer.length === 0) blockStart = lineNum
+        buffer.push(lineText)
+        if (buffer.length >= 20) flush()
+        continue
+      }
+      const headingMatch = !inFence ? /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(lineText) : null
       if (headingMatch !== null) {
         flush()
         currentHeading = headingMatch[2]!.trim()
@@ -344,9 +363,15 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
       ? all.filter(kb => kbIds.includes(kb.id))
       : all
     for (const kb of targetKbs) {
-      if (kb.available && !this.syncedKbs.has(kb.id)) {
-        await this.syncKnowledgeBase(kb)
+      if (!kb.available || this.syncedKbs.has(kb.id)) continue
+      let task = this.syncInflight.get(kb.id)
+      if (task === undefined) {
+        task = this.syncKnowledgeBase(kb).finally(() => {
+          this.syncInflight.delete(kb.id)
+        })
+        this.syncInflight.set(kb.id, task)
       }
+      await task
     }
   }
 

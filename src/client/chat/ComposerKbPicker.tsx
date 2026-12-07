@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { MenuSurface } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { KB_PROJECTION_KEY } from '../../shared/projection.ts'
 import type { KnowledgeBaseId, KnowledgeBaseSummary } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
@@ -13,6 +15,7 @@ import css from './ComposerKbPicker.module.css'
 export interface ChatKbInjected {
   readonly api: KnowledgeClientApi
   readonly openKnowledgePanel: (kbId?: KnowledgeBaseId) => void
+  readonly refreshSessionProjections?: (sessionId: SessionId) => Promise<void>
 }
 
 type ComposerKbPickerProps =
@@ -34,6 +37,7 @@ export function ComposerKbPicker({
   t,
   api,
   openKnowledgePanel,
+  refreshSessionProjections,
 }: ComposerKbPickerProps) {
   const projection = useProjection(KB_PROJECTION_KEY)
   const [open, setOpen] = useState(false)
@@ -41,9 +45,19 @@ export function ComposerKbPicker({
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [errorText, setErrorText] = useState<string | null>(null)
-  const [popoverStyle, setPopoverStyle] = useState<CSSProperties>({})
+  const [optimisticIds, setOptimisticIds] = useState<KnowledgeBaseId[] | null>(null)
+  const [popoverStyle, setPopoverStyle] = useState<{
+    left?: number
+    top?: number
+    bottom?: number
+    maxHeight?: number
+  }>({})
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const popoverRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    setOptimisticIds(null)
+  }, [sessionId, projection?.kbIds])
 
   const refresh = useCallback(async () => {
     setLoading(true)
@@ -88,7 +102,7 @@ export function ComposerKbPicker({
     }
   }, [])
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     if (!open) return
     updatePosition()
     window.addEventListener('resize', updatePosition)
@@ -120,7 +134,7 @@ export function ComposerKbPicker({
 
   if (projection?.mode === 'kb-editor') return null
 
-  const attachedIds = (projection?.kbIds ?? []) as KnowledgeBaseId[]
+  const attachedIds = (optimisticIds ?? (projection?.kbIds ?? [])) as KnowledgeBaseId[]
   const attachedSet = new Set(attachedIds)
 
   const toggleKb = async (kbId: KnowledgeBaseId) => {
@@ -131,7 +145,9 @@ export function ComposerKbPicker({
       ? attachedIds.filter(id => id !== kbId)
       : [...attachedIds, kbId]
     try {
-      await api.setSessionBindings(sessionId, next)
+      const updated = await api.setSessionBindings(sessionId, next)
+      setOptimisticIds(updated.kbIds as KnowledgeBaseId[])
+      await refreshSessionProjections?.(sessionId)
     } catch (error: unknown) {
       setErrorText(error instanceof Error ? error.message : String(error))
     } finally {
@@ -159,7 +175,7 @@ export function ComposerKbPicker({
       </button>
 
       {open && typeof document !== 'undefined' && createPortal(
-        <div
+        <MenuSurface
           ref={popoverRef}
           className={css.popover}
           style={popoverStyle}
@@ -219,7 +235,7 @@ export function ComposerKbPicker({
               {t('chatKbManage')}
             </button>
           </div>
-        </div>,
+        </MenuSurface>,
         document.body,
       )}
     </div>

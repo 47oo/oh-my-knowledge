@@ -13,6 +13,7 @@ import {
   docSaveRequestSchema,
   docTreeRequestSchema,
   editsRevertRequestSchema,
+  editsStatusRequestSchema,
   KB_FETCH_ROUTES,
   KB_RPC_CHANNEL,
   KB_RPC_METHODS,
@@ -124,8 +125,8 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
     deps.onRegistryChanged?.()
   }
 
-  // 1. Authenticated unary RPC channel (requires webServer to be mounted on DSH Host)
-  ctx.inject(['connection', 'webServer' as never], (scope) => {
+  // 1. Authenticated unary RPC channel (`connection.rpc.handle` mounts on `webServer`)
+  ctx.inject(['connection', 'webServer'], (scope) => {
     scope.effect(() => scope.connection.rpc.handle(KB_RPC_CHANNEL, async (method, payload, signal, peer) => {
       if (peer.principal.kind !== 'owner') {
         return {
@@ -182,6 +183,8 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
           case KB_RPC_METHODS.kbRemove: {
             const req = kbRemoveRequestSchema.parse(payload)
             const removed = await registry.remove(req.kbId, { deleteFiles: req.deleteFiles })
+            await deps.searchIndex.removeKnowledgeBase(removed.record.id)
+            await deps.kbSessions.disposeForKnowledgeBase(removed.record.id)
             await syncWatchers()
             events.emit({ type: 'kb/changed', reason: 'removed', kbId: removed.record.id })
             return { ok: true, value: removed }
@@ -294,7 +297,8 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
             const agentsSvc = ctx.get('agents')
             const session = agentsSvc?.get(sessionId)?.session ?? sessionsSvc?.get(sessionId)
             if (session === undefined) {
-              throw new KbError('doc/not-found', `Open the conversation before attaching knowledge bases ("${sessionId}")`)
+              const queuedState = deps.sessionState.setPendingBindings(sessionId, validIds)
+              return { ok: true, value: queuedState }
             }
             const nextState = deps.sessionState.setBindings(session, validIds)
             const persistence = ctx.get('sessionPersistence' as never) as { flush?(s: Session): Promise<unknown> } | undefined
@@ -327,6 +331,18 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
             events.emit({ type: 'tree/changed', kbId: kb.id, path: reverted.restoredPath })
             deps.onDocumentChanged?.(kb.id, reverted.restoredPath)
             return { ok: true, value: reverted }
+          }
+          case KB_RPC_METHODS.editsStatus: {
+            const req = editsStatusRequestSchema.parse(payload)
+            try {
+              const entry = await deps.undoLog.get(req.editId)
+              return { ok: true, value: { exists: true, reverted: entry.reverted === true } }
+            } catch (error: unknown) {
+              if (error instanceof KbError && error.code === 'edit/not-found') {
+                return { ok: true, value: { exists: false, reverted: false } }
+              }
+              throw error
+            }
           }
           default:
             return {

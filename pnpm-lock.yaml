@@ -87,9 +87,15 @@ importers:
       '@deepseek-ai/dsh-client-ui-slots':
         specifier: link:../deepseek-harness/packages/client/ui-slots
         version: link:../deepseek-harness/packages/client/ui-slots
+      '@deepseek-ai/dsh-client-ui-theme':
+        specifier: link:../deepseek-harness/packages/client/ui-theme
+        version: link:../deepseek-harness/packages/client/ui-theme
       '@deepseek-ai/dsh-client-ui-tool':
         specifier: link:../deepseek-harness/packages/client/ui-tool
         version: link:../deepseek-harness/packages/client/ui-tool
+      '@deepseek-ai/dsh-error':
+        specifier: link:../deepseek-harness/packages/util/error
+        version: link:../deepseek-harness/packages/util/error
       '@deepseek-ai/dsh-office-kit':
         specifier: link:../deepseek-harness/packages/document/office-kit
         version: link:../deepseek-harness/packages/document/office-kit
@@ -105,6 +111,9 @@ importers:
       '@deepseek-ai/dsh-tools':
         specifier: link:../deepseek-harness/packages/core/tools
         version: link:../deepseek-harness/packages/core/tools
+      '@deepseek-ai/dsh-user-approval':
+        specifier: link:../deepseek-harness/packages/interaction/user-approval
+        version: link:../deepseek-harness/packages/interaction/user-approval
       '@deepseek-ai/schemastery':
         specifier: link:../deepseek-harness/vendor/schemastery
         version: link:../deepseek-harness/vendor/schemastery

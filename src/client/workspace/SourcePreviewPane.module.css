@@ -11,7 +11,7 @@
   align-items: center;
   gap: 8px;
   padding: 6px 12px;
-  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.16));
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
   flex-wrap: wrap;
 }
 
@@ -34,8 +34,9 @@
   font-size: 11px;
   padding: 2px 6px;
   border-radius: 999px;
-  background: var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.14));
-  color: var(--dsw-alias-text-secondary, #6b7280);
+  corner-shape: round;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
   text-transform: uppercase;
 }
 
@@ -45,12 +46,19 @@
   gap: 6px;
 }
 
+.headerToggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
 .noticeBanner {
   padding: 8px 14px;
   font-size: 12px;
-  background: var(--dsw-alias-warning-bg, rgba(245, 158, 11, 0.12));
-  color: var(--dsw-alias-warning-text, #b45309);
-  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(245, 158, 11, 0.25));
+  background: var(--dsw-alias-state-warn-tertiary);
+  color: var(--dsw-alias-state-warn-label);
+  border-bottom: 1px solid var(--dsw-alias-state-warn-primary);
 }
 
 .pdfFrame {
@@ -58,7 +66,7 @@
   width: 100%;
   min-height: 0;
   border: none;
-  background: var(--dsw-alias-bg-layer-1, #f5f5f5);
+  background: var(--dsw-alias-bg-layer-1);
 }
 
 .textScroll {
@@ -73,14 +81,14 @@
   margin: 0 auto 16px;
   padding: 14px 18px;
   border-radius: 10px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.18));
-  background: var(--dsw-alias-bg-layer-2, transparent);
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-card-fill);
 }
 
 .sectionHeader {
   font-size: 12px;
   font-weight: 500;
-  color: var(--dsw-alias-text-tertiary, #6b7280);
+  color: var(--dsw-alias-label-tertiary);
   margin-bottom: 8px;
 }
 
@@ -106,7 +114,7 @@
   justify-content: space-between;
   gap: 12px;
   padding: 8px 14px;
-  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.14));
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
   font-size: 12px;
   flex-wrap: wrap;
 }
@@ -132,7 +140,7 @@
 
 .dataTable th,
 .dataTable td {
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.18));
+  border: 0.5px solid var(--dsw-alias-border-l2);
   padding: 5px 8px;
   text-align: left;
   vertical-align: top;
@@ -143,20 +151,20 @@
 .dataTable thead th {
   position: sticky;
   top: 0;
-  background: var(--dsw-alias-bg-layer-2, #f3f4f6);
+  background: var(--dsw-alias-bg-layer-2);
   font-weight: 500;
   z-index: 1;
 }
 
 .rowNum {
-  color: var(--dsw-alias-text-tertiary, #9ca3af);
+  color: var(--dsw-alias-label-tertiary);
   user-select: none;
   width: 48px;
   text-align: right;
 }
 
 .highlightRow {
-  background: var(--dsw-alias-bg-selected, rgba(37, 99, 235, 0.12));
+  background: var(--dsw-alias-interactive-bg-active);
 }
 
 .rawPre {

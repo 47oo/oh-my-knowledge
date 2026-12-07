@@ -85,7 +85,7 @@ export function TableViewer({
         </div>
 
         <div className={css.actions}>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+          <label className={css.headerToggle}>
             <input
               type="checkbox"
               checked={firstRowHeader}

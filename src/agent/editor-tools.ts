@@ -1,3 +1,4 @@
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { InferValue } from '@deepseek-ai/dsh-tools'
 import { KbToolError, toKbToolError } from '../host/errors.ts'
@@ -72,8 +73,18 @@ export interface EditorWriteToolDeps {
   readonly events: KnowledgeEventBus
   readonly watcher: KnowledgeWatcher
   readonly onDocumentChanged?: (kbId: KnowledgeBaseId, path?: DocPath) => void
-  /** Optional confirmation callback for `kb_delete` (wired to DSH approval service when available). */
-  readonly confirmDelete?: (input: { kbId: KnowledgeBaseId; path: DocPath; preview: string; signal: AbortSignal }) => Promise<boolean>
+  /**
+   * Optional confirmation callback for `kb_delete` (wired to DSH `ctx.approval` when available).
+   * Return `'approved'` to proceed, `'declined'` to reject, or `'unavailable'` to fall back to `confirmed=true`.
+   */
+  readonly confirmDelete?: (input: {
+    kbId: KnowledgeBaseId
+    path: DocPath
+    preview: string
+    signal: AbortSignal
+    agent?: Agent
+    callId?: string
+  }) => Promise<'approved' | 'declined' | 'unavailable'>
 }
 
 function assertMarkdownOnly(path: string): void {
@@ -339,14 +350,22 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
         const preview = current.content.slice(0, 300)
 
         if (deps.confirmDelete !== undefined) {
-          const approved = await deps.confirmDelete({
+          const outcome = await deps.confirmDelete({
             kbId: kb.id,
             path: current.path,
             preview,
             signal: exec.signal,
+            agent: exec.agent,
+            callId: exec.callId,
           })
-          if (!approved) {
+          if (outcome === 'declined') {
             throw new KbToolError('KB_DELETE_UNCONFIRMED', `Deletion of "${current.path}" was declined by the user.`)
+          }
+          if (outcome === 'unavailable' && args.confirmed !== true) {
+            throw new KbToolError(
+              'KB_DELETE_UNCONFIRMED',
+              `Deleting "${current.path}" requires explicit user confirmation. Ask the user to confirm before retrying with confirmed=true.`,
+            )
           }
         } else if (args.confirmed !== true) {
           throw new KbToolError(

@@ -163,4 +163,43 @@ export class KnowledgeNavigationStore {
     this.store.set({ ...prev, pendingAiPrompt: null })
     return prev.pendingAiPrompt
   }
+
+  /** Clear active target (and prune history) when a file or folder is deleted. */
+  clearDeletedPath(kbId: KnowledgeBaseId, deletedPath: DocPath): void {
+    const prev = this.store.getSnapshot()
+    const matches = (target: KnowledgeNavTarget): boolean =>
+      target.kbId === kbId && (target.path === deletedPath || target.path.startsWith(`${deletedPath}/`))
+    const nextHistory = prev.history.filter(item => !matches(item))
+    const activeRemoved = prev.activeTarget !== null && matches(prev.activeTarget)
+    if (!activeRemoved && nextHistory.length === prev.history.length) return
+    const nextActive = activeRemoved ? null : prev.activeTarget
+    const nextIndex = nextActive !== null ? nextHistory.lastIndexOf(nextActive) : nextHistory.length - 1
+    this.store.set({
+      ...prev,
+      activeTarget: nextActive,
+      history: nextHistory,
+      historyIndex: nextIndex,
+      selection: activeRemoved ? null : prev.selection,
+    })
+  }
+
+  /** Update active target and navigation history when a file or folder is renamed/moved. */
+  renamePath(kbId: KnowledgeBaseId, fromPath: DocPath, toPath: DocPath): void {
+    const prev = this.store.getSnapshot()
+    const rewrite = (target: KnowledgeNavTarget): KnowledgeNavTarget => {
+      if (target.kbId !== kbId) return target
+      if (target.path === fromPath) return { ...target, path: toPath }
+      if (target.path.startsWith(`${fromPath}/`)) {
+        return { ...target, path: `${toPath}${target.path.slice(fromPath.length)}` as DocPath }
+      }
+      return target
+    }
+    const nextActive = prev.activeTarget !== null ? rewrite(prev.activeTarget) : null
+    const nextHistory = prev.history.map(rewrite)
+    this.store.set({
+      ...prev,
+      activeTarget: nextActive,
+      history: nextHistory,
+    })
+  }
 }

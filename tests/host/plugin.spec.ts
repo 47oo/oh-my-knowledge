@@ -38,8 +38,8 @@ describe('oh-my-knowledge Host plugin (M0)', () => {
       },
     }
 
-    ctx.provide('webServer' as never, {} as never)
     ctx.provide('connection', connectionStub as never)
+    ctx.provide('webServer', {} as never)
     const fork = await ctx.plugin(plugin, { defaultRoot: '/tmp/omk-root' })
 
     const handler = handlers.get(KB_RPC_CHANNEL)

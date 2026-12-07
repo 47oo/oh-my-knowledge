@@ -1,12 +1,12 @@
 import { randomBytes } from 'node:crypto'
-import { mkdir, readFile, realpath, rm, stat } from 'node:fs/promises'
+import { lstat, mkdir, readFile, realpath, rm, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { sanitizeSegment } from '../shared/path.ts'
 import type { KnowledgeBaseId, KnowledgeBaseRecord, KnowledgeBaseSummary } from '../shared/types.ts'
 import type { ResolvedKnowledgeConfig } from './config.ts'
 import { KbError } from './errors.ts'
-import { atomicWriteFile, countTreeFiles, createMarkdownDoc, listKnowledgeTree } from './fs-store.ts'
+import { atomicWriteFile, countTreeFiles, createMarkdownDoc, isWithinRoot, listKnowledgeTree } from './fs-store.ts'
 
 const recordSchema = z.object({
   id: z.string().min(1),
@@ -288,6 +288,9 @@ export class KnowledgeBaseRegistry {
       }
       let nextRoot = current.rootPath
       if (patch.rootPath !== undefined) {
+        if (current.kind === 'managed') {
+          throw new KbError('kb/bad-request', 'Cannot relocate rootPath of a managed knowledge base', { kbId })
+        }
         if (!isAbsolute(patch.rootPath)) {
           throw new KbError('kb/bad-request', `rootPath must be absolute: "${patch.rootPath}"`, { rootPath: patch.rootPath })
         }
@@ -338,8 +341,22 @@ export class KnowledgeBaseRegistry {
 
       let deletedFiles = false
       if (record.kind === 'managed' && options.deleteFiles === true) {
-        await rm(record.rootPath, { recursive: true, force: true })
-        deletedFiles = true
+        try {
+          const linkInfo = await lstat(record.rootPath)
+          if (linkInfo.isSymbolicLink()) {
+            throw new KbError('kb/path-outside-root', 'Refusing to recursively delete a symlinked managed directory', { kbId })
+          }
+          const realManagedRoot = await realpath(this.config.defaultRoot)
+          const realTarget = await realpath(record.rootPath)
+          if (realTarget === realManagedRoot || !isWithinRoot(realManagedRoot, realTarget)) {
+            throw new KbError('kb/path-outside-root', 'Refusing to delete a directory outside defaultRoot', { kbId })
+          }
+          await rm(realTarget, { recursive: true, force: true })
+          deletedFiles = true
+        } catch (error: unknown) {
+          const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+          if (code !== 'ENOENT') throw error
+        }
       }
       return { record, deletedFiles }
     })

@@ -3,6 +3,7 @@ import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
+import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, KnowledgeFileKind, TreeNode } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
 import type { NS } from '../locales.ts'
@@ -25,6 +26,8 @@ export interface KnowledgeNavActions {
   readonly toggleAiPanel: (force?: boolean) => void
   readonly setSelection: (selection: ActiveEditorSelection | null) => void
   readonly requestAiPrompt: (prompt: string) => void
+  readonly clearDeletedPath: (kbId: KnowledgeBaseId, path: DocPath) => void
+  readonly renamePath: (kbId: KnowledgeBaseId, fromPath: DocPath, toPath: DocPath) => void
 }
 
 /** Host API, observable navigation hook seat, and narrow actions injected into {@link KnowledgePage}. */
@@ -43,6 +46,7 @@ export function KnowledgePage({
   api,
   navActions,
   useNav,
+  useTheme,
   renderSlot,
   t,
 }: PropsRuntime<'main'>
@@ -50,6 +54,7 @@ export function KnowledgePage({
   & InjectFace<KnowledgePageInjected>
   & PropsLocale<typeof NS>) {
   const navState = useNav(state => state)
+  const colorScheme = useTheme(state => state.active.colorScheme)
   const latestNavRef = useRef(navState)
   latestNavRef.current = navState
 
@@ -156,6 +161,8 @@ export function KnowledgePage({
             onOpenFile={handleOpenFile}
             onRefreshKbs={refreshKbs}
             onRefreshTree={refreshTree}
+            onEntryDeleted={(kbId, path) => navActions.clearDeletedPath(kbId, path)}
+            onEntryRenamed={(kbId, fromPath, toPath) => navActions.renamePath(kbId, fromPath, toPath)}
             onError={setErrorMessage}
           />
         </div>
@@ -172,6 +179,7 @@ export function KnowledgePage({
               kbName={activeKb.name}
               docPath={activeTarget.path}
               targetLine={activeTarget.line}
+              colorScheme={colorScheme}
               mode={navState.editorMode}
               showOutline={navState.showOutline}
               showAiPanel={navState.showAiPanel}

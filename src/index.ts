@@ -55,12 +55,23 @@ export function apply(ctx: Context, input: Partial<KnowledgePluginConfig> = {}):
   sessionState.register(ctx)
 
   const events = new KnowledgeEventBus()
+  let disposed = false
+  const backgroundTasks = new Set<Promise<unknown>>()
+
+  const trackTask = (task: Promise<unknown>): void => {
+    backgroundTasks.add(task)
+    void task.finally(() => {
+      backgroundTasks.delete(task)
+    })
+  }
 
   const syncPath = (kbId: string, path?: string) => {
-    void registry.get(kbId).then(
-      kb => (path !== undefined ? searchIndex.syncFile(kb, path as DocPath, true) : searchIndex.syncKnowledgeBase(kb)),
+    if (disposed) return
+    const task = registry.get(kbId).then(
+      kb => (disposed ? undefined : path !== undefined ? searchIndex.syncFile(kb, path as DocPath, true) : searchIndex.syncKnowledgeBase(kb)),
       () => undefined,
     )
+    trackTask(task)
   }
 
   const watcher = new KnowledgeWatcher(events, config.watchDebounceMs, (kbId, path) => syncPath(kbId, path))
@@ -79,12 +90,17 @@ export function apply(ctx: Context, input: Partial<KnowledgePluginConfig> = {}):
     searchIndex,
     sessionState,
   })
-  void registry.preload().catch(() => undefined)
+  trackTask(registry.preload().catch(() => undefined))
 
-  ctx.effect(() => () => {
+  // Ordered teardown: stop admission, drain owned editor sessions and tracked background tasks,
+  // then close watcher and event bus so in-flight tool writes settle while dependencies stay usable.
+  ctx.effect(() => async () => {
+    disposed = true
+    await kbSessions.disposeAll()
+    await Promise.allSettled([...backgroundTasks])
     watcher.close()
     events.close()
-  }, 'oh-my-knowledge: watcher and events')
+  }, 'oh-my-knowledge: ordered host shutdown')
 
   registerHostTransport(ctx, {
     pluginVersion: PLUGIN_VERSION,

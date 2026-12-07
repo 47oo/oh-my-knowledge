@@ -62,4 +62,18 @@ describe('KnowledgeNavigationStore', () => {
     expect(nav.consumePendingAiPrompt()).toBe('Summarize report.pdf into a Markdown note.')
     expect(nav.consumePendingAiPrompt()).toBeNull()
   })
+
+  it('updates or clears active target and history when files or folders are renamed or deleted', () => {
+    const nav = new KnowledgeNavigationStore()
+    nav.openTarget({ kbId: KB_A, path: 'docs/a.md' as DocPath, fileKind: 'markdown' })
+    nav.openTarget({ kbId: KB_A, path: 'docs/sub/b.md' as DocPath, fileKind: 'markdown' })
+
+    nav.renamePath(KB_A, 'docs' as DocPath, 'guides' as DocPath)
+    expect(nav.getSnapshot().activeTarget?.path).toBe('guides/sub/b.md')
+    expect(nav.getSnapshot().history.map(item => item.path)).toEqual(['guides/a.md', 'guides/sub/b.md'])
+
+    nav.clearDeletedPath(KB_A, 'guides/sub' as DocPath)
+    expect(nav.getSnapshot().activeTarget).toBeNull()
+    expect(nav.getSnapshot().history.map(item => item.path)).toEqual(['guides/a.md'])
+  })
 })

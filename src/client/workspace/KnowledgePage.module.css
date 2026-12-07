@@ -5,7 +5,7 @@
   min-height: 0;
   padding-top: var(--dsh-frame-top-clearance, 0px);
   box-sizing: border-box;
-  color: var(--dsw-alias-text-primary, inherit);
+  color: var(--dsw-alias-label-primary);
 }
 
 .workspace {
@@ -39,7 +39,7 @@
   flex-direction: column;
   min-height: 0;
   min-width: 0;
-  border-left: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.18));
+  border-left: 0.5px solid var(--dsw-alias-border-l2);
 }
 
 .emptyCenter {
@@ -50,7 +50,7 @@
   justify-content: center;
   gap: 12px;
   padding: 24px;
-  color: var(--dsw-alias-text-secondary, #6b7280);
+  color: var(--dsw-alias-label-secondary);
   text-align: center;
 }
 
@@ -61,9 +61,9 @@
   gap: 12px;
   padding: 8px 14px;
   font-size: 13px;
-  background: var(--dsw-alias-error-bg, rgba(220, 38, 38, 0.1));
-  color: var(--dsw-alias-error-text, #dc2626);
-  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(220, 38, 38, 0.2));
+  background: var(--dsw-alias-code-diff-deleted);
+  color: var(--dsw-alias-state-error-primary);
+  border-bottom: 1px solid var(--dsw-alias-state-error-primary);
 }
 
 @media (max-width: 960px) {

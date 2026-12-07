@@ -21,7 +21,8 @@ export interface MirrorEditorProps {
   readonly docPath: DocPath
   readonly value: string
   readonly externalRevision: number
-  readonly targetLine?: number
+  readonly jumpTarget?: { readonly line: number; readonly seq: number }
+  readonly colorScheme: 'light' | 'dark'
   readonly cacheTag?: string
   readonly t: TranslateNS<typeof NS>
   readonly onChange: (nextMarkdown: string) => void
@@ -40,7 +41,8 @@ export function MirrorEditor({
   docPath,
   value,
   externalRevision,
-  targetLine,
+  jumpTarget,
+  colorScheme,
   cacheTag,
   t,
   onChange,
@@ -182,14 +184,14 @@ export function MirrorEditor({
   // Jump to requested 1-based source line (e.g. from search hit, TOC, or Chat citation)
   useEffect(() => {
     const view = viewRef.current
-    if (view === null || targetLine === undefined || targetLine < 1) return
-    const clamped = Math.min(targetLine, view.state.doc.lines)
+    if (view === null || jumpTarget === undefined || jumpTarget.line < 1) return
+    const clamped = Math.min(jumpTarget.line, view.state.doc.lines)
     const lineInfo = view.state.doc.line(clamped)
     view.dispatch({
       selection: { anchor: lineInfo.from },
       effects: EditorView.scrollIntoView(lineInfo.from, { y: 'center' }),
     })
-  }, [targetLine])
+  }, [jumpTarget])
 
   const handlePreviewScroll = () => {
     if (syncingRef.current === 'editor') return
@@ -219,6 +221,7 @@ export function MirrorEditor({
           kbId={kbId}
           docPath={docPath}
           content={previewText}
+          colorScheme={colorScheme}
           cacheTag={cacheTag}
           t={t}
           onOpenInternalLink={onOpenInternalLink}

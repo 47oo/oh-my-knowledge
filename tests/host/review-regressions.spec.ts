@@ -145,6 +145,7 @@ describe('Code review security & lifecycle regressions', () => {
         watcher,
         sessionState,
       })
+      ctx.effect(() => () => svc.disposeAll())
       ;[r1, r2] = await Promise.all([svc.getOrCreate(kb.id), svc.getOrCreate(kb.id)])
     })
 
@@ -169,5 +170,139 @@ describe('Code review security & lifecycle regressions', () => {
     events.close()
     await fork.dispose()
     expect(liveAgents.size).toBe(0)
+  })
+
+  it('refuses relocating rootPath on managed KBs and prevents arbitrary directory deletion', async () => {
+    const managed = await registry.createManaged({ name: 'Protected', initReadme: false })
+    const outsideDir = join(tmpRoot, 'important-user-dir')
+    await mkdir(outsideDir, { recursive: true })
+
+    await expect(
+      registry.update(managed.id, { rootPath: outsideDir }),
+    ).rejects.toMatchObject({ code: 'kb/bad-request' })
+  })
+
+  it('queues pending bindings for draft sessions and persists them when session/created fires', async () => {
+    const root = new Context()
+    const svc = new KbSessionStateService()
+    const fork = await root.plugin((ctx) => {
+      svc.register(ctx)
+    })
+
+    const draftId = 'sess_draft_1' as SessionId
+    const queued = svc.setPendingBindings(draftId, ['kb_a' as KnowledgeBaseId, 'kb_b' as KnowledgeBaseId])
+    expect(queued.kbIds).toEqual(['kb_a', 'kb_b'])
+
+    const session = Session.create(draftId)
+    root.emit('session/created', session)
+    expect(svc.stateOf(session).kbIds).toEqual(['kb_a', 'kb_b'])
+
+    await fork.dispose()
+  })
+
+  it('isolates KB editor agent tools via tools.restrict and wires kb_delete to ctx.approval', async () => {
+    const kb = await registry.createManaged({ name: 'Isolated', initReadme: false })
+    const root = new Context()
+    const restrictions: unknown[] = []
+    const registeredTools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>()
+    const approvalCalls: Array<{ toolName: string }> = []
+
+    root.provide('approval' as never, {
+      request: async (req: { toolName: string }) => {
+        approvalCalls.push({ toolName: req.toolName })
+        return 'rejected'
+      },
+    } as never)
+
+    const liveAgents = new Map<SessionId, { session: Session; ctx: Context }>()
+    root.provide('agents', {
+      get: (id: SessionId) => liveAgents.get(id),
+      create: async (opts: { sessionId: SessionId; setup?: (agentCtx: Context, agent: { session: Session; ctx: Context }) => void }) => {
+        const session = Session.create(opts.sessionId)
+        const agentCtx = new Context()
+        agentCtx.provide('tools' as never, {
+          restrict: (filter: unknown) => {
+            restrictions.push(filter)
+            return () => {}
+          },
+          register: (tool: { name: string; execute: (args: unknown, exec: unknown) => Promise<unknown> }) => {
+            registeredTools.set(tool.name, tool)
+            return () => { registeredTools.delete(tool.name) }
+          },
+        } as never)
+        const agent = { session, ctx: agentCtx }
+        liveAgents.set(opts.sessionId, agent)
+        opts.setup?.(agentCtx, agent)
+        return {
+          agent,
+          dispose: async () => { liveAgents.delete(opts.sessionId) },
+        }
+      },
+      resume: async () => { throw new Error('not persisted') },
+    } as never)
+
+    const undoLog = new KbUndoLog(join(tmpRoot, 'cache'))
+    const events = new KnowledgeEventBus()
+    const watcher = new KnowledgeWatcher(events, 50)
+    const sessionState = new KbSessionStateService()
+
+    const fork = await root.plugin(async (ctx) => {
+      sessionState.register(ctx)
+      const svc = new KbEditorSessionService(ctx, join(tmpRoot, 'storage'), {
+        registry,
+        undoLog,
+        events,
+        watcher,
+        sessionState,
+      })
+      await svc.getOrCreate(kb.id)
+      ctx.effect(() => () => svc.disposeAll())
+    })
+
+    expect(restrictions.length).toBeGreaterThan(0)
+    expect(registeredTools.has('kb_delete')).toBe(true)
+
+    const { writeFile } = await import('node:fs/promises')
+    await writeFile(join(kb.rootPath, 'target.md'), '# Target\n')
+    const kbDelete = registeredTools.get('kb_delete')!
+    await expect(
+      kbDelete.execute({ path: 'target.md', confirmed: true }, { signal: new AbortController().signal, callId: 'c1' }),
+    ).rejects.toMatchObject({ code: 'KB_DELETE_UNCONFIRMED' })
+    expect(approvalCalls).toEqual([{ toolName: 'kb_delete' }])
+
+    watcher.close()
+    events.close()
+    await fork.dispose()
+    expect(liveAgents.size).toBe(0)
+  })
+
+  it('writes non-null object payloads for cleared editor-context records so DSH conversation indexers never crash', async () => {
+    const { Session } = await import('@deepseek-ai/dsh-session')
+    const { createKbProjection, KbSessionStateService } = await import('../../src/agent/projection.ts')
+    const session = Session.create('session-ctx-null-test' as never)
+    const svc = new KbSessionStateService()
+    const def = createKbProjection()
+
+    svc.setEditorContext(session, { path: 'notes/a.md', fileKind: 'markdown' })
+    svc.setEditorContext(session, null)
+
+    let folded = def.init()
+    const recorded = session.snapshotEvents()
+    expect(recorded.length).toBeGreaterThanOrEqual(2)
+    for (const event of recorded) {
+      expect(typeof event.data).toBe('object')
+      expect(event.data).not.toBeNull()
+      folded = def.apply(folded, event)
+    }
+    expect(folded.editorContext).toBeNull()
+  })
+
+  it('uses single-brace {name} interpolation placeholders compatible with @deepseek-ai/dsh-client-locale', async () => {
+    const { en, zh } = await import('../../src/client/locales.ts')
+    for (const [localeName, dict] of [['en', en], ['zh', zh]] as const) {
+      for (const [key, value] of Object.entries(dict)) {
+        expect(value, `${localeName}.${key} must not contain double-brace placeholders`).not.toMatch(/\{\{.*\}\}/)
+      }
+    }
   })
 })

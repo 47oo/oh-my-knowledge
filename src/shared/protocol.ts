@@ -43,6 +43,7 @@ export const KB_RPC_METHODS = {
   kbSessionCreateNew: 'kbSession.createNew',
   kbSessionSetEditorContext: 'kbSession.setEditorContext',
   editsRevert: 'edits.revert',
+  editsStatus: 'edits.status',
 } as const
 
 /** Structured error codes returned across Host RPC and Fetch boundaries. */
@@ -197,4 +198,8 @@ export const kbSessionContextRequestSchema = z.object({
 export const editsRevertRequestSchema = z.object({
   editId: z.string().min(1),
   force: z.boolean().optional(),
+})
+
+export const editsStatusRequestSchema = z.object({
+  editId: z.string().min(1),
 })

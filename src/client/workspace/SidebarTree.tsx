@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent, type DragEvent } from 'react'
+import { useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent } from 'react'
 import { Button, FileTypeIcon, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, KnowledgeFileKind, TreeNode } from '../../shared/types.ts'
@@ -17,6 +17,8 @@ export interface SidebarTreeProps {
   readonly onOpenFile: (path: DocPath, fileKind: KnowledgeFileKind) => void
   readonly onRefreshKbs: (selectKbId?: KnowledgeBaseId) => Promise<void>
   readonly onRefreshTree: () => Promise<void>
+  readonly onEntryDeleted?: (kbId: KnowledgeBaseId, path: DocPath) => void
+  readonly onEntryRenamed?: (kbId: KnowledgeBaseId, fromPath: DocPath, toPath: DocPath) => void
   readonly onError: (message: string) => void
 }
 
@@ -46,6 +48,8 @@ export function SidebarTree({
   onOpenFile,
   onRefreshKbs,
   onRefreshTree,
+  onEntryDeleted,
+  onEntryRenamed,
   onError,
 }: SidebarTreeProps) {
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
@@ -177,11 +181,13 @@ export function SidebarTree({
         setModal(null)
         await onRefreshTree()
       } else if (modal.kind === 'rename' && activeKbId !== null) {
-        await api.moveEntry(activeKbId, modal.fromPath, pathInput.trim())
+        const moved = await api.moveEntry(activeKbId, modal.fromPath, pathInput.trim())
+        onEntryRenamed?.(activeKbId, moved.fromPath, moved.toPath)
         setModal(null)
         await onRefreshTree()
       } else if (modal.kind === 'delete' && activeKbId !== null) {
-        await api.deleteEntry(activeKbId, modal.path, modal.isFolder)
+        const deleted = await api.deleteEntry(activeKbId, modal.path, modal.isFolder)
+        onEntryDeleted?.(activeKbId, deleted.path)
         setModal(null)
         await onRefreshTree()
       }
@@ -202,7 +208,7 @@ export function SidebarTree({
           <div key={node.path}>
             <div
               className={css.row}
-              style={{ paddingLeft: `${8 + depth * 14}px` }}
+              style={{ '--omk-depth-indent': `${8 + depth * 14}px` } as CSSProperties}
               onClick={() => toggleFolder(node.path)}
             >
               <span>{isOpen ? '▾' : '▸'}</span>
@@ -213,6 +219,7 @@ export function SidebarTree({
                   type="button"
                   className={css.miniBtn}
                   title={t('newNote')}
+                  aria-label={t('newNote')}
                   onClick={() => openModal({ kind: 'create-note', dirPrefix: `${node.path}/` })}
                 >
                   +
@@ -221,14 +228,16 @@ export function SidebarTree({
                   type="button"
                   className={css.miniBtn}
                   title={t('newFolder')}
+                  aria-label={t('newFolder')}
                   onClick={() => openModal({ kind: 'create-folder', dirPrefix: `${node.path}/` })}
                 >
-                  📁
+                  /
                 </button>
                 <button
                   type="button"
                   className={css.miniBtn}
                   title={t('rename')}
+                  aria-label={t('rename')}
                   onClick={() => openModal({ kind: 'rename', fromPath: node.path })}
                 >
                   ✎
@@ -237,6 +246,7 @@ export function SidebarTree({
                   type="button"
                   className={css.miniBtn}
                   title={t('delete')}
+                  aria-label={t('delete')}
                   onClick={() => openModal({ kind: 'delete', path: node.path, isFolder: true })}
                 >
                   ×
@@ -253,7 +263,7 @@ export function SidebarTree({
         <div
           key={node.path}
           className={`${css.row} ${isActive ? css.rowActive : ''}`}
-          style={{ paddingLeft: `${20 + depth * 14}px` }}
+          style={{ '--omk-depth-indent': `${20 + depth * 14}px` } as CSSProperties}
           onClick={() => onOpenFile(node.path, node.fileKind)}
         >
           <FileTypeIcon path={node.name} size={16} />
@@ -264,6 +274,7 @@ export function SidebarTree({
               type="button"
               className={css.miniBtn}
               title={t('rename')}
+              aria-label={t('rename')}
               onClick={() => openModal({ kind: 'rename', fromPath: node.path })}
             >
               ✎
@@ -272,6 +283,7 @@ export function SidebarTree({
               type="button"
               className={css.miniBtn}
               title={t('delete')}
+              aria-label={t('delete')}
               onClick={() => openModal({ kind: 'delete', path: node.path, isFolder: false })}
             >
               ×
@@ -285,7 +297,11 @@ export function SidebarTree({
     <aside
       className={`${css.sidebar} ${dragOver ? css.dropActive : ''}`}
       onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
-      onDragLeave={() => setDragOver(false)}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setDragOver(false)
+        }
+      }}
       onDrop={handleDrop}
     >
       <div className={css.kbHeader}>
@@ -302,10 +318,12 @@ export function SidebarTree({
             </option>
           ))}
         </select>
-        <Button variant="ghost" onClick={() => openModal({ kind: 'create-kb' })} title={t('createKb')}>+</Button>
-        <Button variant="ghost" onClick={() => openModal({ kind: 'mount-kb' })} title={t('mountKb')}>📂</Button>
+        <Button variant="ghost" onClick={() => openModal({ kind: 'create-kb' })} title={t('createKb')} aria-label={t('createKb')}>+</Button>
+        <Button variant="ghost" onClick={() => openModal({ kind: 'mount-kb' })} title={t('mountKb')} aria-label={t('mountKb')}>
+          <FileTypeIcon kind="folder" size={14} />
+        </Button>
         {activeKb && (
-          <Button variant="ghost" onClick={() => openModal({ kind: 'remove-kb', kb: activeKb })} title={t('kbRemove')}>×</Button>
+          <Button variant="ghost" onClick={() => openModal({ kind: 'remove-kb', kb: activeKb })} title={t('kbRemove')} aria-label={t('kbRemove')}>×</Button>
         )}
       </div>
 
@@ -407,7 +425,7 @@ export function SidebarTree({
                     : t('kbRemoveConfirmMounted', { name: modal.kb.name })}
                 </p>
                 {modal.kb.kind === 'managed' && (
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                  <label className={css.checkboxRow}>
                     <input
                       type="checkbox"
                       checked={deleteDiskFiles}

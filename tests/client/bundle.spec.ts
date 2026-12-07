@@ -131,6 +131,7 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
           StateDot: () => null,
           FileTypeIcon: () => null,
           Input: () => null,
+          MenuSurface: () => null,
           Modal: () => null,
           SegmentedControl: () => null,
           MarkdownText: () => null,

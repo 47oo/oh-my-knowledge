@@ -6,6 +6,7 @@ import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-user-approval'
 import type { KnowledgeEventBus } from '../host/events-stream.ts'
 import { KbError } from '../host/errors.ts'
 import { atomicWriteFile } from '../host/fs-store.ts'
@@ -38,6 +39,7 @@ export class KbEditorSessionService {
   private readonly inflightByKb = new Map<KnowledgeBaseId, Promise<KbSessionResult>>()
   private readonly attachedContexts = new WeakSet<Context>()
   private loaded = false
+  private disposed = false
   private writeQueue: Promise<unknown> = Promise.resolve()
   private readonly storePath: string
 
@@ -75,12 +77,34 @@ export class KbEditorSessionService {
     this.ctx.on('agent/disposed', ({ agent }) => {
       this.ownedHandles.delete(agent.session.id)
     })
+  }
 
-    this.ctx.effect(() => async () => {
-      const handles = [...this.ownedHandles.values()]
-      this.ownedHandles.clear()
-      await Promise.allSettled(handles.map(handle => handle.dispose()))
-    }, 'oh-my-knowledge: kb editor agent handles')
+  /** Stop admitting new editor sessions and await disposal of every owned AgentHandle. */
+  async disposeAll(): Promise<void> {
+    this.disposed = true
+    const handles = [...this.ownedHandles.values()]
+    this.ownedHandles.clear()
+    await Promise.allSettled(handles.map(handle => handle.dispose()))
+  }
+
+  /** Dispose and forget any active editor session handles bound to a removed knowledge base. */
+  async disposeForKnowledgeBase(kbId: KnowledgeBaseId): Promise<void> {
+    await this.ensureLoaded()
+    const history = this.historyByKb.get(kbId) ?? []
+    const active = this.activeByKb.get(kbId)
+    const ids = new Set<SessionId>(active !== undefined ? [active, ...history] : history)
+    this.activeByKb.delete(kbId)
+    this.historyByKb.delete(kbId)
+    const handles: AgentHandle[] = []
+    for (const id of ids) {
+      const handle = this.ownedHandles.get(id)
+      if (handle !== undefined) {
+        this.ownedHandles.delete(id)
+        handles.push(handle)
+      }
+    }
+    await Promise.allSettled(handles.map(handle => handle.dispose()))
+    await this.persist()
   }
 
   private attachEditorTools(agentCtx: Context, sessionId: SessionId, kbId: KnowledgeBaseId): void {
@@ -94,28 +118,42 @@ export class KbEditorSessionService {
       events: this.deps.events,
       watcher: this.deps.watcher,
       onDocumentChanged: this.deps.onDocumentChanged,
-      confirmDelete: async ({ path, preview, signal }) => {
-        const approvalSvc = this.ctx.get('approvals' as never) as {
-          request?: (req: {
-            sessionId: SessionId
-            title: string
-            description: string
-            risk?: string
-          }, signal?: AbortSignal) => Promise<{ decision?: string; approved?: boolean }>
-        } | undefined
-        if (approvalSvc?.request !== undefined) {
-          const decision = await approvalSvc.request({
-            sessionId,
-            title: `Delete Markdown note: ${path}`,
-            description: `The Knowledge Base AI assistant wants to delete "${path}".\n\nPreview:\n${preview}`,
-            risk: 'high',
-          }, signal)
-          return decision.approved === true || decision.decision === 'allow' || decision.decision === 'approve'
+      confirmDelete: async ({ path, preview, signal, agent, callId }) => {
+        const approvalSvc = this.ctx.get('approval')
+        const targetAgent = agent ?? this.ctx.get('agents')?.get(sessionId)
+        if (approvalSvc === undefined || targetAgent === undefined) {
+          return 'unavailable'
         }
-        return false
+        const outcome = await approvalSvc.request({
+          agent: targetAgent,
+          toolName: 'kb_delete',
+          ...(callId !== undefined ? { callId: callId as never } : {}),
+          reason: `Delete Markdown note "${path}".\n\nPreview:\n${preview}`,
+          signal,
+        })
+        if (outcome === 'allowed-once') return 'approved'
+        if (outcome === 'unavailable') return 'unavailable'
+        return 'declined'
       },
     })
     agentCtx.inject(['tools'], (scope) => {
+      // Isolate KB editor agents from preset shell/filesystem tools (such as `minimal`'s persistent-bash)
+      // while keeping the 4 read-only KB tools and this scope's own `.md`-only write tools.
+      try {
+        scope.effect(
+          () => scope.tools.restrict({ allow: ['kb_list', 'kb_search', 'kb_read', 'kb_render_page'] }),
+          'oh-my-knowledge: restrict editor inherited tools',
+        )
+      } catch (_unregisteredReadOnlyTools) {
+        try {
+          scope.effect(
+            () => scope.tools.restrict({ allow: [] }),
+            'oh-my-knowledge: restrict editor inherited tools',
+          )
+        } catch (_unscopedTestCtx) {
+          // Minimal unit-test agent contexts without scope metadata skip restriction.
+        }
+      }
       for (const tool of tools) {
         scope.effect(() => scope.tools.register(tool), `oh-my-knowledge: editor tool ${tool.name}`)
       }
@@ -164,6 +202,9 @@ export class KbEditorSessionService {
    * @returns session ID and history list for this KB.
    */
   getOrCreate(kbId: KnowledgeBaseId): Promise<KbSessionResult> {
+    if (this.disposed) {
+      return Promise.reject(new KbError('kb/path-unavailable', 'Knowledge Base editor session service is disposed'))
+    }
     const existingInflight = this.inflightByKb.get(kbId)
     if (existingInflight !== undefined) return existingInflight
 
@@ -171,6 +212,9 @@ export class KbEditorSessionService {
       await this.deps.sessionState.ready()
       await this.ensureLoaded()
       await this.deps.registry.get(kbId)
+      if (this.disposed) {
+        throw new KbError('kb/path-unavailable', 'Knowledge Base editor session service is disposed')
+      }
 
       const existingId = this.activeByKb.get(kbId)
       if (existingId !== undefined) {
@@ -186,9 +230,14 @@ export class KbEditorSessionService {
                 this.attachEditorTools(agentCtx, agent.session.id, kbId)
               },
             })
+            if (this.disposed) {
+              await resumed.dispose()
+              throw new KbError('kb/path-unavailable', 'Knowledge Base editor session service is disposed')
+            }
             this.ownedHandles.set(resumed.agent.session.id, resumed)
             return { sessionId: existingId, history: this.historyByKb.get(kbId) ?? [existingId] }
-          } catch (_missingPersistedSession) {
+          } catch (error: unknown) {
+            if (error instanceof KbError) throw error
             // Persisted session was deleted or pruned; fall through to create a fresh side session.
           }
         }
@@ -208,6 +257,9 @@ export class KbEditorSessionService {
    * @returns newly created session ID and updated KB session history.
    */
   async createNew(kbId: KnowledgeBaseId): Promise<KbSessionResult> {
+    if (this.disposed) {
+      throw new KbError('kb/path-unavailable', 'Knowledge Base editor session service is disposed')
+    }
     await this.deps.sessionState.ready()
     await this.ensureLoaded()
     return await this.createNewInternal(kbId)
@@ -215,6 +267,9 @@ export class KbEditorSessionService {
 
   private createNewInternal(kbId: KnowledgeBaseId): Promise<KbSessionResult> {
     return this.enqueue(async () => {
+      if (this.disposed) {
+        throw new KbError('kb/path-unavailable', 'Knowledge Base editor session service is disposed')
+      }
       const kb = await this.deps.registry.get(kbId)
       const agents = this.ctx.get('agents')
       if (agents === undefined) {
@@ -225,7 +280,9 @@ export class KbEditorSessionService {
       const handle = await agents.create({
         sessionId,
         meta: {
-          origin: 'side',
+          // Runtime dsh-session / ui-workspace accept 'side' to exclude KB editor sessions from the main sidebar;
+          // cast bridges older prebuilt @deepseek-ai/dsh-agent declarations that narrowed origin to 'subagent'.
+          origin: 'side' as never,
           agentPreset: 'minimal',
           cwd: kb.rootPath,
         },
@@ -234,6 +291,10 @@ export class KbEditorSessionService {
           this.attachEditorTools(agentCtx, agent.session.id, kbId)
         },
       })
+      if (this.disposed) {
+        await handle.dispose()
+        throw new KbError('kb/path-unavailable', 'Knowledge Base editor session service is disposed')
+      }
       this.ownedHandles.set(handle.agent.session.id, handle)
 
       this.activeByKb.set(kbId, sessionId)
@@ -248,12 +309,15 @@ export class KbEditorSessionService {
 
   /**
    * Update the active file & text selection context for a live KB editor Session.
+   * Rejects non-editor sessions so editor selection updates cannot pollute Main Chat logs.
    * @param sessionId - KB editor Session ID.
    * @param context - active open file + optional text selection, or null.
    */
   setEditorContext(sessionId: SessionId, context: KbEditorContext | null): void {
     const agent: Agent | undefined = this.ctx.get('agents')?.get(sessionId)
     if (agent === undefined) return
+    const state = this.deps.sessionState.stateOf(agent.session)
+    if (state.mode !== 'kb-editor') return
     this.deps.sessionState.setEditorContext(agent.session, context)
   }
 }

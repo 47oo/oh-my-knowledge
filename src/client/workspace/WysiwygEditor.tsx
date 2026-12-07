@@ -13,6 +13,7 @@ import { $prose, $view, replaceAll } from '@milkdown/kit/utils'
 import { ImageLightbox } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import {
+  extractHeadings,
   joinFrontmatterEnvelope,
   parseFrontmatter,
   resolveRelativeKbLink,
@@ -32,11 +33,22 @@ export interface WysiwygEditorProps {
   readonly value: string
   /** Monotonic counter bumped only on external reload / document switch so typing doesn't reset cursor. */
   readonly externalRevision: number
+  readonly jumpTarget?: { readonly line: number; readonly seq: number }
   readonly t: TranslateNS<typeof NS>
   readonly onChange: (nextMarkdown: string) => void
   readonly onUploadImage: (file: File) => Promise<string | null>
   readonly onSelectionChange: (selection: ActiveEditorSelection | null) => void
   readonly onOpenInternalLink: (target: ResolvedInternalLink) => void
+}
+
+function estimateSelectionLines(body: string, bodyStartLine: number, selectedText: string): { startLine: number; endLine: number } {
+  const firstLineSnippet = selectedText.split('\n', 1)[0]?.trim() ?? ''
+  const normalizedBody = body.replace(/\r\n/g, '\n')
+  const matchIdx = firstLineSnippet !== '' ? normalizedBody.indexOf(firstLineSnippet) : -1
+  const startOffset = matchIdx >= 0 ? normalizedBody.slice(0, matchIdx).split('\n').length - 1 : 0
+  const lineSpan = Math.max(0, selectedText.split('\n').length - 1)
+  const startLine = bodyStartLine + startOffset
+  return { startLine, endLine: startLine + lineSpan }
 }
 
 function isDirectExternalImageSrc(src: string): boolean {
@@ -64,16 +76,20 @@ export function WysiwygEditor({
   docPath,
   value,
   externalRevision,
+  jumpTarget,
   t,
   onChange,
   onUploadImage,
   onSelectionChange,
   onOpenInternalLink,
 }: WysiwygEditorProps) {
+  const rootRef = useRef<HTMLDivElement | null>(null)
   const hostRef = useRef<HTMLDivElement | null>(null)
   const editorRef = useRef<Editor | null>(null)
   const latestOnChange = useRef(onChange)
   const latestOnUpload = useRef(onUploadImage)
+  const latestOnSelection = useRef(onSelectionChange)
+  const hadSelectionRef = useRef(false)
 
   const parsed = useMemo(() => parseFrontmatter(value), [value])
   const envelopeRef = useRef(parsed.rawEnvelope)
@@ -84,6 +100,7 @@ export function WysiwygEditor({
 
   latestOnChange.current = onChange
   latestOnUpload.current = onUploadImage
+  latestOnSelection.current = onSelectionChange
   envelopeRef.current = parsed.rawEnvelope
   latestPropBodyRef.current = parsed.body
 
@@ -267,17 +284,64 @@ export function WysiwygEditor({
     editor.action(replaceAll(freshBody, true))
   }, [externalRevision, ready])
 
+  // Track both mouse and keyboard selections inside the WYSIWYG surface with real line numbers.
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const onSelChange = () => {
+      const mount = hostRef.current
+      if (mount === null) return
+      const selection = window.getSelection()
+      if (selection === null || selection.isCollapsed || selection.rangeCount === 0) {
+        if (hadSelectionRef.current) {
+          hadSelectionRef.current = false
+          latestOnSelection.current(null)
+        }
+        return
+      }
+      const anchorNode = selection.anchorNode
+      if (anchorNode === null || !mount.contains(anchorNode)) return
+      const text = selection.toString().trim()
+      if (text === '') {
+        if (hadSelectionRef.current) {
+          hadSelectionRef.current = false
+          latestOnSelection.current(null)
+        }
+        return
+      }
+      hadSelectionRef.current = true
+      const { startLine, endLine } = estimateSelectionLines(latestPropBodyRef.current, parsed.bodyStartLine, text)
+      latestOnSelection.current({ startLine, endLine, text })
+    }
+    document.addEventListener('selectionchange', onSelChange)
+    return () => document.removeEventListener('selectionchange', onSelChange)
+  }, [parsed.bodyStartLine])
+
+  // Jump to requested 1-based source line (e.g. from TOC outline, search hit, or kb:// citation).
+  useEffect(() => {
+    const mount = hostRef.current
+    if (!ready || mount === null || jumpTarget === undefined || jumpTarget.line < 1) return
+    const headings = extractHeadings(value)
+    const targetHeading = headings.find(h => h.line === jumpTarget.line)
+    if (targetHeading !== undefined) {
+      const headingEls = mount.querySelectorAll('h1, h2, h3, h4, h5, h6')
+      const matchEl = Array.from(headingEls).find(el => el.textContent?.trim() === targetHeading.text)
+      if (matchEl !== undefined) {
+        matchEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        return
+      }
+    }
+    const scroller = rootRef.current
+    if (scroller !== null) {
+      const totalLines = Math.max(1, value.split('\n').length)
+      const ratio = Math.min(1, Math.max(0, (jumpTarget.line - 1) / totalLines))
+      scroller.scrollTop = ratio * Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+    }
+  }, [jumpTarget, ready, value])
+
   return (
     <div
+      ref={rootRef}
       className={css.root}
-      onMouseUp={() => {
-        const sel = window.getSelection()?.toString().trim() ?? ''
-        if (sel === '') {
-          onSelectionChange(null)
-          return
-        }
-        onSelectionChange({ startLine: parsed.bodyStartLine, endLine: parsed.bodyStartLine, text: sel })
-      }}
       onDoubleClick={(event) => {
         const target = event.target
         if (target instanceof HTMLImageElement && target.src) {

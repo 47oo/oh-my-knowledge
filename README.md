@@ -54,14 +54,15 @@ Optional settings can be customized in your DSH profile's `cordis.yml` under `oh
 | `maxIndexedTableRows` | `10000` | Maximum rows indexed per Excel sheet or CSV/TSV file. |
 | `watchDebounceMs` | `300` | Debounce window (ms) for filesystem watcher updates. |
 
-All plugin state (registry, search index, extracted text cache, KB editor session map, and undo log) lives exclusively outside your knowledge base directories under `$DSH_HOME/storage/oh-my-knowledge/` and `$DSH_HOME/cache/oh-my-knowledge/`.
+All persisted plugin state (registry, extracted text cache, KB editor session map, and undo log) lives exclusively outside your knowledge base directories under `$DSH_HOME/storage/oh-my-knowledge/` and `$DSH_HOME/cache/oh-my-knowledge/` (the full-text inverted index is rebuilt incrementally in memory from cached extractions and Markdown files).
 
 ## Development
 
 ```sh
 pnpm run typecheck   # Typecheck Host and Client compiler faces
 pnpm run build       # Emit types + Host ESM bundle + Client DSH bundle
-pnpm run test        # Run Vitest unit, extractor, search, agent, and bundle tests
+pnpm run test        # Run source-plane unit, extractor, search, and agent tests
+pnpm run test:bundle # Run built-artifact bundle verification (after pnpm run build)
 pnpm run clean       # Remove build outputs
 ```
 

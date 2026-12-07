@@ -17,15 +17,15 @@
   margin: 0 auto 18px;
   padding: 10px 14px;
   border-radius: 8px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2));
-  background: var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.05));
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
   font-size: 12px;
 }
 
 .frontmatterSummary {
   cursor: pointer;
   font-weight: 500;
-  color: var(--dsw-alias-text-secondary, #6b7280);
+  color: var(--dsw-alias-label-secondary);
   user-select: none;
 }
 
@@ -37,7 +37,7 @@
 }
 
 .frontmatterKey {
-  color: var(--dsw-alias-text-tertiary, #6b7280);
+  color: var(--dsw-alias-label-tertiary);
   font-weight: 500;
 }
 
@@ -51,7 +51,7 @@
   min-height: 60vh;
   line-height: 1.7;
   font-size: var(--dsh-content-font-size, 15px);
-  color: var(--dsw-alias-text-primary, inherit);
+  color: var(--dsw-alias-label-primary);
 }
 
 .surface :global(.ProseMirror h1) { font-size: 1.85em; margin: 1.1em 0 0.5em; }
@@ -61,14 +61,14 @@
 .surface :global(.ProseMirror blockquote) {
   margin: 12px 0;
   padding: 4px 14px;
-  border-left: 3px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.35));
-  color: var(--dsw-alias-text-secondary, #6b7280);
+  border-left: 3px solid var(--dsw-alias-border-l3);
+  color: var(--dsw-alias-label-secondary);
 }
 
 .surface :global(.ProseMirror pre) {
   padding: 12px 14px;
   border-radius: 8px;
-  background: var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.08));
+  background: var(--dsw-alias-markdown-code-block);
   font-family: var(--dsh-font-family-code, ui-monospace, monospace);
   font-size: 13px;
   overflow: auto;
@@ -79,7 +79,7 @@
   font-size: 0.9em;
   padding: 1px 4px;
   border-radius: 4px;
-  background: var(--dsw-alias-bg-layer-2, rgba(128, 128, 128, 0.1));
+  background: var(--dsw-alias-markdown-inline-code);
 }
 
 .surface :global(.ProseMirror pre code) {
@@ -95,7 +95,7 @@
 
 .surface :global(.ProseMirror th),
 .surface :global(.ProseMirror td) {
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
+  border: 0.5px solid var(--dsw-alias-border-l2);
   padding: 6px 10px;
   text-align: left;
 }
@@ -108,5 +108,5 @@
 .loading {
   padding: 24px;
   font-size: 13px;
-  color: var(--dsw-alias-text-tertiary, #6b7280);
+  color: var(--dsw-alias-label-tertiary);
 }

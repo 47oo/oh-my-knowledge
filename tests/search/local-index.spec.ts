@@ -77,4 +77,15 @@ describe('LocalKnowledgeIndex (M4)', () => {
     const newTerm = await index.search({ query: '完全不同', kbIds: [kb1.id] })
     expect(newTerm).toHaveLength(1)
   })
+
+  it('ignores hash comments inside fenced code blocks when tracking section headings', async () => {
+    const kb = await registry.createManaged({ name: 'CodeDocs', initReadme: false })
+    await writeFile(
+      join(kb.rootPath, 'script.md'),
+      '# Real Heading\n\n```bash\n# Fake Comment Heading\necho "unique_needle_xyz"\n```\n',
+    )
+    const hits = await index.search({ query: 'unique_needle_xyz', kbIds: [kb.id] })
+    expect(hits).toHaveLength(1)
+    expect(hits[0]!.matchedHeading).toBe('Real Heading')
+  })
 })

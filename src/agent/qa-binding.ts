@@ -1,11 +1,14 @@
 import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-agent'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type { SourceExtractorService } from '../extract/service.ts'
 import type { KnowledgeBaseRegistry } from '../host/registry.ts'
 import type { LocalKnowledgeIndex } from '../search/local-index.ts'
 import type { KnowledgeBaseId } from '../shared/types.ts'
-import type { KbSessionStateService } from './projection.ts'
+import { KB_RECORD_TYPES, type KbSessionStateService } from './projection.ts'
 import { createReadOnlyKbTools, type ToolImageAttachmentRef } from './tools.ts'
 
 export interface QaBindingDeps {
@@ -31,11 +34,55 @@ export function installMainChatQaBinding(ctx: Context, deps: QaBindingDeps): voi
   }
 
   const readOnlyTools = createReadOnlyKbTools({ ...deps, saveImage })
+  const readOnlyToolNames = readOnlyTools.map(tool => tool.name)
 
   ctx.inject(['tools'], (scope) => {
     for (const tool of readOnlyTools) {
       scope.effect(() => scope.tools.register(tool), `oh-my-knowledge: tool ${tool.name}`)
     }
+
+    // Dynamically hide read-only KB tools from ordinary sessions with zero attached KBs
+    // so unrelated conversations pay zero tool-schema token/KV-cache overhead.
+    const hiddenMasks = new WeakMap<Agent, () => void>()
+
+    const syncAgentVisibility = (agent: Agent): void => {
+      const state = deps.sessionState.stateOf(agent.session)
+      const needsKbTools = state.mode === 'kb-editor' || state.kbIds.length > 0
+      const existingMask = hiddenMasks.get(agent)
+      if (needsKbTools) {
+        if (existingMask !== undefined) {
+          hiddenMasks.delete(agent)
+          existingMask()
+        }
+      } else if (existingMask === undefined && agent.ctx.get('tools') !== undefined) {
+        try {
+          hiddenMasks.set(agent, agent.ctx.tools.restrict({ deny: readOnlyToolNames }))
+        } catch (_unscopedAgentCtx) {
+          // Minimal unit-test agent contexts without scope metadata skip per-agent restriction.
+        }
+      }
+    }
+
+    scope.on('agent/created', ({ agent }) => {
+      syncAgentVisibility(agent)
+      return undefined
+    })
+
+    scope.on('session/event', (session, event) => {
+      const record = pluginRecordOf(event)
+      if (
+        record === undefined
+        || (record.type !== KB_RECORD_TYPES.bindings && record.type !== KB_RECORD_TYPES.editorSession)
+      ) {
+        return
+      }
+      const agent = scope.get('agents')?.get(session.id)
+      if (agent !== undefined) syncAgentVisibility(agent)
+    })
+
+    scope.on('agent/disposed', ({ agent }) => {
+      hiddenMasks.delete(agent)
+    })
   })
 
   ctx.inject(['systemPrompt'], (scope) => {

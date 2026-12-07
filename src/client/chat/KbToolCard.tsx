@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { DiffBlock, type DiffBlockLabels, type DiffHunk } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
@@ -76,6 +76,24 @@ export function KbToolCard(props: KbToolCardProps) {
     expand: (hidden: number) => t('kbEditExpand', { count: hidden }),
   }), [t])
 
+  const editMeta = phase === 'result' && !props.block.isError ? extractKbEditMeta(props.block.meta) : null
+  const editId = editMeta?.editId
+
+  // Restore persisted revert state across virtual-list remounts and page reloads.
+  useEffect(() => {
+    if (editId === undefined) return
+    const controller = new AbortController()
+    void api.getEditStatus(editId, controller.signal).then(
+      (status) => {
+        if (!controller.signal.aborted && status.reverted) {
+          setReverted(true)
+        }
+      },
+      () => undefined,
+    )
+    return () => controller.abort()
+  }, [api, editId])
+
   if (phase === 'preparing' || phase === 'start') {
     const pendingPath = phase === 'start' ? extractTargetPathFromArgs(props.block.args) : ''
     return (
@@ -107,7 +125,6 @@ export function KbToolCard(props: KbToolCardProps) {
     )
   }
 
-  const editMeta = extractKbEditMeta(block.meta)
   if (editMeta === null) {
     return (
       <div className={css.card}>

@@ -35,7 +35,7 @@ export interface KbAiSidebarOwnerProps {
 
 export interface KbAiSidebarInjected {
   readonly api: KnowledgeClientApi
-  readonly retainSession: (sessionId: SessionId) => SessionReference | undefined
+  readonly retainSession: (sessionId: SessionId) => Promise<SessionReference | undefined>
   readonly consumePendingAiPrompt: () => string | null
 }
 
@@ -100,9 +100,15 @@ export function KbAiSidebar({
   const [errorText, setErrorText] = useState<string | null>(null)
   const [creatingNew, setCreatingNew] = useState(false)
   const activeRef = useRef<SessionReference | null>(null)
+  const mountedRef = useRef(true)
+  const requestSeqRef = useRef(0)
 
-  const mountSession = useCallback((id: string) => {
-    const next = retainSession(id as SessionId)
+  const mountSession = useCallback(async (id: string, seq: number) => {
+    const next = await retainSession(id as SessionId)
+    if (!mountedRef.current || requestSeqRef.current !== seq) {
+      next?.release()
+      return
+    }
     if (next === undefined) {
       setErrorText(t('kbAiUnavailable'))
       setLoading(false)
@@ -118,40 +124,49 @@ export function KbAiSidebar({
   }, [retainSession, t])
 
   useEffect(() => {
-    let cancelled = false
+    const seq = ++requestSeqRef.current
     setLoading(true)
     setErrorText(null)
 
-    void api.getOrCreateKbSession(kbId).then(
-      (res) => {
-        if (cancelled) return
-        mountSession(res.sessionId)
-      },
-      (error: unknown) => {
-        if (cancelled) return
+    void (async () => {
+      try {
+        const res = await api.getOrCreateKbSession(kbId)
+        if (!mountedRef.current || requestSeqRef.current !== seq) return
+        await mountSession(res.sessionId, seq)
+      } catch (error: unknown) {
+        if (!mountedRef.current || requestSeqRef.current !== seq) return
         setLoading(false)
         setErrorText(error instanceof Error ? error.message : String(error))
-      },
-    )
-
-    return () => {
-      cancelled = true
-    }
+      }
+    })()
   }, [api, kbId, mountSession])
 
   // Release retained SessionReference cleanly on unmount.
-  useEffect(() => () => {
-    activeRef.current?.release()
-    activeRef.current = null
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      requestSeqRef.current += 1
+      activeRef.current?.release()
+      activeRef.current = null
+    }
   }, [])
 
-  // Sync active open document/reference & editor selection to the Host session log.
+  // Debounce syncing active open document/reference & editor selection to the Host session log
+  // so mouse-drag selection updates never spam RPCs or bloat durable session records.
   useEffect(() => {
     if (sessionId === null) return
-    const context = activeDocPath !== null && activeFileKind !== null
-      ? { path: activeDocPath, fileKind: activeFileKind, selection }
-      : null
-    void api.setKbEditorContext(sessionId, context).catch(() => undefined)
+    const controller = new AbortController()
+    const timer = setTimeout(() => {
+      const context = activeDocPath !== null && activeFileKind !== null
+        ? { path: activeDocPath, fileKind: activeFileKind, selection }
+        : null
+      void api.setKbEditorContext(sessionId, context, controller.signal).catch(() => undefined)
+    }, 400)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
   }, [api, sessionId, activeDocPath, activeFileKind, selection])
 
   // Dispatch any one-shot prompt queued by SourcePreviewPane ("Create note with AI").
@@ -167,15 +182,18 @@ export function KbAiSidebar({
 
   const handleNewSession = async () => {
     if (creatingNew) return
+    const seq = ++requestSeqRef.current
     setCreatingNew(true)
     setErrorText(null)
     try {
       const res = await api.createNewKbSession(kbId)
-      mountSession(res.sessionId)
+      if (!mountedRef.current || requestSeqRef.current !== seq) return
+      await mountSession(res.sessionId, seq)
     } catch (error: unknown) {
+      if (!mountedRef.current || requestSeqRef.current !== seq) return
       setErrorText(error instanceof Error ? error.message : String(error))
     } finally {
-      setCreatingNew(false)
+      if (mountedRef.current) setCreatingNew(false)
     }
   }
 

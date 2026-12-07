@@ -7,6 +7,7 @@ import type { ILayout, MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/cli
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
+import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
 import type {} from '@deepseek-ai/dsh-client-ui-tool/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { parseKbCitationUrl } from '../shared/citation.ts'
@@ -65,6 +66,8 @@ export function apply(ctx: ClientContext): void {
     toggleAiPanel: force => nav.toggleAiPanel(force),
     setSelection: sel => nav.setSelection(sel),
     requestAiPrompt: prompt => nav.requestAiPrompt(prompt),
+    clearDeletedPath: (kbId, path) => nav.clearDeletedPath(kbId, path),
+    renamePath: (kbId, fromPath, toPath) => nav.renamePath(kbId, fromPath, toPath),
   }
 
   const openKnowledgePanel = (kbId?: KnowledgeBaseId) => {
@@ -84,11 +87,19 @@ export function apply(ctx: ClientContext): void {
     openKnowledgePanel(kbId)
   }
 
-  const retainSession = (sessionId: SessionId) =>
-    getSessions()?.retain(sessionId, {
+  const retainSession = async (sessionId: SessionId) => {
+    const sessions = getSessions()
+    if (sessions === undefined) return undefined
+    const retain = () => sessions.retain(sessionId, {
       source: 'ohMyKnowledge',
       facets: { conversation: true },
     })
+    if (sessions.list.getSnapshot().byId[sessionId] !== undefined) {
+      return retain()
+    }
+    await sessions.refresh()
+    return retain()
+  }
 
   const pageInjected: KnowledgePageInjected = {
     api,
@@ -100,7 +111,10 @@ export function apply(ctx: ClientContext): void {
     retainSession,
     consumePendingAiPrompt: () => nav.consumePendingAiPrompt(),
   }
-  const chatKbInjected: ChatKbInjected = { api, openKnowledgePanel }
+  const refreshSessionProjections = (sessionId: SessionId): Promise<void> =>
+    getSessions()?.refreshProjections(sessionId) ?? Promise.resolve()
+
+  const chatKbInjected: ChatKbInjected = { api, openKnowledgePanel, refreshSessionProjections }
   const toolCardInjected: KbToolCardInjected = { api, openKbTarget }
 
   ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({

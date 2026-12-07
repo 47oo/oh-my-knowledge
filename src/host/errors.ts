@@ -1,3 +1,4 @@
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import { ToolArgsError, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
 import type { KbErrorCode } from '../shared/protocol.ts'
 
@@ -29,19 +30,11 @@ export type KbToolErrorCode =
   | 'KB_DELETE_UNCONFIRMED'
   | 'KB_EXTRACT_FAILED'
 
-type HarnessErrorConstructor = new (
-  message: string,
-  code: string,
-  options?: ErrorOptions,
-) => Error & { readonly code: string }
-
-const HarnessErrorBase = Object.getPrototypeOf(ToolContextUnavailableError) as HarnessErrorConstructor
-
 /**
  * Domain `HarnessError` subclass thrown by Knowledge Base Agent tools so `dsh-tools`
  * preserves `error.info = { name: 'KbToolError', code }` in durable `tool/result` records.
  */
-export class KbToolError extends HarnessErrorBase {
+export class KbToolError extends HarnessError {
   declare readonly code: KbToolErrorCode
 
   constructor(code: KbToolErrorCode, message: string, options?: ErrorOptions) {

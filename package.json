@@ -51,6 +51,7 @@
         "@deepseek-ai/dsh-client-ui-renderer",
         "@deepseek-ai/dsh-client-ui-session",
         "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-theme",
         "@deepseek-ai/dsh-client-ui-tool"
       ]
     }
@@ -60,7 +61,9 @@
     "build:types": "tsc -p tsconfig.host.json && tsc -p tsconfig.client.json",
     "build:bundle": "tsdown",
     "build": "pnpm run build:types && pnpm run build:bundle",
-    "test": "vitest run",
+    "test": "vitest run --exclude tests/client/bundle.spec.ts",
+    "test:bundle": "vitest run tests/client/bundle.spec.ts",
+    "test:all": "pnpm run test && pnpm run build && pnpm run test:bundle",
     "test:watch": "vitest",
     "clean": "rm -rf lib coverage"
   },
@@ -97,12 +100,15 @@
     "@deepseek-ai/dsh-client-ui-session": "link:../deepseek-harness/packages/client/ui-session",
     "@deepseek-ai/dsh-client-ui-sidebar": "link:../deepseek-harness/packages/client/ui-sidebar",
     "@deepseek-ai/dsh-client-ui-slots": "link:../deepseek-harness/packages/client/ui-slots",
+    "@deepseek-ai/dsh-client-ui-theme": "link:../deepseek-harness/packages/client/ui-theme",
     "@deepseek-ai/dsh-client-ui-tool": "link:../deepseek-harness/packages/client/ui-tool",
+    "@deepseek-ai/dsh-error": "link:../deepseek-harness/packages/util/error",
     "@deepseek-ai/dsh-office-kit": "link:../deepseek-harness/packages/document/office-kit",
     "@deepseek-ai/dsh-session": "link:../deepseek-harness/packages/core/session",
     "@deepseek-ai/dsh-session-projection": "link:../deepseek-harness/packages/session/session-projection",
     "@deepseek-ai/dsh-system-prompt": "link:../deepseek-harness/packages/core/system-prompt",
     "@deepseek-ai/dsh-tools": "link:../deepseek-harness/packages/core/tools",
+    "@deepseek-ai/dsh-user-approval": "link:../deepseek-harness/packages/interaction/user-approval",
     "@deepseek-ai/schemastery": "link:../deepseek-harness/vendor/schemastery",
     "@milkdown/kit": "^7.6.4",
     "@types/js-yaml": "^4.0.9",

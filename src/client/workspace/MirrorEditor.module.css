@@ -2,7 +2,7 @@
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 0.5px minmax(0, 1fr);
 }
 
 .editorCol {
@@ -31,7 +31,7 @@
 }
 
 .divider {
-  background: var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2));
+  background: var(--dsw-alias-border-l2);
 }
 
 .previewCol {

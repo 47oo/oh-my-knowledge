@@ -98,8 +98,8 @@ export function SourcePreviewPane({
     <div className={css.pane}>
       <div className={css.topbar}>
         <div className={css.navBtns}>
-          <Button variant="ghost" disabled={!canGoBack} onClick={onGoBack} title={t('back')}>←</Button>
-          <Button variant="ghost" disabled={!canGoForward} onClick={onGoForward} title={t('forward')}>→</Button>
+          <Button variant="ghost" disabled={!canGoBack} onClick={onGoBack} title={t('back')} aria-label={t('back')}>←</Button>
+          <Button variant="ghost" disabled={!canGoForward} onClick={onGoForward} title={t('forward')} aria-label={t('forward')}>→</Button>
         </div>
 
         <div className={css.breadcrumb} title={`${kbName} / ${path}`}>
@@ -127,7 +127,7 @@ export function SourcePreviewPane({
           </Button>
           <Button
             variant="primary"
-            onClick={() => onCreateNoteWithAi(`Please read "${path}" and create a well-structured Markdown summary note in this knowledge base.`)}
+            onClick={() => onCreateNoteWithAi(t('sourceCreateNotePrompt', { path }))}
           >
             {t('sourceToNote')}
           </Button>
@@ -162,7 +162,11 @@ export function SourcePreviewPane({
           {extracted?.sections.map((section, idx) => (
             <section key={idx} className={css.sectionCard}>
               <div className={css.sectionHeader}>
-                {section.title ?? (section.locator.kind === 'page' ? `Page ${section.locator.page}` : `Section ${idx + 1}`)}
+                {section.title ?? (
+                  section.locator.kind === 'page'
+                    ? t('sourceSectionPage', { page: section.locator.page })
+                    : t('sourceSectionFallback', { index: idx + 1 })
+                )}
               </div>
               <pre className={css.sectionBody}>{section.text || '—'}</pre>
             </section>

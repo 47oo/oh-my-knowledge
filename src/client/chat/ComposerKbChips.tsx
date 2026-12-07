@@ -24,6 +24,7 @@ export function ComposerKbChips({
   t,
   api,
   openKnowledgePanel,
+  refreshSessionProjections,
 }: ComposerKbChipsProps) {
   const projection = useProjection(KB_PROJECTION_KEY)
   const [byId, setById] = useState<Record<string, KnowledgeBaseSummary>>({})
@@ -52,7 +53,9 @@ export function ComposerKbChips({
 
   const detach = (kbId: KnowledgeBaseId) => {
     const next = attachedIds.filter(id => id !== kbId)
-    void api.setSessionBindings(sessionId, next).catch(() => undefined)
+    void api.setSessionBindings(sessionId, next)
+      .then(() => refreshSessionProjections?.(sessionId))
+      .catch(() => undefined)
   }
 
   return (

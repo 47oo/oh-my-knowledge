@@ -11,7 +11,7 @@
   align-items: center;
   gap: 8px;
   padding: 6px 12px;
-  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.16));
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
   flex-wrap: wrap;
 }
 
@@ -33,13 +33,21 @@
 
 .statusText {
   font-size: 12px;
-  color: var(--dsw-alias-text-tertiary, #6b7280);
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .controls {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+}
+
+.controls button {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .conflictBar {
@@ -48,9 +56,9 @@
   justify-content: space-between;
   gap: 12px;
   padding: 8px 14px;
-  background: var(--dsw-alias-warning-bg, rgba(245, 158, 11, 0.12));
-  color: var(--dsw-alias-warning-text, #b45309);
-  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(245, 158, 11, 0.25));
+  background: var(--dsw-alias-state-warn-tertiary);
+  color: var(--dsw-alias-state-warn-label);
+  border-bottom: 1px solid var(--dsw-alias-state-warn-primary);
   font-size: 13px;
 }
 
@@ -82,7 +90,7 @@
 .outline {
   width: 220px;
   flex-shrink: 0;
-  border-left: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.16));
+  border-left: 0.5px solid var(--dsw-alias-border-l2);
   overflow: auto;
   padding: 12px 10px;
   display: flex;
@@ -93,8 +101,14 @@
 .outlineTitle {
   font-size: 12px;
   font-weight: 500;
-  color: var(--dsw-alias-text-tertiary, #6b7280);
+  color: var(--dsw-alias-label-tertiary);
   margin-bottom: 4px;
+  padding-inline: 6px;
+}
+
+.outlineEmpty {
+  font-size: 12px;
+  color: var(--dsw-alias-label-tertiary);
   padding-inline: 6px;
 }
 
@@ -102,19 +116,21 @@
   border: none;
   background: transparent;
   text-align: left;
-  padding: 4px 6px;
+  padding: 4px 6px 4px var(--omk-indent, 6px);
   border-radius: 5px;
   font-size: 12px;
-  color: var(--dsw-alias-text-secondary, inherit);
+  color: var(--dsw-alias-label-secondary);
   cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.outlineItem:hover {
-  background: var(--dsw-alias-bg-hover, rgba(128, 128, 128, 0.1));
-  color: var(--dsw-alias-text-primary, inherit);
+@media (hover: hover) {
+  .outlineItem:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
 }
 
 .hiddenInput {

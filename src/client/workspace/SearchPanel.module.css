@@ -1,7 +1,7 @@
 .panel {
   display: flex;
   flex-direction: column;
-  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.16));
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2);
   padding: 8px 10px;
   gap: 6px;
 }
@@ -14,19 +14,20 @@
 }
 
 .chip {
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+  border: 0.5px solid var(--dsw-alias-border-l2);
   background: transparent;
-  color: var(--dsw-alias-text-secondary, inherit);
+  color: var(--dsw-alias-label-secondary);
   font-size: 11px;
   padding: 2px 7px;
   border-radius: 999px;
+  corner-shape: round;
   cursor: pointer;
 }
 
 .chipActive {
-  background: var(--dsw-alias-bg-selected, rgba(37, 99, 235, 0.14));
-  border-color: var(--dsw-alias-brand-primary, #2563eb);
-  color: var(--dsw-alias-text-primary, inherit);
+  background: var(--dsw-alias-state-business-tertiary);
+  border-color: var(--dsw-alias-state-business-primary);
+  color: var(--dsw-alias-label-primary);
   font-weight: 500;
 }
 
@@ -48,11 +49,13 @@
   text-align: left;
   background: transparent;
   cursor: pointer;
-  color: inherit;
+  color: var(--dsw-alias-label-primary);
 }
 
-.hit:hover {
-  background: var(--dsw-alias-bg-hover, rgba(128, 128, 128, 0.1));
+@media (hover: hover) {
+  .hit:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
 .hitHeader {
@@ -73,7 +76,7 @@
 
 .hitMeta {
   font-size: 11px;
-  color: var(--dsw-alias-text-tertiary, #6b7280);
+  color: var(--dsw-alias-label-tertiary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -82,19 +85,19 @@
 .snippet {
   font-size: 11px;
   line-height: 1.45;
-  color: var(--dsw-alias-text-secondary, #6b7280);
+  color: var(--dsw-alias-label-secondary);
   word-break: break-word;
 }
 
 .mark {
-  background: rgba(250, 204, 21, 0.35);
-  color: inherit;
+  background: var(--dsw-alias-state-warn-tertiary);
+  color: var(--dsw-alias-label-primary);
   border-radius: 2px;
   padding: 0 1px;
 }
 
 .empty {
   font-size: 12px;
-  color: var(--dsw-alias-text-tertiary, #6b7280);
+  color: var(--dsw-alias-label-tertiary);
   padding: 6px 4px;
 }

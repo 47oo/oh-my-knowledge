@@ -167,11 +167,11 @@ export class KnowledgeClientApi {
     return this.call(KB_RPC_METHODS.bindingsSet, { sessionId, kbIds }, signal)
   }
 
-  getOrCreateKbSession(kbId: KnowledgeBaseId, signal?: AbortSignal): Promise<{ sessionId: string; kbId: KnowledgeBaseId }> {
+  getOrCreateKbSession(kbId: KnowledgeBaseId, signal?: AbortSignal): Promise<{ sessionId: string; history: readonly string[] }> {
     return this.call(KB_RPC_METHODS.kbSessionGetOrCreate, { kbId }, signal)
   }
 
-  createNewKbSession(kbId: KnowledgeBaseId, signal?: AbortSignal): Promise<{ sessionId: string; kbId: KnowledgeBaseId }> {
+  createNewKbSession(kbId: KnowledgeBaseId, signal?: AbortSignal): Promise<{ sessionId: string; history: readonly string[] }> {
     return this.call(KB_RPC_METHODS.kbSessionCreateNew, { kbId }, signal)
   }
 
@@ -179,7 +179,7 @@ export class KnowledgeClientApi {
     sessionId: string,
     context: KbEditorContext | null,
     signal?: AbortSignal,
-  ): Promise<KbProjectionView> {
+  ): Promise<{ ok: true }> {
     return this.call(KB_RPC_METHODS.kbSessionSetEditorContext, { sessionId, context }, signal)
   }
 
@@ -187,8 +187,24 @@ export class KnowledgeClientApi {
     editId: string,
     force = false,
     signal?: AbortSignal,
-  ): Promise<{ editId: string; kbId: KnowledgeBaseId; path: DocPath; op: string }> {
+  ): Promise<{
+    entry: {
+      editId: string
+      kbId: KnowledgeBaseId
+      op: string
+      path: DocPath
+      reverted?: boolean
+    }
+    restoredPath: DocPath
+  }> {
     return this.call(KB_RPC_METHODS.editsRevert, { editId, force }, signal)
+  }
+
+  getEditStatus(
+    editId: string,
+    signal?: AbortSignal,
+  ): Promise<{ exists: boolean; reverted: boolean }> {
+    return this.call(KB_RPC_METHODS.editsStatus, { editId }, signal)
   }
 
   async uploadMarkdownImage(

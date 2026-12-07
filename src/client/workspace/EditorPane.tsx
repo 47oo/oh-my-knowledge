@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
 import { Button, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { extractHeadings, type ResolvedInternalLink } from '../../shared/markdown-utils.ts'
@@ -17,6 +17,7 @@ export interface EditorPaneProps {
   readonly kbName: string
   readonly docPath: DocPath
   readonly targetLine?: number
+  readonly colorScheme: 'light' | 'dark'
   readonly mode: 'wysiwyg' | 'mirror' | 'read'
   readonly showOutline: boolean
   readonly showAiPanel: boolean
@@ -47,6 +48,7 @@ export function EditorPane({
   kbName,
   docPath,
   targetLine,
+  colorScheme,
   mode,
   showOutline,
   showAiPanel,
@@ -67,12 +69,15 @@ export function EditorPane({
   const [version, setVersion] = useState<DocVersion | undefined>(undefined)
   const [saveState, setSaveState] = useState<SaveState>('saved')
   const [externalRevision, setExternalRevision] = useState(0)
-  const [jumpLine, setJumpLine] = useState<number | undefined>(targetLine)
+  const [jumpTarget, setJumpTarget] = useState<{ readonly line: number; readonly seq: number } | undefined>(() =>
+    targetLine !== undefined ? { line: targetLine, seq: 1 } : undefined,
+  )
   const [conflictDisk, setConflictDisk] = useState<{ content: string; version: DocVersion } | null>(null)
   const [loading, setLoading] = useState(true)
 
   const mountedRef = useRef(true)
   const dirtyRef = useRef(false)
+  const inFlightSaveRef = useRef(false)
   const versionRef = useRef<DocVersion | undefined>(undefined)
   const contentRef = useRef('')
   const imageInputRef = useRef<HTMLInputElement | null>(null)
@@ -85,7 +90,7 @@ export function EditorPane({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      if (dirtyRef.current) {
+      if (dirtyRef.current && !inFlightSaveRef.current) {
         dirtyRef.current = false
         void api.saveMarkdown(kbId, docPath, contentRef.current, versionRef.current).catch(() => undefined)
       }
@@ -93,7 +98,8 @@ export function EditorPane({
   }, [api, kbId, docPath])
 
   useEffect(() => {
-    setJumpLine(targetLine)
+    if (targetLine === undefined) return
+    setJumpTarget(prev => ({ line: targetLine, seq: (prev?.seq ?? 0) + 1 }))
   }, [targetLine])
 
   const loadFromDisk = useCallback(async (signal?: AbortSignal) => {
@@ -142,20 +148,35 @@ export function EditorPane({
   }, [externalSignal, api, kbId, docPath])
 
   const performSave = useCallback(async (forceOverwrite = false) => {
-    if (!dirtyRef.current && !forceOverwrite) return
+    if ((!dirtyRef.current && !forceOverwrite) || inFlightSaveRef.current) return
+    const submittedContent = contentRef.current
+    inFlightSaveRef.current = true
     setSaveState('saving')
     try {
       const saved = await api.saveMarkdown(
         kbId,
         docPath,
-        contentRef.current,
+        submittedContent,
         forceOverwrite ? undefined : versionRef.current,
       )
-      if (!mountedRef.current) return
+      versionRef.current = saved.version
+      if (!mountedRef.current) {
+        // If user edited further while this save was in flight before unmounting, persist the latest text once.
+        if (contentRef.current !== submittedContent) {
+          void api.saveMarkdown(kbId, docPath, contentRef.current, saved.version).catch(() => undefined)
+        }
+        return
+      }
       setVersion(saved.version)
-      dirtyRef.current = false
       setConflictDisk(null)
-      setSaveState('saved')
+      if (contentRef.current === submittedContent) {
+        dirtyRef.current = false
+        setSaveState('saved')
+      } else {
+        // Newer keystrokes arrived while this save was in flight; keep dirty so the next auto-save flushes them.
+        dirtyRef.current = true
+        setSaveState('dirty')
+      }
     } catch (error: unknown) {
       if (!mountedRef.current) return
       if (error instanceof KbClientError && error.code === 'doc/version-conflict') {
@@ -171,6 +192,8 @@ export function EditorPane({
       }
       setSaveState('dirty')
       onError(error instanceof Error ? error.message : String(error))
+    } finally {
+      inFlightSaveRef.current = false
     }
   }, [api, kbId, docPath, onError])
 
@@ -241,8 +264,8 @@ export function EditorPane({
     <div className={css.pane}>
       <div className={css.topbar}>
         <div className={css.navBtns}>
-          <Button variant="ghost" disabled={!canGoBack} onClick={onGoBack} title={t('back')}>←</Button>
-          <Button variant="ghost" disabled={!canGoForward} onClick={onGoForward} title={t('forward')}>→</Button>
+          <Button variant="ghost" disabled={!canGoBack} onClick={onGoBack} title={t('back')} aria-label={t('back')}>←</Button>
+          <Button variant="ghost" disabled={!canGoForward} onClick={onGoForward} title={t('forward')} aria-label={t('forward')}>→</Button>
         </div>
 
         <div className={css.breadcrumb} title={`${kbName} / ${docPath}`}>
@@ -254,8 +277,8 @@ export function EditorPane({
         <div className={css.controls}>
           {mode !== 'read' && (
             <>
-              <Button variant="ghost" onClick={() => imageInputRef.current?.click()} title={t('uploadImage')}>
-                🖼
+              <Button variant="ghost" onClick={() => imageInputRef.current?.click()} title={t('uploadImage')} aria-label={t('uploadImage')}>
+                {t('uploadImage')}
               </Button>
               <input
                 ref={imageInputRef}
@@ -326,6 +349,7 @@ export function EditorPane({
               docPath={docPath}
               value={content}
               externalRevision={externalRevision}
+              jumpTarget={jumpTarget}
               t={t}
               onChange={handleEdit}
               onUploadImage={handleUploadImage}
@@ -339,7 +363,8 @@ export function EditorPane({
               docPath={docPath}
               value={content}
               externalRevision={externalRevision}
-              targetLine={jumpLine}
+              jumpTarget={jumpTarget}
+              colorScheme={colorScheme}
               cacheTag={version}
               t={t}
               onChange={handleEdit}
@@ -354,6 +379,8 @@ export function EditorPane({
                 kbId={kbId}
                 docPath={docPath}
                 content={content}
+                jumpTarget={jumpTarget}
+                colorScheme={colorScheme}
                 cacheTag={version}
                 t={t}
                 onOpenInternalLink={onOpenInternalLink}
@@ -366,16 +393,16 @@ export function EditorPane({
           <aside className={css.outline}>
             <div className={css.outlineTitle}>{t('outline')}</div>
             {headings.length === 0 ? (
-              <span className={css.statusText} style={{ paddingInline: 6 }}>{t('noHeadings')}</span>
+              <span className={css.outlineEmpty}>{t('noHeadings')}</span>
             ) : (
               headings.map(heading => (
                 <button
                   key={`${heading.line}-${heading.slug}`}
                   type="button"
                   className={css.outlineItem}
-                  style={{ paddingLeft: `${6 + (heading.level - 1) * 10}px` }}
+                  style={{ '--omk-indent': `${6 + (heading.level - 1) * 10}px` } as CSSProperties}
                   title={heading.text}
-                  onClick={() => setJumpLine(heading.line)}
+                  onClick={() => setJumpTarget(prev => ({ line: heading.line, seq: (prev?.seq ?? 0) + 1 }))}
                 >
                   {heading.text}
                 </button>

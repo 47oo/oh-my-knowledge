@@ -1,15 +1,17 @@
 import { useEffect, useId, useState } from 'react'
+import css from './MarkdownPreview.module.css'
 
 interface MermaidBlockProps {
   readonly code: string
+  readonly colorScheme: 'light' | 'dark'
   readonly formatError: (message: string) => string
 }
 
 /**
- * Lazy-loaded Mermaid diagram renderer synced with DSH dark/light theme.
+ * Lazy-loaded Mermaid diagram renderer synced with DSH `useTheme().active.colorScheme`.
  * Falls back gracefully to showing the localized syntax diagnostic and original diagram source.
  */
-export function MermaidBlock({ code, formatError }: MermaidBlockProps) {
+export function MermaidBlock({ code, colorScheme, formatError }: MermaidBlockProps) {
   const reactId = useId().replace(/[^a-zA-Z0-9_-]/g, '')
   const [svg, setSvg] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -20,11 +22,10 @@ export function MermaidBlock({ code, formatError }: MermaidBlockProps) {
       try {
         const mod = await import('mermaid')
         const mermaid = mod.default
-        const isDark = typeof document !== 'undefined' && document.body.hasAttribute('data-ds-dark-theme')
         mermaid.initialize({
           startOnLoad: false,
           securityLevel: 'strict',
-          theme: isDark ? 'dark' : 'default',
+          theme: colorScheme === 'dark' ? 'dark' : 'default',
         })
         const { svg: rendered } = await mermaid.render(`omk-mmd-${reactId}-${Date.now()}`, code)
         if (!cancelled) {
@@ -42,24 +43,24 @@ export function MermaidBlock({ code, formatError }: MermaidBlockProps) {
     return () => {
       cancelled = true
     }
-  }, [code, reactId])
+  }, [code, colorScheme, reactId])
 
   if (error !== null) {
     return (
-      <div style={{ padding: '10px 12px', borderRadius: 8, border: '1px solid var(--dsw-alias-border-l2, #ccc)', fontSize: 12 }}>
-        <div style={{ color: 'var(--dsw-alias-error-text, #dc2626)', marginBottom: 6 }}>{formatError(error)}</div>
-        <pre style={{ margin: 0, overflow: 'auto' }}>{code}</pre>
+      <div className={css.mermaidErrorCard}>
+        <div className={css.mermaidErrorMsg}>{formatError(error)}</div>
+        <pre className={css.mermaidSource}>{code}</pre>
       </div>
     )
   }
 
   if (svg === null) {
-    return <pre style={{ margin: 0, fontSize: 12, opacity: 0.7 }}>{code}</pre>
+    return <pre className={css.mermaidPending}>{code}</pre>
   }
 
   return (
     <div
-      style={{ overflow: 'auto', padding: '8px 0' }}
+      className={css.mermaidCanvas}
       // Rendered by mermaid with securityLevel: 'strict'.
       dangerouslySetInnerHTML={{ __html: svg }}
     />

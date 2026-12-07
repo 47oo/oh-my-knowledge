@@ -18,7 +18,7 @@ declare module '@deepseek-ai/dsh-session' {
   interface PluginRecordMap {
     'plugin:oh-my-knowledge/bindings': { readonly kbIds: string[] }
     'plugin:oh-my-knowledge/editor-session': { readonly editorKbId: string }
-    'plugin:oh-my-knowledge/editor-context': KbEditorContext | null
+    'plugin:oh-my-knowledge/editor-context': { readonly context: KbEditorContext | null }
   }
 }
 
@@ -133,10 +133,13 @@ export function foldKbRecord(
     }
   }
   if (record.type === KB_RECORD_TYPES.editorContext) {
-    if (record.data === null) {
+    const rawContext = record.data !== null && typeof record.data === 'object' && 'context' in record.data
+      ? (record.data as { context: unknown }).context
+      : record.data
+    if (rawContext === null) {
       return state.editorContext === null ? state : { ...state, editorContext: null }
     }
-    const parsed = editorContextSchema.safeParse(record.data)
+    const parsed = editorContextSchema.safeParse(rawContext)
     if (!parsed.success) return state
     const nextCtx = detachEditorContext(parsed.data)
     if (sameEditorContext(state.editorContext, nextCtx)) return state
@@ -171,21 +174,26 @@ export function createKbProjection(): ProjectionDefinition<typeof KB_PROJECTION_
   }
 }
 
-/** Reader/writer facade over `ctx.sessionProjections` with bounded detached-session fallback for unit tests. */
+/** Reader/writer facade over `ctx.sessionProjections` with bounded pending-session queue for draft conversations. */
 export class KbSessionStateService {
   private reader: { stateOf(session: Session): KbProjectionState } | null = null
   private registrationPromise: Promise<void> = Promise.resolve()
   private readonly fallback = new Map<string, KbProjectionState>()
+  private readonly pendingBindings = new Map<string, KnowledgeBaseId[]>()
 
   register(ctx: Context): void {
-    ctx.on('session/disposed' as never, ((payload: { readonly session?: { readonly id?: string } } | Session) => {
-      const id = 'id' in payload && typeof payload.id === 'string'
-        ? payload.id
-        : (payload as { readonly session?: { readonly id?: string } }).session?.id
-      if (typeof id === 'string') {
-        this.fallback.delete(id)
+    ctx.on('session/created', (session) => {
+      const pending = this.pendingBindings.get(session.id)
+      if (pending !== undefined) {
+        this.pendingBindings.delete(session.id)
+        this.setBindings(session, pending)
       }
-    }) as never)
+    })
+
+    ctx.on('session/disposed', (session) => {
+      this.fallback.delete(session.id)
+      this.pendingBindings.delete(session.id)
+    })
 
     ctx.inject(['sessionProjections'], (scope) => {
       let active = true
@@ -199,12 +207,16 @@ export class KbSessionStateService {
             void registered.dispose()
           }
         },
-        () => undefined,
+        (error: unknown) => {
+          // Surface projection registration failure in logs so host/wire drift is observable.
+          console.error('[oh-my-knowledge] Failed to register session projection:', error)
+        },
       )
       scope.effect(() => async () => {
         active = false
         this.reader = null
         this.fallback.clear()
+        this.pendingBindings.clear()
         const current = handle
         handle = null
         if (current !== null) {
@@ -212,6 +224,32 @@ export class KbSessionStateService {
         }
       }, 'oh-my-knowledge: session projection')
     })
+  }
+
+  /**
+   * Queue KB bindings for a draft/unopened session ID until `session/created` fires.
+   * Bounded to 100 entries to prevent unbounded memory growth from abandoned drafts.
+   * @param sessionId - target Session ID not yet materialized in `SessionStore`.
+   * @param kbIds - validated attached KB IDs.
+   * @returns projected view matching the queued bindings.
+   */
+  setPendingBindings(sessionId: string, kbIds: readonly KnowledgeBaseId[]): KbProjectionState {
+    const unique = [...new Set(kbIds.map(id => detachString(id) as KnowledgeBaseId))]
+    if (unique.length === 0) {
+      this.pendingBindings.delete(sessionId)
+    } else {
+      if (this.pendingBindings.size >= 100 && !this.pendingBindings.has(sessionId)) {
+        const oldestKey = this.pendingBindings.keys().next().value
+        if (oldestKey !== undefined) this.pendingBindings.delete(oldestKey)
+      }
+      this.pendingBindings.set(sessionId, unique)
+    }
+    return {
+      mode: 'qa',
+      kbIds: unique,
+      editorKbId: null,
+      editorContext: null,
+    }
   }
 
   /** Wait for projection registration to settle when `sessionProjections` is mounted. */
@@ -269,8 +307,8 @@ export class KbSessionStateService {
     const cleanContext = detachEditorContext(context)
     const current = this.stateOf(session)
     if (sameEditorContext(current.editorContext, cleanContext)) return current
-    appendPluginRecord(session, KB_RECORD_TYPES.editorContext, cleanContext)
-    const next = foldKbRecord(current, { type: KB_RECORD_TYPES.editorContext, data: cleanContext })
+    appendPluginRecord(session, KB_RECORD_TYPES.editorContext, { context: cleanContext })
+    const next = foldKbRecord(current, { type: KB_RECORD_TYPES.editorContext, data: { context: cleanContext } })
     if (this.reader === null) this.fallback.set(session.id, next)
     return next
   }
