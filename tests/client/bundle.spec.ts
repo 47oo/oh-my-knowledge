@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 import vm from 'node:vm'
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
-import { KB_LOCALE_NS, KB_PANEL_ID, KB_RPC_CHANNEL, KB_RPC_METHODS } from '../../src/shared/protocol.ts'
+import { KB_LOCALE_NS, KB_PANEL_ID, KB_RPC_METHODS } from '../../src/shared/protocol.ts'
 
 const ROOT = resolve(import.meta.dirname, '../..')
 
@@ -61,7 +61,7 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
     }
   })
 
-  it('loads built lib/client.js into DSH __ModuleLoader__ and registers sidebar + main panel', () => {
+  it('loads built lib/client.js into DSH __ModuleLoader__ and registers sidebar + main panel', async () => {
     const bundlePath = resolve(ROOT, 'lib/client.js')
     expect(existsSync(bundlePath)).toBe(true)
     const code = readFileSync(bundlePath, 'utf8')
@@ -74,7 +74,18 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
       setAttribute: (k: string, v: string) => void
       remove: () => void
     }> = []
+    const fetchCalls: Array<{ url: string; method?: string; body?: string; credentials?: string }> = []
+    const mockFetch = async (input: string | URL, init?: RequestInit) => {
+      fetchCalls.push({
+        url: typeof input === 'string' ? input : input.toString(),
+        method: init?.method,
+        body: typeof init?.body === 'string' ? init.body : undefined,
+        credentials: init?.credentials,
+      })
+      return Response.json({ ok: true, value: [] }, { status: 200 })
+    }
     const mockDocument = {
+      baseURI: 'dsh-app://app/',
       createElement: () => {
         const node = {
           style: {},
@@ -123,6 +134,7 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
       requestAnimationFrame: () => 0,
       cancelAnimationFrame: () => {},
       console,
+      fetch: mockFetch,
       setTimeout,
       clearTimeout,
       URL,
@@ -222,9 +234,7 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
     const connectionMock = {
       rpc: {
         async call(channel: string, method: string) {
-          expect(channel).toBe(KB_RPC_CHANNEL)
-          expect(method).toBe(KB_RPC_METHODS.ping)
-          return { ok: true, value: {} }
+          throw new Error(`Unexpected legacy connection.rpc.call(${channel}, ${method})`)
         },
       },
     }
@@ -309,7 +319,9 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
 
     const mainSlot = registeredSlots.find(slot => slot.name === 'main' && slot.key === KB_PANEL_ID)
     const injected = mainSlot?.inject?.() as {
-      api?: unknown
+      api?: {
+        listKnowledgeBases(): Promise<unknown[]>
+      }
       navActions?: unknown
       desktop?: unknown
       hooks?: {
@@ -324,6 +336,15 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
       canSaveAs: false,
     })
     expect(injected?.hooks?.colorScheme?.getSnapshot()).toBe('light')
+
+    // Built client bundle must dispatch unary RPCs through POST /api/oh-my-knowledge/rpc resolved against document.baseURI.
+    expect(await injected.api!.listKnowledgeBases()).toEqual([])
+    expect(fetchCalls).toEqual([{
+      url: 'dsh-app://app/api/oh-my-knowledge/rpc',
+      method: 'POST',
+      body: JSON.stringify({ method: KB_RPC_METHODS.kbList, payload: {} }),
+      credentials: 'same-origin',
+    }])
 
     // Render KnowledgePage with DSH <=0.2.2 standard props (no global useTheme) to guard against blank-page crashes.
     expect(mainSlot?.component).toBeTypeOf('function')

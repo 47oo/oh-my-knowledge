@@ -3,7 +3,6 @@ import type { ExtractedSourceDocument, TablePageData } from '../extract/types.ts
 import type { SearchHit, SearchQuery } from '../search/seam.ts'
 import {
   KB_FETCH_ROUTES,
-  KB_RPC_CHANNEL,
   KB_RPC_METHODS,
   pingResponseSchema,
   type PingResponse,
@@ -34,22 +33,76 @@ export class KbClientError extends Error {
   }
 }
 
+interface RpcEnvelopeResponse {
+  readonly ok?: unknown
+  readonly value?: unknown
+  readonly error?: {
+    readonly code?: unknown
+    readonly message?: unknown
+    readonly details?: unknown
+  }
+}
+
 /**
- * Type-safe client wrapper over `/oh-my-knowledge` RPC channel and Fetch routes.
+ * Resolve an absolute `/api/...` route against `document.baseURI` when running in a browser or Desktop
+ * document so subpath deployments and `dsh-app://app/` origins share one resolution rule.
+ */
+function resolveFetchRoute(path: string): string {
+  const relative = path.startsWith('/') ? path.slice(1) : path
+  if (typeof document !== 'undefined' && typeof document.baseURI === 'string' && document.baseURI.length > 0) {
+    try {
+      return new URL(relative, document.baseURI).toString()
+    } catch (_invalidBaseUri) {
+      // Fall back to the leading-slash path in non-standard DOM shims with a blank or invalid baseURI.
+    }
+  }
+  return path
+}
+
+/**
+ * Type-safe client wrapper over authenticated `/api/oh-my-knowledge/*` Fetch routes.
  */
 export class KnowledgeClientApi {
-  constructor(private readonly connection: Pick<ConnectionHandle, 'rpc'>) {}
+  constructor(_connection?: Pick<ConnectionHandle, 'rpc'>) {}
 
   async call<T>(method: string, payload: unknown = {}, signal?: AbortSignal): Promise<T> {
-    const result = await this.connection.rpc.call(KB_RPC_CHANNEL, method, payload, signal)
-    if (!result.ok) {
+    const response = await fetch(resolveFetchRoute(KB_FETCH_ROUTES.rpc), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ method, payload }),
+      ...signal === undefined ? {} : { signal },
+    })
+
+    let body: RpcEnvelopeResponse | undefined
+    const mediaType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+    if (mediaType === 'application/json') {
+      try {
+        body = await response.json() as RpcEnvelopeResponse
+      } catch (_invalidJsonBody) {
+        // Handled below via HTTP status or invalid-response check.
+      }
+    }
+
+    signal?.throwIfAborted()
+
+    if (body !== undefined && body.ok === false && typeof body.error?.code === 'string' && typeof body.error.message === 'string') {
       throw new KbClientError(
-        result.error.code,
-        result.error.message,
-        (result.error.details ?? {}) as Record<string, unknown>,
+        body.error.code,
+        body.error.message,
+        (typeof body.error.details === 'object' && body.error.details !== null ? body.error.details : {}) as Record<string, unknown>,
       )
     }
-    return result.value as T
+
+    if (!response.ok) {
+      throw new Error(`transport failure for ${KB_FETCH_ROUTES.rpc}/${method}: HTTP ${response.status}`)
+    }
+
+    if (body === undefined || body.ok !== true) {
+      throw new Error(`invalid RPC response for ${method}`)
+    }
+
+    return body.value as T
   }
 
   async ping(signal?: AbortSignal): Promise<PingResponse> {
@@ -216,7 +269,7 @@ export class KnowledgeClientApi {
     const params = new URLSearchParams({ kbId, docPath })
     const form = new FormData()
     form.append('file', file, file.name || 'image.png')
-    const response = await fetch(`${KB_FETCH_ROUTES.uploadImage}?${params.toString()}`, {
+    const response = await fetch(`${resolveFetchRoute(KB_FETCH_ROUTES.uploadImage)}?${params.toString()}`, {
       method: 'POST',
       body: form,
       credentials: 'same-origin',
@@ -246,7 +299,7 @@ export class KnowledgeClientApi {
     const params = new URLSearchParams({ kbId, dirPath })
     const form = new FormData()
     form.append('file', file, file.name)
-    const response = await fetch(`${KB_FETCH_ROUTES.uploadSource}?${params.toString()}`, {
+    const response = await fetch(`${resolveFetchRoute(KB_FETCH_ROUTES.uploadSource)}?${params.toString()}`, {
       method: 'POST',
       body: form,
       credentials: 'same-origin',
@@ -270,14 +323,14 @@ export class KnowledgeClientApi {
   buildAssetUrl(kbId: KnowledgeBaseId, docPath: DocPath, src: string, cacheTag?: string): string {
     const params = new URLSearchParams({ kbId, docPath, src })
     if (cacheTag !== undefined) params.set('v', cacheTag)
-    return `${KB_FETCH_ROUTES.asset}?${params.toString()}`
+    return `${resolveFetchRoute(KB_FETCH_ROUTES.asset)}?${params.toString()}`
   }
 
   buildSourceUrl(kbId: KnowledgeBaseId, path: DocPath, options: { download?: boolean; pdf?: boolean } = {}): string {
     const params = new URLSearchParams({ kbId, path })
     if (options.download === true) params.set('download', '1')
     const base = options.pdf === true ? KB_FETCH_ROUTES.sourcePdf : KB_FETCH_ROUTES.source
-    return `${base}?${params.toString()}`
+    return `${resolveFetchRoute(base)}?${params.toString()}`
   }
 
   /**
@@ -287,7 +340,7 @@ export class KnowledgeClientApi {
    */
   subscribeEvents(onEvent: (event: KnowledgeStreamEvent) => void): () => void {
     if (typeof EventSource === 'undefined') return () => {}
-    const source = new EventSource(KB_FETCH_ROUTES.events, { withCredentials: true })
+    const source = new EventSource(resolveFetchRoute(KB_FETCH_ROUTES.events), { withCredentials: true })
     source.onmessage = (msg) => {
       let parsed: KnowledgeStreamEvent
       try {

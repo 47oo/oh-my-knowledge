@@ -5,6 +5,7 @@ export const KB_RPC_CHANNEL = '/oh-my-knowledge'
 
 /** Authenticated Fetch routes owned by oh-my-knowledge. */
 export const KB_FETCH_ROUTES = {
+  rpc: '/api/oh-my-knowledge/rpc',
   asset: '/api/oh-my-knowledge/asset',
   uploadImage: '/api/oh-my-knowledge/upload',
   uploadSource: '/api/oh-my-knowledge/source-upload',

@@ -112,7 +112,8 @@ async function readUploadPayload(request: Request, fallbackName: string): Promis
 }
 
 /**
- * Register the `/oh-my-knowledge` RPC channel and authenticated Fetch routes on `ctx.connection`.
+ * Register the authenticated Fetch routes (including `/api/oh-my-knowledge/rpc`) on `ctx.connection`.
+ * Falls back to `connection.rpc.handle('/oh-my-knowledge')` only when a minimal harness omits `connection.fetch`.
  * @param ctx - Cordis Host context.
  * @param deps - core Host services.
  */
@@ -125,262 +126,320 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
     deps.onRegistryChanged?.()
   }
 
-  // 1. Authenticated unary RPC channel (`connection.rpc.handle` mounts on `webServer`)
-  ctx.inject(['connection', 'webServer'], (scope) => {
-    scope.effect(() => scope.connection.rpc.handle(KB_RPC_CHANNEL, async (method, payload, signal, peer) => {
-      if (peer.principal.kind !== 'owner') {
-        return {
-          ok: false,
-          error: {
-            code: 'kb/forbidden',
-            message: 'Knowledge Base requests require owner access.',
-            details: {},
-          },
-        }
+  const dispatchRpc = async (
+    method: string,
+    payload: unknown,
+    signal: AbortSignal,
+    peer: { readonly principal: { readonly kind: string } },
+  ): Promise<
+    | { readonly ok: true; readonly value: unknown }
+    | { readonly ok: false; readonly error: { readonly code: string; readonly message: string; readonly details: Record<string, unknown> } }
+  > => {
+    if (peer.principal.kind !== 'owner') {
+      return {
+        ok: false,
+        error: {
+          code: 'kb/forbidden',
+          message: 'Knowledge Base requests require owner access.',
+          details: {},
+        },
       }
-      signal.throwIfAborted()
-      try {
-        switch (method) {
-          case KB_RPC_METHODS.ping: {
-            const value: PingResponse = {
-              plugin: 'oh-my-knowledge',
-              version: deps.pluginVersion,
-              defaultRoot: config.defaultRoot,
-              defaultAssetsDir: config.defaultAssetsDir,
-              maxImageBytes: config.maxImageBytes,
-              maxSourceFileBytes: config.maxSourceFileBytes,
-              maxIndexedTableRows: config.maxIndexedTableRows,
-              readyAt: deps.readyAt,
+    }
+    signal.throwIfAborted()
+    try {
+      switch (method) {
+        case KB_RPC_METHODS.ping: {
+          const value: PingResponse = {
+            plugin: 'oh-my-knowledge',
+            version: deps.pluginVersion,
+            defaultRoot: config.defaultRoot,
+            defaultAssetsDir: config.defaultAssetsDir,
+            maxImageBytes: config.maxImageBytes,
+            maxSourceFileBytes: config.maxSourceFileBytes,
+            maxIndexedTableRows: config.maxIndexedTableRows,
+            readyAt: deps.readyAt,
+          }
+          return { ok: true, value }
+        }
+        case KB_RPC_METHODS.kbList: {
+          const items = await registry.list()
+          watcher.sync(items)
+          return { ok: true, value: items }
+        }
+        case KB_RPC_METHODS.kbCreate: {
+          const req = kbCreateRequestSchema.parse(payload)
+          const created = await registry.createManaged(req)
+          await syncWatchers()
+          events.emit({ type: 'kb/changed', reason: 'created', kbId: created.id })
+          return { ok: true, value: created }
+        }
+        case KB_RPC_METHODS.kbMount: {
+          const req = kbMountRequestSchema.parse(payload)
+          const mounted = await registry.mountLocal(req)
+          await syncWatchers()
+          events.emit({ type: 'kb/changed', reason: 'mounted', kbId: mounted.id })
+          return { ok: true, value: mounted }
+        }
+        case KB_RPC_METHODS.kbUpdate: {
+          const req = kbUpdateRequestSchema.parse(payload)
+          const updated = await registry.update(req.kbId, req)
+          await syncWatchers()
+          events.emit({ type: 'kb/changed', reason: 'updated', kbId: updated.id })
+          return { ok: true, value: updated }
+        }
+        case KB_RPC_METHODS.kbRemove: {
+          const req = kbRemoveRequestSchema.parse(payload)
+          const removed = await registry.remove(req.kbId, { deleteFiles: req.deleteFiles })
+          await deps.searchIndex.removeKnowledgeBase(removed.record.id)
+          await deps.kbSessions.disposeForKnowledgeBase(removed.record.id)
+          await syncWatchers()
+          events.emit({ type: 'kb/changed', reason: 'removed', kbId: removed.record.id })
+          return { ok: true, value: removed }
+        }
+        case KB_RPC_METHODS.docTree: {
+          const req = docTreeRequestSchema.parse(payload)
+          const kb = await registry.get(req.kbId)
+          const tree = await listKnowledgeTree(kb)
+          return { ok: true, value: tree }
+        }
+        case KB_RPC_METHODS.docRead: {
+          const req = docReadRequestSchema.parse(payload)
+          const kb = await registry.get(req.kbId)
+          const doc = await readMarkdownDoc(kb, req.path)
+          return { ok: true, value: doc }
+        }
+        case KB_RPC_METHODS.docSave: {
+          const req = docSaveRequestSchema.parse(payload)
+          const kb = await registry.get(req.kbId)
+          watcher.markInternalWrite(kb.id, req.path)
+          const saved = await saveMarkdownDoc(kb, req.path, req.content, req.expectedVersion)
+          events.emit({ type: 'doc/changed', kbId: kb.id, path: saved.path, origin: 'self', version: saved.version })
+          deps.onDocumentChanged?.(kb.id, saved.path)
+          return { ok: true, value: saved }
+        }
+        case KB_RPC_METHODS.docCreate: {
+          const req = docCreateRequestSchema.parse(payload)
+          const kb = await registry.get(req.kbId)
+          watcher.markInternalWrite(kb.id, req.path)
+          const created = await createMarkdownDoc(kb, req.path, req.content ?? '')
+          events.emit({ type: 'tree/changed', kbId: kb.id, path: created.path })
+          deps.onDocumentChanged?.(kb.id, created.path)
+          return { ok: true, value: created }
+        }
+        case KB_RPC_METHODS.docMkdir: {
+          const req = docMkdirRequestSchema.parse(payload)
+          const kb = await registry.get(req.kbId)
+          const folderPath = await createFolder(kb, req.path)
+          events.emit({ type: 'tree/changed', kbId: kb.id, path: folderPath })
+          return { ok: true, value: { path: folderPath } }
+        }
+        case KB_RPC_METHODS.docMove: {
+          const req = docMoveRequestSchema.parse(payload)
+          const kb = await registry.get(req.kbId)
+          watcher.markInternalWrite(kb.id, req.fromPath)
+          watcher.markInternalWrite(kb.id, req.toPath)
+          const moved = await moveEntry(kb, req.fromPath, req.toPath, { allowSource: true })
+          events.emit({ type: 'tree/changed', kbId: kb.id, path: moved.toPath })
+          deps.onDocumentChanged?.(kb.id)
+          return { ok: true, value: moved }
+        }
+        case KB_RPC_METHODS.docDelete: {
+          const req = docDeleteRequestSchema.parse(payload)
+          const kb = await registry.get(req.kbId)
+          watcher.markInternalWrite(kb.id, req.path)
+          const deleted = await deleteEntry(kb, req.path, { allowSource: true, recursive: req.recursive })
+          events.emit({ type: 'tree/changed', kbId: kb.id, path: deleted.path })
+          deps.onDocumentChanged?.(kb.id)
+          return { ok: true, value: deleted }
+        }
+        case KB_RPC_METHODS.sourceExtracted: {
+          const req = sourceExtractedRequestSchema.parse(payload)
+          const kb = await registry.get(req.kbId)
+          const extracted = await deps.extractor.extract(kb, req.path, signal)
+          return { ok: true, value: extracted }
+        }
+        case KB_RPC_METHODS.sourceTablePage: {
+          const req = sourceTablePageRequestSchema.parse(payload)
+          const kb = await registry.get(req.kbId)
+          const page = await deps.extractor.readTablePage(kb, req.path, {
+            sheet: req.sheet,
+            rowOffset: req.rowOffset,
+            pageSize: req.pageSize,
+          })
+          return { ok: true, value: page }
+        }
+        case KB_RPC_METHODS.searchQuery: {
+          const req = searchQueryRequestSchema.parse(payload)
+          const hits = await deps.searchIndex.search({
+            query: req.query,
+            kbIds: req.kbIds as KnowledgeBaseId[] | undefined,
+            fileKinds: req.fileKinds,
+            limit: req.limit,
+          }, signal)
+          return { ok: true, value: hits }
+        }
+        case KB_RPC_METHODS.searchReindex: {
+          const req = searchReindexRequestSchema.parse(payload)
+          if (req.kbId !== undefined) {
+            const kb = await registry.get(req.kbId)
+            await deps.searchIndex.syncKnowledgeBase(kb, true)
+          } else {
+            const all = await registry.list()
+            for (const kb of all) {
+              if (kb.available) await deps.searchIndex.syncKnowledgeBase(kb, true)
             }
-            return { ok: true, value }
           }
-          case KB_RPC_METHODS.kbList: {
-            const items = await registry.list()
-            watcher.sync(items)
-            return { ok: true, value: items }
+          return { ok: true, value: { ok: true } }
+        }
+        case KB_RPC_METHODS.bindingsSet: {
+          const req = bindingsSetRequestSchema.parse(payload)
+          const sessionId = req.sessionId as SessionId
+          // Validate every requested KB exists before persisting to the Session log.
+          const validIds: KnowledgeBaseId[] = []
+          for (const id of req.kbIds) {
+            const kb = await registry.get(id)
+            validIds.push(kb.id)
           }
-          case KB_RPC_METHODS.kbCreate: {
-            const req = kbCreateRequestSchema.parse(payload)
-            const created = await registry.createManaged(req)
-            await syncWatchers()
-            events.emit({ type: 'kb/changed', reason: 'created', kbId: created.id })
-            return { ok: true, value: created }
+          const sessionsSvc = ctx.get('sessions')
+          const agentsSvc = ctx.get('agents')
+          const session = agentsSvc?.get(sessionId)?.session ?? sessionsSvc?.get(sessionId)
+          if (session === undefined) {
+            const queuedState = deps.sessionState.setPendingBindings(sessionId, validIds)
+            return { ok: true, value: queuedState }
           }
-          case KB_RPC_METHODS.kbMount: {
-            const req = kbMountRequestSchema.parse(payload)
-            const mounted = await registry.mountLocal(req)
-            await syncWatchers()
-            events.emit({ type: 'kb/changed', reason: 'mounted', kbId: mounted.id })
-            return { ok: true, value: mounted }
-          }
-          case KB_RPC_METHODS.kbUpdate: {
-            const req = kbUpdateRequestSchema.parse(payload)
-            const updated = await registry.update(req.kbId, req)
-            await syncWatchers()
-            events.emit({ type: 'kb/changed', reason: 'updated', kbId: updated.id })
-            return { ok: true, value: updated }
-          }
-          case KB_RPC_METHODS.kbRemove: {
-            const req = kbRemoveRequestSchema.parse(payload)
-            const removed = await registry.remove(req.kbId, { deleteFiles: req.deleteFiles })
-            await deps.searchIndex.removeKnowledgeBase(removed.record.id)
-            await deps.kbSessions.disposeForKnowledgeBase(removed.record.id)
-            await syncWatchers()
-            events.emit({ type: 'kb/changed', reason: 'removed', kbId: removed.record.id })
-            return { ok: true, value: removed }
-          }
-          case KB_RPC_METHODS.docTree: {
-            const req = docTreeRequestSchema.parse(payload)
-            const kb = await registry.get(req.kbId)
-            const tree = await listKnowledgeTree(kb)
-            return { ok: true, value: tree }
-          }
-          case KB_RPC_METHODS.docRead: {
-            const req = docReadRequestSchema.parse(payload)
-            const kb = await registry.get(req.kbId)
-            const doc = await readMarkdownDoc(kb, req.path)
-            return { ok: true, value: doc }
-          }
-          case KB_RPC_METHODS.docSave: {
-            const req = docSaveRequestSchema.parse(payload)
-            const kb = await registry.get(req.kbId)
-            watcher.markInternalWrite(kb.id, req.path)
-            const saved = await saveMarkdownDoc(kb, req.path, req.content, req.expectedVersion)
-            events.emit({ type: 'doc/changed', kbId: kb.id, path: saved.path, origin: 'self', version: saved.version })
-            deps.onDocumentChanged?.(kb.id, saved.path)
-            return { ok: true, value: saved }
-          }
-          case KB_RPC_METHODS.docCreate: {
-            const req = docCreateRequestSchema.parse(payload)
-            const kb = await registry.get(req.kbId)
-            watcher.markInternalWrite(kb.id, req.path)
-            const created = await createMarkdownDoc(kb, req.path, req.content ?? '')
-            events.emit({ type: 'tree/changed', kbId: kb.id, path: created.path })
-            deps.onDocumentChanged?.(kb.id, created.path)
-            return { ok: true, value: created }
-          }
-          case KB_RPC_METHODS.docMkdir: {
-            const req = docMkdirRequestSchema.parse(payload)
-            const kb = await registry.get(req.kbId)
-            const folderPath = await createFolder(kb, req.path)
-            events.emit({ type: 'tree/changed', kbId: kb.id, path: folderPath })
-            return { ok: true, value: { path: folderPath } }
-          }
-          case KB_RPC_METHODS.docMove: {
-            const req = docMoveRequestSchema.parse(payload)
-            const kb = await registry.get(req.kbId)
-            watcher.markInternalWrite(kb.id, req.fromPath)
-            watcher.markInternalWrite(kb.id, req.toPath)
-            const moved = await moveEntry(kb, req.fromPath, req.toPath, { allowSource: true })
-            events.emit({ type: 'tree/changed', kbId: kb.id, path: moved.toPath })
-            deps.onDocumentChanged?.(kb.id)
-            return { ok: true, value: moved }
-          }
-          case KB_RPC_METHODS.docDelete: {
-            const req = docDeleteRequestSchema.parse(payload)
-            const kb = await registry.get(req.kbId)
-            watcher.markInternalWrite(kb.id, req.path)
-            const deleted = await deleteEntry(kb, req.path, { allowSource: true, recursive: req.recursive })
-            events.emit({ type: 'tree/changed', kbId: kb.id, path: deleted.path })
-            deps.onDocumentChanged?.(kb.id)
-            return { ok: true, value: deleted }
-          }
-          case KB_RPC_METHODS.sourceExtracted: {
-            const req = sourceExtractedRequestSchema.parse(payload)
-            const kb = await registry.get(req.kbId)
-            const extracted = await deps.extractor.extract(kb, req.path, signal)
-            return { ok: true, value: extracted }
-          }
-          case KB_RPC_METHODS.sourceTablePage: {
-            const req = sourceTablePageRequestSchema.parse(payload)
-            const kb = await registry.get(req.kbId)
-            const page = await deps.extractor.readTablePage(kb, req.path, {
-              sheet: req.sheet,
-              rowOffset: req.rowOffset,
-              pageSize: req.pageSize,
-            })
-            return { ok: true, value: page }
-          }
-          case KB_RPC_METHODS.searchQuery: {
-            const req = searchQueryRequestSchema.parse(payload)
-            const hits = await deps.searchIndex.search({
-              query: req.query,
-              kbIds: req.kbIds as KnowledgeBaseId[] | undefined,
-              fileKinds: req.fileKinds,
-              limit: req.limit,
-            }, signal)
-            return { ok: true, value: hits }
-          }
-          case KB_RPC_METHODS.searchReindex: {
-            const req = searchReindexRequestSchema.parse(payload)
-            if (req.kbId !== undefined) {
-              const kb = await registry.get(req.kbId)
-              await deps.searchIndex.syncKnowledgeBase(kb, true)
-            } else {
-              const all = await registry.list()
-              for (const kb of all) {
-                if (kb.available) await deps.searchIndex.syncKnowledgeBase(kb, true)
-              }
-            }
-            return { ok: true, value: { ok: true } }
-          }
-          case KB_RPC_METHODS.bindingsSet: {
-            const req = bindingsSetRequestSchema.parse(payload)
-            const sessionId = req.sessionId as SessionId
-            // Validate every requested KB exists before persisting to the Session log.
-            const validIds: KnowledgeBaseId[] = []
-            for (const id of req.kbIds) {
-              const kb = await registry.get(id)
-              validIds.push(kb.id)
-            }
-            const sessionsSvc = ctx.get('sessions')
-            const agentsSvc = ctx.get('agents')
-            const session = agentsSvc?.get(sessionId)?.session ?? sessionsSvc?.get(sessionId)
-            if (session === undefined) {
-              const queuedState = deps.sessionState.setPendingBindings(sessionId, validIds)
-              return { ok: true, value: queuedState }
-            }
-            const nextState = deps.sessionState.setBindings(session, validIds)
-            const persistence = ctx.get('sessionPersistence' as never) as { flush?(s: Session): Promise<unknown> } | undefined
-            await persistence?.flush?.(session)
-            return { ok: true, value: nextState }
-          }
-          case KB_RPC_METHODS.kbSessionGetOrCreate: {
-            const req = kbSessionRequestSchema.parse(payload)
-            const result = await deps.kbSessions.getOrCreate(req.kbId as KnowledgeBaseId)
-            return { ok: true, value: result }
-          }
-          case KB_RPC_METHODS.kbSessionCreateNew: {
-            const req = kbSessionRequestSchema.parse(payload)
-            const result = await deps.kbSessions.createNew(req.kbId as KnowledgeBaseId)
-            return { ok: true, value: result }
-          }
-          case KB_RPC_METHODS.kbSessionSetEditorContext: {
-            const req = kbSessionContextRequestSchema.parse(payload)
-            deps.kbSessions.setEditorContext(req.sessionId as SessionId, req.context)
-            return { ok: true, value: { ok: true } }
-          }
-          case KB_RPC_METHODS.editsRevert: {
-            const req = editsRevertRequestSchema.parse(payload)
+          const nextState = deps.sessionState.setBindings(session, validIds)
+          const persistence = ctx.get('sessionPersistence' as never) as { flush?(s: Session): Promise<unknown> } | undefined
+          await persistence?.flush?.(session)
+          return { ok: true, value: nextState }
+        }
+        case KB_RPC_METHODS.kbSessionGetOrCreate: {
+          const req = kbSessionRequestSchema.parse(payload)
+          const result = await deps.kbSessions.getOrCreate(req.kbId as KnowledgeBaseId)
+          return { ok: true, value: result }
+        }
+        case KB_RPC_METHODS.kbSessionCreateNew: {
+          const req = kbSessionRequestSchema.parse(payload)
+          const result = await deps.kbSessions.createNew(req.kbId as KnowledgeBaseId)
+          return { ok: true, value: result }
+        }
+        case KB_RPC_METHODS.kbSessionSetEditorContext: {
+          const req = kbSessionContextRequestSchema.parse(payload)
+          deps.kbSessions.setEditorContext(req.sessionId as SessionId, req.context)
+          return { ok: true, value: { ok: true } }
+        }
+        case KB_RPC_METHODS.editsRevert: {
+          const req = editsRevertRequestSchema.parse(payload)
+          const entry = await deps.undoLog.get(req.editId)
+          const kb = await registry.get(entry.kbId)
+          watcher.markInternalWrite(kb.id, entry.path)
+          if (entry.fromPath !== undefined) watcher.markInternalWrite(kb.id, entry.fromPath)
+          const reverted = await deps.undoLog.revert(req.editId, kb, { force: req.force })
+          events.emit({ type: 'doc/changed', kbId: kb.id, path: reverted.restoredPath, origin: 'ai' })
+          events.emit({ type: 'tree/changed', kbId: kb.id, path: reverted.restoredPath })
+          deps.onDocumentChanged?.(kb.id, reverted.restoredPath)
+          return { ok: true, value: reverted }
+        }
+        case KB_RPC_METHODS.editsStatus: {
+          const req = editsStatusRequestSchema.parse(payload)
+          try {
             const entry = await deps.undoLog.get(req.editId)
-            const kb = await registry.get(entry.kbId)
-            watcher.markInternalWrite(kb.id, entry.path)
-            if (entry.fromPath !== undefined) watcher.markInternalWrite(kb.id, entry.fromPath)
-            const reverted = await deps.undoLog.revert(req.editId, kb, { force: req.force })
-            events.emit({ type: 'doc/changed', kbId: kb.id, path: reverted.restoredPath, origin: 'ai' })
-            events.emit({ type: 'tree/changed', kbId: kb.id, path: reverted.restoredPath })
-            deps.onDocumentChanged?.(kb.id, reverted.restoredPath)
-            return { ok: true, value: reverted }
-          }
-          case KB_RPC_METHODS.editsStatus: {
-            const req = editsStatusRequestSchema.parse(payload)
-            try {
-              const entry = await deps.undoLog.get(req.editId)
-              return { ok: true, value: { exists: true, reverted: entry.reverted === true } }
-            } catch (error: unknown) {
-              if (error instanceof KbError && error.code === 'edit/not-found') {
-                return { ok: true, value: { exists: false, reverted: false } }
-              }
-              throw error
+            return { ok: true, value: { exists: true, reverted: entry.reverted === true } }
+          } catch (error: unknown) {
+            if (error instanceof KbError && error.code === 'edit/not-found') {
+              return { ok: true, value: { exists: false, reverted: false } }
             }
+            throw error
           }
-          default:
-            return {
-              ok: false,
-              error: {
-                code: 'kb/unknown-method',
-                message: `Unknown Knowledge Base RPC method "${method}".`,
-                details: { method },
-              },
-            }
         }
-      } catch (error: unknown) {
-        if (signal.aborted) throw error
-        if (error instanceof KbError) {
-          return { ok: false, error: { code: error.code, message: error.message, details: error.details } }
-        }
-        if (error instanceof ZodError) {
+        default:
           return {
             ok: false,
-            error: { code: 'kb/bad-request', message: error.issues[0]?.message ?? 'Invalid request payload', details: { issues: error.issues } },
+            error: {
+              code: 'kb/unknown-method',
+              message: `Unknown Knowledge Base RPC method "${method}".`,
+              details: { method },
+            },
           }
-        }
+      }
+    } catch (error: unknown) {
+      if (signal.aborted) throw error
+      if (error instanceof KbError) {
+        return { ok: false, error: { code: error.code, message: error.message, details: error.details } }
+      }
+      if (error instanceof ZodError) {
         return {
           ok: false,
-          error: {
-            code: 'kb/bad-request',
-            message: error instanceof Error ? error.message : 'Knowledge Base request failed',
-            details: {},
-          },
+          error: { code: 'kb/bad-request', message: error.issues[0]?.message ?? 'Invalid request payload', details: { issues: error.issues } },
         }
       }
-    }), 'oh-my-knowledge: rpc channel')
+      return {
+        ok: false,
+        error: {
+          code: 'kb/bad-request',
+          message: error instanceof Error ? error.message : 'Knowledge Base request failed',
+          details: {},
+        },
+      }
+    }
+  }
+
+  // Fallback for minimal rpc-only test harnesses without `connection.fetch`.
+  // Real DSH hosts always provide `connection.fetch`, which serves `/api/oh-my-knowledge/rpc`
+  // under `/api` without hitting DSH <=0.2.2's `owner.webServer` shadow-inject bug in `rpc.handle`.
+  ctx.inject(['connection', 'webServer'], (scope) => {
+    if (scope.connection.fetch !== undefined || scope.connection.rpc === undefined) return
+    scope.effect(() => scope.connection.rpc.handle(KB_RPC_CHANNEL, dispatchRpc), 'oh-my-knowledge: rpc channel')
   })
 
-  // 2–6. Authenticated Fetch routes under /api/oh-my-knowledge/* (owned by connection.fetch)
+  // Authenticated Fetch routes under /api/oh-my-knowledge/* (owned by connection.fetch;
+  // dsh-client-connection enforces Host/Origin trust, authentication, and owner principal).
   ctx.inject(['connection'], (scope) => {
     // Guard against minimal test stubs that provide `connection.rpc` without `connection.fetch`.
     if (scope.connection.fetch === undefined) return
+
+    // 1. Authenticated unary RPC Fetch route
+    scope.effect(() => scope.connection.fetch.register({
+      path: KB_FETCH_ROUTES.rpc,
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        const mediaType = request.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase()
+        if (mediaType !== 'application/json') {
+          return Response.json(
+            { ok: false, error: { code: 'kb/bad-request', message: 'Content-Type must be application/json', details: {} } },
+            { status: 415 },
+          )
+        }
+        let body: unknown
+        try {
+          body = await request.json()
+        } catch (_invalidJson) {
+          return Response.json(
+            { ok: false, error: { code: 'kb/bad-request', message: 'Request body must be valid JSON', details: {} } },
+            { status: 400 },
+          )
+        }
+        if (
+          typeof body !== 'object'
+          || body === null
+          || typeof (body as { method?: unknown }).method !== 'string'
+          || (body as { method: string }).method.length === 0
+        ) {
+          return Response.json(
+            { ok: false, error: { code: 'kb/bad-request', message: 'Request body must include a non-empty string "method"', details: {} } },
+            { status: 400 },
+          )
+        }
+        const { method, payload } = body as { method: string; payload?: unknown }
+        try {
+          const result = await dispatchRpc(method, payload ?? {}, request.signal, { principal: { kind: 'owner' } })
+          return Response.json(result, { status: 200 })
+        } catch (error: unknown) {
+          if (request.signal.aborted) return new Response('aborted', { status: 499 })
+          return errorToJsonResponse(error)
+        }
+      },
+    }), 'oh-my-knowledge: rpc fetch route')
 
     // 2. Authenticated Markdown image asset route
     scope.effect(() => scope.connection.fetch.register({
