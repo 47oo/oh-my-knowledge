@@ -1,17 +1,26 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { dirname, join, posix, resolve, win32 } from 'node:path'
+import { dirname, join, posix, relative, resolve, win32 } from 'node:path'
 import {
   classifyFileKind,
   classifySourceKind,
   isInsideAssetsDir,
   isMarkdownPath,
+  lowerExtension,
   normalizeRelativePath,
 } from '../shared/path.ts'
+import {
+  canAiEditTextPath,
+  canAiOrganizePath,
+  isKnownBinaryExtension,
+  matchesExtensionAllowlist,
+  type KnowledgeAiPolicy,
+} from '../shared/extension-policy.ts'
 import type {
   DocPath,
   DocVersion,
   KnowledgeBaseRecord,
+  KnowledgeFileKind,
   MarkdownDocument,
   TreeNode,
 } from '../shared/types.ts'
@@ -115,17 +124,35 @@ export function resolveCaseOnlyTargetPath(
 }
 
 /**
+ * Compute a POSIX relative path inside `realRoot` for a canonicalized path verified by {@link isWithinRoot}.
+ * @param realRoot - canonical KB root directory.
+ * @param absPath - canonical target path within `realRoot`.
+ * @returns POSIX relative {@link DocPath} (empty string for root itself).
+ */
+export function canonicalRelativePath(realRoot: string, absPath: string): DocPath {
+  const rel = relative(realRoot, absPath).replace(/\\/g, '/')
+  return (rel === '.' ? '' : rel) as DocPath
+}
+
+/**
  * Resolve a relative path inside a knowledge base root while defending against `..` and symlink escapes.
+ * Also returns `canonicalRelPath` (the realpath-derived relative path inside `realRoot`) so callers
+ * can enforce extension and `assetsDir` checks against both the requested path and any in-root symlink target.
  * @param kb - target knowledge base record.
  * @param rawRelPath - untrusted POSIX/OS relative path.
  * @param options - resolution constraints.
- * @returns canonical KB root, normalized relative path, and verified absolute target path.
+ * @returns canonical KB root, normalized relative path, canonical target relative path, and verified absolute target path.
  */
 export async function resolveKbPath(
   kb: KnowledgeBaseRecord,
   rawRelPath: string,
   options: { allowEmpty?: boolean; mustExist?: boolean } = {},
-): Promise<{ readonly realRoot: string; readonly relPath: DocPath; readonly absPath: string }> {
+): Promise<{
+  readonly realRoot: string
+  readonly relPath: DocPath
+  readonly canonicalRelPath: DocPath
+  readonly absPath: string
+}> {
   let relPath: DocPath
   try {
     relPath = normalizeRelativePath(rawRelPath, { allowEmpty: options.allowEmpty })
@@ -150,7 +177,12 @@ export async function resolveKbPath(
     if (!isWithinRoot(realRoot, resolvedTarget)) {
       throw new KbError('kb/path-outside-root', `Symlink escapes knowledge base root: "${rawRelPath}"`, { path: rawRelPath })
     }
-    return { realRoot, relPath, absPath: resolvedTarget }
+    return {
+      realRoot,
+      relPath,
+      canonicalRelPath: canonicalRelativePath(realRoot, resolvedTarget),
+      absPath: resolvedTarget,
+    }
   } catch (error: unknown) {
     if (error instanceof KbError) throw error
     if (options.mustExist === true) {
@@ -158,19 +190,27 @@ export async function resolveKbPath(
     }
     // Walk up to the nearest existing ancestor and verify its realpath stays inside realRoot.
     let probe = dirname(candidate)
+    let canonicalAbs = candidate
     while (probe !== realRoot && probe !== dirname(probe)) {
       try {
         const realAncestor = await realpath(probe)
         if (!isWithinRoot(realRoot, realAncestor)) {
           throw new KbError('kb/path-outside-root', `Parent symlink escapes knowledge base root: "${rawRelPath}"`, { path: rawRelPath })
         }
+        const tail = relative(probe, candidate)
+        canonicalAbs = tail === '' ? realAncestor : join(realAncestor, tail)
         break
       } catch (ancestorError: unknown) {
         if (ancestorError instanceof KbError) throw ancestorError
         probe = dirname(probe)
       }
     }
-    return { realRoot, relPath, absPath: candidate }
+    return {
+      realRoot,
+      relPath,
+      canonicalRelPath: canonicalRelativePath(realRoot, canonicalAbs),
+      absPath: candidate,
+    }
   }
 }
 
@@ -242,6 +282,7 @@ export async function listKnowledgeTree(kb: KnowledgeBaseRecord): Promise<TreeNo
         continue
       }
       if (!isWithinRoot(realRoot, realEntry)) continue
+      if (isInsideAssetsDir(canonicalRelativePath(realRoot, realEntry), kb.assetsDir)) continue
 
       let info
       try {
@@ -280,15 +321,138 @@ export async function listKnowledgeTree(kb: KnowledgeBaseRecord): Promise<TreeNo
   return walk(realRoot, '')
 }
 
+/** Directory tree node returned for AI agent tools (`kb_list`), including custom-policy extensions as `'other'`. */
+export type AgentTreeNode =
+  | {
+    readonly kind: 'folder'
+    readonly name: string
+    readonly path: DocPath
+    readonly children: readonly AgentTreeNode[]
+  }
+  | {
+    readonly kind: 'file'
+    readonly name: string
+    readonly path: DocPath
+    readonly fileKind: KnowledgeFileKind | 'other'
+    readonly readOnly: boolean
+    readonly size: number
+    readonly mtimeMs: number
+  }
+
 /**
- * Read a Markdown document and compute its optimistic concurrency version.
- * @param kb - target knowledge base.
- * @param rawPath - relative path to the `.md` file.
- * @returns loaded Markdown document.
+ * Recursively list files visible to AI tools inside a knowledge base: built-in Markdown/reference files
+ * plus any additional files permitted by the active AI extension policy (`aiOrganizeExtensions` / `aiEditExtensions`).
+ * Always skips hidden directories, `node_modules`, `assetsDir`, and symlinks targeting `assetsDir` or outside root.
+ * @param kb - target knowledge base record.
+ * @param policy - optional active AI extension policy.
+ * @returns sorted agent tree nodes (folders first, then files).
  */
-export async function readMarkdownDoc(kb: KnowledgeBaseRecord, rawPath: string): Promise<MarkdownDocument> {
-  const { relPath, absPath } = await resolveKbPath(kb, rawPath, { mustExist: true })
-  if (!isMarkdownPath(relPath)) {
+export async function listAgentKnowledgeTree(
+  kb: KnowledgeBaseRecord,
+  policy?: KnowledgeAiPolicy,
+): Promise<AgentTreeNode[]> {
+  const { realRoot } = await resolveKbPath(kb, '', { allowEmpty: true, mustExist: true })
+  const visitedDirs = new Set<string>([realRoot])
+
+  const walk = async (dirAbs: string, dirRel: string): Promise<AgentTreeNode[]> => {
+    const entries = await readdir(dirAbs, { withFileTypes: true })
+    const folders: AgentTreeNode[] = []
+    const files: AgentTreeNode[] = []
+
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue
+      const rel = (dirRel === '' ? entry.name : `${dirRel}/${entry.name}`) as DocPath
+      if (isInsideAssetsDir(rel, kb.assetsDir)) continue
+
+      const abs = join(dirAbs, entry.name)
+      let realEntry: string
+      try {
+        realEntry = await realpath(abs)
+      } catch {
+        // Skip broken symlinks silently rather than failing the whole tree scan.
+        continue
+      }
+      if (!isWithinRoot(realRoot, realEntry)) continue
+      const canonicalRel = canonicalRelativePath(realRoot, realEntry)
+      if (isInsideAssetsDir(canonicalRel, kb.assetsDir)) continue
+
+      let info
+      try {
+        info = await stat(realEntry)
+      } catch {
+        continue
+      }
+
+      if (info.isDirectory()) {
+        if (visitedDirs.has(realEntry)) continue
+        visitedDirs.add(realEntry)
+        const children = await walk(realEntry, rel)
+        folders.push({ kind: 'folder', name: entry.name, path: rel, children })
+      } else if (info.isFile()) {
+        const builtinKind = classifyFileKind(entry.name)
+        if (builtinKind !== undefined) {
+          const editable = policy !== undefined
+            ? canAiEditTextPath(rel, policy) && canAiEditTextPath(canonicalRel, policy)
+            : builtinKind === 'markdown'
+          files.push({
+            kind: 'file',
+            name: entry.name,
+            path: rel,
+            fileKind: builtinKind,
+            readOnly: !editable,
+            size: info.size,
+            mtimeMs: info.mtimeMs,
+          })
+          continue
+        }
+        if (policy === undefined) continue
+        const editable = canAiEditTextPath(rel, policy) && canAiEditTextPath(canonicalRel, policy)
+        const organizable = canAiOrganizePath(rel, policy) && canAiOrganizePath(canonicalRel, policy)
+        if (!editable && !organizable) continue
+        files.push({
+          kind: 'file',
+          name: entry.name,
+          path: rel,
+          fileKind: 'other',
+          readOnly: !editable,
+          size: info.size,
+          mtimeMs: info.mtimeMs,
+        })
+      }
+    }
+
+    const compareNames = (a: AgentTreeNode, b: AgentTreeNode): number =>
+      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+    folders.sort(compareNames)
+    files.sort(compareNames)
+    return [...folders, ...files]
+  }
+
+  return walk(realRoot, '')
+}
+
+/**
+ * Read a UTF-8 text document inside a knowledge base and compute its optimistic concurrency version.
+ * By default restricts to `.md`; pass `allowAnyText: true` after policy validation for custom text extensions.
+ * @param kb - target knowledge base.
+ * @param rawPath - relative path to the text file.
+ * @param options - optional extension policy override.
+ * @returns loaded document with content and version.
+ */
+export async function readTextDoc(
+  kb: KnowledgeBaseRecord,
+  rawPath: string,
+  options: { readonly allowAnyText?: boolean } = {},
+): Promise<MarkdownDocument> {
+  const { relPath, canonicalRelPath, absPath } = await resolveKbPath(kb, rawPath, { mustExist: true })
+  if (isInsideAssetsDir(relPath, kb.assetsDir) || isInsideAssetsDir(canonicalRelPath, kb.assetsDir)) {
+    throw new KbError('kb/path-outside-root', `Cannot read text files inside assets directory "${kb.assetsDir}"`, { path: relPath })
+  }
+  if (options.allowAnyText === true) {
+    if (isKnownBinaryExtension(relPath) || isKnownBinaryExtension(canonicalRelPath)) {
+      throw new KbError('doc/invalid-extension', `Binary file cannot be opened as UTF-8 text: "${relPath}"`, { path: relPath })
+    }
+  } else if (!isMarkdownPath(relPath) || !isMarkdownPath(canonicalRelPath)) {
     throw new KbError('doc/invalid-extension', `Only .md files can be opened as Markdown notes: "${relPath}"`, { path: relPath })
   }
   const info = await stat(absPath)
@@ -296,6 +460,67 @@ export async function readMarkdownDoc(kb: KnowledgeBaseRecord, rawPath: string):
     throw new KbError('doc/not-found', `Path is not a regular file: "${relPath}"`, { path: relPath })
   }
   const content = await readFile(absPath, 'utf8')
+  const version = computeDocVersion(info.mtimeMs, info.size, content)
+  return {
+    kbId: kb.id,
+    path: relPath,
+    content,
+    version,
+    mtimeMs: info.mtimeMs,
+    size: info.size,
+  }
+}
+
+/**
+ * Read a Markdown document and compute its optimistic concurrency version.
+ * @param kb - target knowledge base.
+ * @param rawPath - relative path to the `.md` file.
+ * @returns loaded Markdown document.
+ */
+export async function readMarkdownDoc(kb: KnowledgeBaseRecord, rawPath: string): Promise<MarkdownDocument> {
+  return await readTextDoc(kb, rawPath)
+}
+
+/**
+ * Save a UTF-8 text document with optional optimistic concurrency check (`expectedVersion`).
+ * By default restricts to `.md`; pass `allowAnyText: true` after policy validation for custom text extensions.
+ * @param kb - target knowledge base.
+ * @param rawPath - relative path to the file.
+ * @param content - full text to persist.
+ * @param expectedVersion - optional prior version for CAS conflict detection.
+ * @param options - optional extension policy override.
+ * @returns saved document with updated version metadata.
+ */
+export async function saveTextDoc(
+  kb: KnowledgeBaseRecord,
+  rawPath: string,
+  content: string,
+  expectedVersion?: string,
+  options: { readonly allowAnyText?: boolean } = {},
+): Promise<MarkdownDocument> {
+  const { relPath, canonicalRelPath, absPath } = await resolveKbPath(kb, rawPath, { mustExist: true })
+  if (isInsideAssetsDir(relPath, kb.assetsDir) || isInsideAssetsDir(canonicalRelPath, kb.assetsDir)) {
+    throw new KbError('kb/path-outside-root', `Cannot edit text files inside assets directory "${kb.assetsDir}"`, { path: relPath })
+  }
+  if (options.allowAnyText === true) {
+    if (isKnownBinaryExtension(relPath) || isKnownBinaryExtension(canonicalRelPath)) {
+      throw new KbError('doc/invalid-extension', `Binary file cannot be edited as UTF-8 text: "${relPath}"`, { path: relPath })
+    }
+  } else if (!isMarkdownPath(relPath) || !isMarkdownPath(canonicalRelPath)) {
+    throw new KbError('doc/invalid-extension', `Only .md files can be edited: "${relPath}"`, { path: relPath })
+  }
+  const current = await readTextDoc(kb, relPath, options)
+  if (expectedVersion !== undefined && current.version !== expectedVersion) {
+    throw new KbError('doc/version-conflict', `Document "${relPath}" was modified on disk`, {
+      kbId: kb.id,
+      path: relPath,
+      expectedVersion,
+      currentVersion: current.version,
+      currentContent: current.content,
+    })
+  }
+  await atomicWriteFile(absPath, content)
+  const info = await stat(absPath)
   const version = computeDocVersion(info.mtimeMs, info.size, content)
   return {
     kbId: kb.id,
@@ -321,19 +546,40 @@ export async function saveMarkdownDoc(
   content: string,
   expectedVersion?: string,
 ): Promise<MarkdownDocument> {
-  const { relPath, absPath } = await resolveKbPath(kb, rawPath, { mustExist: true })
-  if (!isMarkdownPath(relPath)) {
-    throw new KbError('doc/invalid-extension', `Only .md files can be edited: "${relPath}"`, { path: relPath })
+  return await saveTextDoc(kb, rawPath, content, expectedVersion)
+}
+
+/**
+ * Create a new UTF-8 text document inside a knowledge base, refusing to overwrite existing files.
+ * By default restricts to `.md`; pass `allowAnyText: true` after policy validation for custom text extensions.
+ * @param kb - target knowledge base.
+ * @param rawPath - relative path for the new file.
+ * @param content - optional initial content.
+ * @param options - optional extension policy override.
+ * @returns newly created document metadata.
+ */
+export async function createTextDoc(
+  kb: KnowledgeBaseRecord,
+  rawPath: string,
+  content = '',
+  options: { readonly allowAnyText?: boolean } = {},
+): Promise<MarkdownDocument> {
+  const { relPath, canonicalRelPath, absPath } = await resolveKbPath(kb, rawPath)
+  if (options.allowAnyText === true) {
+    if (isKnownBinaryExtension(relPath) || isKnownBinaryExtension(canonicalRelPath)) {
+      throw new KbError('doc/invalid-extension', `Binary file cannot be created as UTF-8 text: "${relPath}"`, { path: relPath })
+    }
+  } else if (!isMarkdownPath(relPath) || !isMarkdownPath(canonicalRelPath)) {
+    throw new KbError('doc/invalid-extension', `New notes must end with .md: "${relPath}"`, { path: relPath })
   }
-  const current = await readMarkdownDoc(kb, relPath)
-  if (expectedVersion !== undefined && current.version !== expectedVersion) {
-    throw new KbError('doc/version-conflict', `Document "${relPath}" was modified on disk`, {
-      kbId: kb.id,
-      path: relPath,
-      expectedVersion,
-      currentVersion: current.version,
-      currentContent: current.content,
-    })
+  if (isInsideAssetsDir(relPath, kb.assetsDir) || isInsideAssetsDir(canonicalRelPath, kb.assetsDir)) {
+    throw new KbError('kb/path-outside-root', `Cannot create text files inside assets directory "${kb.assetsDir}"`, { path: relPath })
+  }
+  try {
+    await lstat(absPath)
+    throw new KbError('doc/already-exists', `Document already exists: "${relPath}"`, { kbId: kb.id, path: relPath })
+  } catch (error: unknown) {
+    if (error instanceof KbError) throw error
   }
   await atomicWriteFile(absPath, content)
   const info = await stat(absPath)
@@ -360,30 +606,7 @@ export async function createMarkdownDoc(
   rawPath: string,
   content = '',
 ): Promise<MarkdownDocument> {
-  const { relPath, absPath } = await resolveKbPath(kb, rawPath)
-  if (!isMarkdownPath(relPath)) {
-    throw new KbError('doc/invalid-extension', `New notes must end with .md: "${relPath}"`, { path: relPath })
-  }
-  if (isInsideAssetsDir(relPath, kb.assetsDir)) {
-    throw new KbError('kb/path-outside-root', `Cannot create Markdown files inside assets directory "${kb.assetsDir}"`, { path: relPath })
-  }
-  try {
-    await lstat(absPath)
-    throw new KbError('doc/already-exists', `Document already exists: "${relPath}"`, { kbId: kb.id, path: relPath })
-  } catch (error: unknown) {
-    if (error instanceof KbError) throw error
-  }
-  await atomicWriteFile(absPath, content)
-  const info = await stat(absPath)
-  const version = computeDocVersion(info.mtimeMs, info.size, content)
-  return {
-    kbId: kb.id,
-    path: relPath,
-    content,
-    version,
-    mtimeMs: info.mtimeMs,
-    size: info.size,
-  }
+  return await createTextDoc(kb, rawPath, content)
 }
 
 /**
@@ -393,8 +616,8 @@ export async function createMarkdownDoc(
  * @returns normalized relative path of the created directory.
  */
 export async function createFolder(kb: KnowledgeBaseRecord, rawPath: string): Promise<DocPath> {
-  const { relPath, absPath } = await resolveKbPath(kb, rawPath)
-  if (isInsideAssetsDir(relPath, kb.assetsDir)) {
+  const { relPath, canonicalRelPath, absPath } = await resolveKbPath(kb, rawPath)
+  if (isInsideAssetsDir(relPath, kb.assetsDir) || isInsideAssetsDir(canonicalRelPath, kb.assetsDir)) {
     throw new KbError('kb/path-outside-root', `Cannot manage reserved assets directory "${kb.assetsDir}"`, { path: relPath })
   }
   await mkdir(absPath, { recursive: true })
@@ -414,12 +637,21 @@ export async function moveEntry(
   kb: KnowledgeBaseRecord,
   rawFrom: string,
   rawTo: string,
-  options: { allowSource?: boolean } = {},
+  options: {
+    readonly allowSource?: boolean
+    readonly allowedExtensions?: readonly string[]
+    readonly allowAnyExtension?: boolean
+  } = {},
 ): Promise<{ readonly fromPath: DocPath; readonly toPath: DocPath }> {
   const from = await resolveKbPath(kb, rawFrom, { mustExist: true })
   const to = await resolveKbPath(kb, rawTo)
   if (from.relPath === to.relPath) return { fromPath: from.relPath, toPath: to.relPath }
-  if (isInsideAssetsDir(from.relPath, kb.assetsDir) || isInsideAssetsDir(to.relPath, kb.assetsDir)) {
+  if (
+    isInsideAssetsDir(from.relPath, kb.assetsDir)
+    || isInsideAssetsDir(from.canonicalRelPath, kb.assetsDir)
+    || isInsideAssetsDir(to.relPath, kb.assetsDir)
+    || isInsideAssetsDir(to.canonicalRelPath, kb.assetsDir)
+  ) {
     throw new KbError('kb/path-outside-root', 'Cannot move entries into or out of assets directory', {
       fromPath: from.relPath,
       toPath: to.relPath,
@@ -428,23 +660,61 @@ export async function moveEntry(
 
   const fromStat = await lstat(from.absPath)
   if (fromStat.isFile()) {
-    const fromKind = classifyFileKind(from.relPath)
-    if (fromKind === undefined) {
-      throw new KbError('doc/invalid-extension', `Unsupported file type: "${from.relPath}"`, { path: from.relPath })
-    }
-    if (fromKind !== 'markdown' && options.allowSource !== true) {
-      throw new KbError('kb/source-read-only', `Reference file "${from.relPath}" is read-only for AI tools`, { path: from.relPath })
-    }
-    const toKind = classifyFileKind(to.relPath)
-    if (toKind !== fromKind) {
-      throw new KbError('doc/invalid-extension', `Destination must preserve file type (${fromKind}): "${to.relPath}"`, {
-        fromPath: from.relPath,
-        toPath: to.relPath,
-      })
+    const fromExt = lowerExtension(from.relPath)
+    const fromCanonicalExt = lowerExtension(from.canonicalRelPath)
+    const toExt = lowerExtension(to.relPath)
+    const toCanonicalExt = lowerExtension(to.canonicalRelPath)
+    if (options.allowAnyExtension === true) {
+      if (fromExt !== toExt || fromCanonicalExt !== toCanonicalExt) {
+        throw new KbError('doc/invalid-extension', `Destination must preserve file extension (${fromCanonicalExt || 'none'}): "${to.relPath}"`, {
+          fromPath: from.relPath,
+          toPath: to.relPath,
+        })
+      }
+    } else if (options.allowedExtensions !== undefined) {
+      if (
+        !matchesExtensionAllowlist(from.relPath, options.allowedExtensions)
+        || !matchesExtensionAllowlist(from.canonicalRelPath, options.allowedExtensions)
+      ) {
+        throw new KbError('kb/source-read-only', `File "${from.relPath}" is not permitted by configured AI move/delete extensions`, {
+          path: from.relPath,
+        })
+      }
+      if (
+        !matchesExtensionAllowlist(to.relPath, options.allowedExtensions)
+        || !matchesExtensionAllowlist(to.canonicalRelPath, options.allowedExtensions)
+      ) {
+        throw new KbError('kb/source-read-only', `Destination "${to.relPath}" is not permitted by configured AI move/delete extensions`, {
+          path: to.relPath,
+        })
+      }
+      if (fromExt !== toExt || fromCanonicalExt !== toCanonicalExt) {
+        throw new KbError('doc/invalid-extension', `Destination must preserve file extension (${fromCanonicalExt || 'none'}): "${to.relPath}"`, {
+          fromPath: from.relPath,
+          toPath: to.relPath,
+        })
+      }
+    } else {
+      const fromKind = classifyFileKind(from.relPath)
+      const fromCanonicalKind = classifyFileKind(from.canonicalRelPath)
+      if (fromKind === undefined || fromCanonicalKind === undefined || fromKind !== fromCanonicalKind) {
+        throw new KbError('doc/invalid-extension', `Unsupported file type: "${from.relPath}"`, { path: from.relPath })
+      }
+      if (fromKind !== 'markdown' && options.allowSource !== true) {
+        throw new KbError('kb/source-read-only', `Reference file "${from.relPath}" is read-only for AI tools`, { path: from.relPath })
+      }
+      const toKind = classifyFileKind(to.relPath)
+      const toCanonicalKind = classifyFileKind(to.canonicalRelPath)
+      if (toKind !== fromKind || toCanonicalKind !== fromKind) {
+        throw new KbError('doc/invalid-extension', `Destination must preserve file type (${fromKind}): "${to.relPath}"`, {
+          fromPath: from.relPath,
+          toPath: to.relPath,
+        })
+      }
     }
   } else if (fromStat.isDirectory()) {
     if (options.allowSource !== true) {
-      throw new KbError('kb/source-read-only', 'AI tools may only move individual .md files', { path: from.relPath })
+      throw new KbError('kb/source-read-only', 'AI tools may only move individual files permitted by configured extensions', { path: from.relPath })
     }
     const isCaseOnlyDirRename = from.relPath.toLowerCase() === to.relPath.toLowerCase()
     if (!isCaseOnlyDirRename && isWithinRoot(from.absPath, to.absPath)) {
@@ -500,21 +770,36 @@ export async function moveEntry(
 export async function deleteEntry(
   kb: KnowledgeBaseRecord,
   rawPath: string,
-  options: { allowSource?: boolean; recursive?: boolean } = {},
+  options: {
+    readonly allowSource?: boolean
+    readonly recursive?: boolean
+    readonly allowedExtensions?: readonly string[]
+  } = {},
 ): Promise<{ readonly path: DocPath; readonly isDirectory: boolean }> {
   const target = await resolveKbPath(kb, rawPath, { mustExist: true })
-  if (isInsideAssetsDir(target.relPath, kb.assetsDir)) {
+  if (isInsideAssetsDir(target.relPath, kb.assetsDir) || isInsideAssetsDir(target.canonicalRelPath, kb.assetsDir)) {
     throw new KbError('kb/path-outside-root', 'Cannot delete reserved assets directory entries directly', { path: target.relPath })
   }
   const info = await stat(target.absPath)
   if (info.isFile()) {
-    const isMd = isMarkdownPath(target.relPath)
-    const isSource = classifySourceKind(target.relPath) !== undefined
-    if (!isMd && !isSource) {
-      throw new KbError('doc/invalid-extension', `Unsupported file cannot be deleted via KB API: "${target.relPath}"`, { path: target.relPath })
-    }
-    if (!isMd && options.allowSource !== true) {
-      throw new KbError('kb/source-read-only', `Reference file "${target.relPath}" is read-only for AI tools`, { path: target.relPath })
+    if (options.allowedExtensions !== undefined) {
+      if (
+        !matchesExtensionAllowlist(target.relPath, options.allowedExtensions)
+        || !matchesExtensionAllowlist(target.canonicalRelPath, options.allowedExtensions)
+      ) {
+        throw new KbError('kb/source-read-only', `File "${target.relPath}" is not permitted by configured AI move/delete extensions`, {
+          path: target.relPath,
+        })
+      }
+    } else {
+      const isMd = isMarkdownPath(target.relPath) && isMarkdownPath(target.canonicalRelPath)
+      const isSource = classifySourceKind(target.relPath) !== undefined && classifySourceKind(target.canonicalRelPath) !== undefined
+      if (!isMd && !isSource) {
+        throw new KbError('doc/invalid-extension', `Unsupported file cannot be deleted via KB API: "${target.relPath}"`, { path: target.relPath })
+      }
+      if (!isMd && options.allowSource !== true) {
+        throw new KbError('kb/source-read-only', `Reference file "${target.relPath}" is read-only for AI tools`, { path: target.relPath })
+      }
     }
     await rm(target.absPath)
     return { path: target.relPath, isDirectory: false }

@@ -1,6 +1,11 @@
 import { homedir } from 'node:os'
 import { isAbsolute, join, normalize, resolve } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
+import {
+  DEFAULT_AI_EDIT_EXTENSIONS,
+  DEFAULT_AI_ORGANIZE_EXTENSIONS,
+  parseExtensionList,
+} from '../shared/extension-policy.ts'
 
 /** Raw user-configurable plugin options validated by Cordis at load time. */
 export interface KnowledgePluginConfig {
@@ -16,6 +21,10 @@ export interface KnowledgePluginConfig {
   readonly maxIndexedTableRows: number
   /** Debounce window in milliseconds for filesystem watch events. */
   readonly watchDebounceMs: number
+  /** File extensions (or `*`) AI organize tools (`kb_move`, `kb_delete`) may operate on. Defaults to `['.md']`. */
+  readonly aiOrganizeExtensions: string[]
+  /** File extensions (or `*`) AI text-editing tools (`kb_create`, `kb_write`, `kb_edit`) may operate on. Defaults to `['.md']`. */
+  readonly aiEditExtensions: string[]
 }
 
 /** Resolved runtime configuration with concrete filesystem paths. */
@@ -26,6 +35,8 @@ export interface ResolvedKnowledgeConfig {
   readonly maxSourceFileBytes: number
   readonly maxIndexedTableRows: number
   readonly watchDebounceMs: number
+  readonly aiOrganizeExtensions: readonly string[]
+  readonly aiEditExtensions: readonly string[]
 }
 
 const DEFAULT_MAX_IMAGE_BYTES = 15 * 1024 * 1024
@@ -55,6 +66,12 @@ export const Config: Schema<Partial<KnowledgePluginConfig>, KnowledgePluginConfi
     .min(50)
     .default(DEFAULT_WATCH_DEBOUNCE_MS)
     .description('Debounce delay in milliseconds for directory watch updates.'),
+  aiOrganizeExtensions: Schema.array(Schema.string())
+    .default([...DEFAULT_AI_ORGANIZE_EXTENSIONS])
+    .description('Allowed file extensions (or "*") for AI move and delete tools (kb_move, kb_delete).'),
+  aiEditExtensions: Schema.array(Schema.string())
+    .default([...DEFAULT_AI_EDIT_EXTENSIONS])
+    .description('Allowed text file extensions (or "*") for AI text-editing tools (kb_create, kb_write, kb_edit).'),
 })
 
 /**
@@ -107,6 +124,13 @@ export function resolveKnowledgeConfig(
     throw new Error(`oh-my-knowledge: invalid watchDebounceMs "${String(watchDebounceMs)}"`)
   }
 
+  const aiOrganizeExtensions = input.aiOrganizeExtensions !== undefined
+    ? parseExtensionList(input.aiOrganizeExtensions)
+    : [...DEFAULT_AI_ORGANIZE_EXTENSIONS]
+  const aiEditExtensions = input.aiEditExtensions !== undefined
+    ? parseExtensionList(input.aiEditExtensions, { rejectBinary: true })
+    : [...DEFAULT_AI_EDIT_EXTENSIONS]
+
   return {
     defaultRoot,
     defaultAssetsDir,
@@ -114,5 +138,7 @@ export function resolveKnowledgeConfig(
     maxSourceFileBytes,
     maxIndexedTableRows,
     watchDebounceMs,
+    aiOrganizeExtensions,
+    aiEditExtensions,
   }
 }

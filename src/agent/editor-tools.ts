@@ -1,13 +1,30 @@
+import { readFile, stat } from 'node:fs/promises'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { InferValue } from '@deepseek-ai/dsh-tools'
 import { KbToolError, toKbToolError } from '../host/errors.ts'
 import type { KnowledgeEventBus } from '../host/events-stream.ts'
-import { createMarkdownDoc, deleteEntry, moveEntry, readMarkdownDoc, saveMarkdownDoc } from '../host/fs-store.ts'
+import {
+  createTextDoc,
+  deleteEntry,
+  moveEntry,
+  readTextDoc,
+  resolveKbPath,
+  saveTextDoc,
+} from '../host/fs-store.ts'
 import type { KnowledgeBaseRegistry } from '../host/registry.ts'
 import type { KbUndoLog } from '../host/undo-log.ts'
 import type { KnowledgeWatcher } from '../host/watcher.ts'
-import { isMarkdownPath } from '../shared/path.ts'
+import {
+  canAiEditTextPath,
+  canAiOrganizePath,
+  DEFAULT_AI_EDIT_EXTENSIONS,
+  DEFAULT_AI_ORGANIZE_EXTENSIONS,
+  formatExtensionList,
+  isKnownBinaryExtension,
+  type KnowledgeAiPolicy,
+} from '../shared/extension-policy.ts'
+import { isInsideAssetsDir, lowerExtension } from '../shared/path.ts'
 import type { KbEditMeta } from '../shared/projection.ts'
 import type { DocPath, KnowledgeBaseId } from '../shared/types.ts'
 import { detachString } from './projection.ts'
@@ -16,6 +33,29 @@ export type { KbEditMeta } from '../shared/projection.ts'
 
 /** Cap per-field diff text stored inside durable Session `presentationMeta` (full snapshot lives in `KbUndoLog`). */
 const MAX_META_CONTENT_CHARS = 12_000
+/** Maximum byte size for treating a deleted file as inline UTF-8 text in undo-log.json (larger files use blob backup). */
+const MAX_INLINE_TEXT_UNDO_BYTES = 2 * 1024 * 1024
+/** Default cap for binary undo blob backups when not supplied by plugin config. */
+const DEFAULT_MAX_DELETE_BACKUP_BYTES = 50 * 1024 * 1024
+
+const DEFAULT_POLICY: KnowledgeAiPolicy = {
+  aiOrganizeExtensions: DEFAULT_AI_ORGANIZE_EXTENSIONS,
+  aiEditExtensions: DEFAULT_AI_EDIT_EXTENSIONS,
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function hasBinaryNulByte(bytes: Uint8Array): boolean {
+  const probe = Math.min(bytes.byteLength, 8192)
+  for (let i = 0; i < probe; i += 1) {
+    if (bytes[i] === 0) return true
+  }
+  return false
+}
 
 function buildBoundedEditMeta(input: {
   readonly editId: string
@@ -72,6 +112,10 @@ export interface EditorWriteToolDeps {
   readonly undoLog: KbUndoLog
   readonly events: KnowledgeEventBus
   readonly watcher: KnowledgeWatcher
+  /** Live reader for configured AI file-extension permissions (defaults to `.md` only). */
+  readonly getAiPolicy?: () => KnowledgeAiPolicy | Promise<KnowledgeAiPolicy>
+  /** Maximum file size backed up into `<cacheDir>/undo-blobs/` before `kb_delete`. */
+  readonly maxDeleteBackupBytes?: number
   readonly onDocumentChanged?: (kbId: KnowledgeBaseId, path?: DocPath) => void
   /**
    * Optional confirmation callback for `kb_delete` (wired to DSH `ctx.approval` when available).
@@ -87,32 +131,50 @@ export interface EditorWriteToolDeps {
   }) => Promise<'approved' | 'declined' | 'unavailable'>
 }
 
-function assertMarkdownOnly(path: string): void {
-  if (!isMarkdownPath(path)) {
+function assertCanEditText(path: string, policy: KnowledgeAiPolicy): void {
+  if (!canAiEditTextPath(path, policy)) {
+    if (isKnownBinaryExtension(path) && policy.aiEditExtensions.includes('*')) {
+      throw new KbToolError(
+        'KB_BINARY_NOT_EDITABLE',
+        `Binary file "${path}" cannot be modified by UTF-8 text-editing tools. Use kb_move or kb_delete if its extension is enabled in plugin settings.`,
+      )
+    }
     throw new KbToolError(
       'KB_SOURCE_READ_ONLY',
-      `Only Markdown (.md) notes may be modified by AI tools. Reference files (PDF/Word/Excel/CSV/PPT) are strictly read-only: "${path}"`,
+      `Text-editing tools are currently restricted to [${formatExtensionList(policy.aiEditExtensions)}]. Configure allowed suffixes in plugin settings: "${path}"`,
+    )
+  }
+}
+
+function assertCanOrganize(path: string, policy: KnowledgeAiPolicy): void {
+  if (!canAiOrganizePath(path, policy)) {
+    throw new KbToolError(
+      'KB_SOURCE_READ_ONLY',
+      `Move/delete tools are currently restricted to [${formatExtensionList(policy.aiOrganizeExtensions)}]. Configure allowed suffixes in plugin settings: "${path}"`,
     )
   }
 }
 
 /**
- * Create the 5 Markdown-only write tools scoped to a single Knowledge Base editor session:
+ * Create the 5 write tools scoped to a single Knowledge Base editor session:
  * `kb_edit`, `kb_write`, `kb_create`, `kb_move`, and `kb_delete`.
- * Binary reference files are strictly read-only and rejected with `KbToolError('KB_SOURCE_READ_ONLY')`.
- * @param deps - scoped KB ID, Host services, undo log, and delete confirmation hook.
+ * Each tool enforces the live user-configured suffix allowlists (`aiEditExtensions` / `aiOrganizeExtensions`),
+ * always blocks known binary formats from UTF-8 text editing, and preserves file extensions on `kb_move`.
+ * @param deps - scoped KB ID, Host services, policy reader, undo log, and delete confirmation hook.
  * @returns array of DSH ToolDefinitions.
  */
 export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
   const { kbId, registry, undoLog, events, watcher } = deps
+  const readPolicy = async (): Promise<KnowledgeAiPolicy> => (await deps.getAiPolicy?.()) ?? DEFAULT_POLICY
+  const maxDeleteBackupBytes = deps.maxDeleteBackupBytes ?? DEFAULT_MAX_DELETE_BACKUP_BYTES
 
   const kbEdit = defineTool({
     name: 'kb_edit',
-    description: 'Apply an exact search-and-replace edit to an existing Markdown (.md) note in the current knowledge base. Saves immediately and records an undo snapshot.',
+    description: 'Apply an exact search-and-replace edit to an existing allowed text document (default .md; configurable in plugin settings) in the current knowledge base. Saves immediately and records an undo snapshot.',
     parameters: {
-      path: { type: 'string', required: true, description: 'Relative path to the .md note.' },
+      path: { type: 'string', required: true, description: 'Relative path to the allowed text file (default .md).' },
       oldText: { type: 'string', required: true, description: 'Exact existing text block to replace (must match uniquely unless replaceAll is true).' },
-      newText: { type: 'string', required: true, description: 'Replacement Markdown text.' },
+      newText: { type: 'string', required: true, description: 'Replacement text.' },
       replaceAll: { type: 'boolean', description: 'Replace every occurrence of oldText (default false).' },
     },
     output: editOutput,
@@ -121,9 +183,15 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
         throw new ToolArgsError(['oldText must not be empty; use kb_write to overwrite an entire document'])
       }
       try {
-        assertMarkdownOnly(args.path)
+        const policy = await readPolicy()
+        assertCanEditText(args.path, policy)
         const kb = await registry.get(kbId)
-        const current = await readMarkdownDoc(kb, args.path)
+        const resolved = await resolveKbPath(kb, args.path, { mustExist: true })
+        if (isInsideAssetsDir(resolved.relPath, kb.assetsDir) || isInsideAssetsDir(resolved.canonicalRelPath, kb.assetsDir)) {
+          throw new KbToolError('KB_PATH_OUTSIDE_ROOT', `Cannot edit files inside reserved assets directory "${kb.assetsDir}".`)
+        }
+        assertCanEditText(resolved.canonicalRelPath, policy)
+        const current = await readTextDoc(kb, resolved.relPath, { allowAnyText: true })
         const occurrences = current.content.split(args.oldText).length - 1
         if (occurrences === 0) {
           throw new KbToolError(
@@ -143,7 +211,7 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
           : current.content.replace(args.oldText, args.newText)
 
         watcher.markInternalWrite(kb.id, current.path)
-        const saved = await saveMarkdownDoc(kb, current.path, nextContent, current.version)
+        const saved = await saveTextDoc(kb, current.path, nextContent, current.version, { allowAnyText: true })
         const entry = await undoLog.record({
           kbId: kb.id,
           op: 'edit',
@@ -182,19 +250,25 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
 
   const kbWrite = defineTool({
     name: 'kb_write',
-    description: 'Overwrite an entire existing Markdown (.md) note in the current knowledge base. Saves immediately and records an undo snapshot.',
+    description: 'Overwrite an entire existing allowed text document (default .md; configurable in plugin settings) in the current knowledge base. Saves immediately and records an undo snapshot.',
     parameters: {
-      path: { type: 'string', required: true, description: 'Relative path to the existing .md note.' },
-      content: { type: 'string', required: true, description: 'Full new Markdown content.' },
+      path: { type: 'string', required: true, description: 'Relative path to the existing allowed text file.' },
+      content: { type: 'string', required: true, description: 'Full new text content.' },
     },
     output: editOutput,
     async execute(args, exec) {
       try {
-        assertMarkdownOnly(args.path)
+        const policy = await readPolicy()
+        assertCanEditText(args.path, policy)
         const kb = await registry.get(kbId)
-        const current = await readMarkdownDoc(kb, args.path)
+        const resolved = await resolveKbPath(kb, args.path, { mustExist: true })
+        if (isInsideAssetsDir(resolved.relPath, kb.assetsDir) || isInsideAssetsDir(resolved.canonicalRelPath, kb.assetsDir)) {
+          throw new KbToolError('KB_PATH_OUTSIDE_ROOT', `Cannot edit files inside reserved assets directory "${kb.assetsDir}".`)
+        }
+        assertCanEditText(resolved.canonicalRelPath, policy)
+        const current = await readTextDoc(kb, resolved.relPath, { allowAnyText: true })
         watcher.markInternalWrite(kb.id, current.path)
-        const saved = await saveMarkdownDoc(kb, current.path, args.content, current.version)
+        const saved = await saveTextDoc(kb, current.path, args.content, current.version, { allowAnyText: true })
         const entry = await undoLog.record({
           kbId: kb.id,
           op: 'write',
@@ -233,18 +307,24 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
 
   const kbCreate = defineTool({
     name: 'kb_create',
-    description: 'Create a new Markdown (.md) note in the current knowledge base (refuses to overwrite existing notes).',
+    description: 'Create a new allowed text document (default .md; configurable in plugin settings) in the current knowledge base (refuses to overwrite existing files).',
     parameters: {
-      path: { type: 'string', required: true, description: 'Relative path for the new .md note (e.g. notes/summary.md).' },
-      content: { type: 'string', required: true, description: 'Initial Markdown content.' },
+      path: { type: 'string', required: true, description: 'Relative path for the new file (e.g. notes/summary.md).' },
+      content: { type: 'string', required: true, description: 'Initial file content.' },
     },
     output: editOutput,
     async execute(args, exec) {
       try {
-        assertMarkdownOnly(args.path)
+        const policy = await readPolicy()
+        assertCanEditText(args.path, policy)
         const kb = await registry.get(kbId)
-        watcher.markInternalWrite(kb.id, args.path)
-        const created = await createMarkdownDoc(kb, args.path, args.content)
+        const resolved = await resolveKbPath(kb, args.path)
+        if (isInsideAssetsDir(resolved.relPath, kb.assetsDir) || isInsideAssetsDir(resolved.canonicalRelPath, kb.assetsDir)) {
+          throw new KbToolError('KB_PATH_OUTSIDE_ROOT', `Cannot create files inside reserved assets directory "${kb.assetsDir}".`)
+        }
+        assertCanEditText(resolved.canonicalRelPath, policy)
+        watcher.markInternalWrite(kb.id, resolved.relPath)
+        const created = await createTextDoc(kb, resolved.relPath, args.content, { allowAnyText: true })
         const entry = await undoLog.record({
           kbId: kb.id,
           op: 'create',
@@ -283,20 +363,31 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
 
   const kbMove = defineTool({
     name: 'kb_move',
-    description: 'Rename or move a Markdown (.md) note within the current knowledge base.',
+    description: 'Rename or move a file with an allowed extension (default .md; configurable in plugin settings) within the current knowledge base while preserving its file extension.',
     parameters: {
-      fromPath: { type: 'string', required: true, description: 'Current relative path of the .md note.' },
-      toPath: { type: 'string', required: true, description: 'Destination relative path ending in .md.' },
+      fromPath: { type: 'string', required: true, description: 'Current relative path of the file.' },
+      toPath: { type: 'string', required: true, description: 'Destination relative path with the same file extension.' },
     },
     output: editOutput,
     async execute(args, exec) {
       try {
-        assertMarkdownOnly(args.fromPath)
-        assertMarkdownOnly(args.toPath)
+        const policy = await readPolicy()
+        assertCanOrganize(args.fromPath, policy)
+        assertCanOrganize(args.toPath, policy)
+        const fromExt = lowerExtension(args.fromPath)
+        const toExt = lowerExtension(args.toPath)
+        if (fromExt !== toExt) {
+          throw new KbToolError(
+            'KB_INVALID_EXTENSION',
+            `kb_move must preserve file extension (${fromExt || 'none'}): "${args.fromPath}" → "${args.toPath}"`,
+          )
+        }
         const kb = await registry.get(kbId)
         watcher.markInternalWrite(kb.id, args.fromPath)
         watcher.markInternalWrite(kb.id, args.toPath)
-        const moved = await moveEntry(kb, args.fromPath, args.toPath, { allowSource: false })
+        const moved = await moveEntry(kb, args.fromPath, args.toPath, {
+          allowedExtensions: policy.aiOrganizeExtensions,
+        })
         const entry = await undoLog.record({
           kbId: kb.id,
           op: 'move',
@@ -336,67 +427,94 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
 
   const kbDelete = defineTool({
     name: 'kb_delete',
-    description: 'Delete a Markdown (.md) note in the current knowledge base. Requires explicit user confirmation; never deletes PDF/Office/CSV reference files.',
+    description: 'Delete a file with an allowed extension (default .md; configurable in plugin settings) in the current knowledge base. Always requires explicit user confirmation and records a recoverable undo snapshot.',
     parameters: {
-      path: { type: 'string', required: true, description: 'Relative path of the .md note to delete.' },
+      path: { type: 'string', required: true, description: 'Relative path of the file to delete.' },
       confirmed: { type: 'boolean', description: 'Set to true only after explicit user confirmation when interactive approval is unavailable.' },
     },
     output: editOutput,
     async execute(args, exec) {
       try {
-        assertMarkdownOnly(args.path)
+        const policy = await readPolicy()
+        assertCanOrganize(args.path, policy)
         const kb = await registry.get(kbId)
-        const current = await readMarkdownDoc(kb, args.path)
-        const preview = current.content.slice(0, 300)
+        const resolved = await resolveKbPath(kb, args.path, { mustExist: true })
+        if (isInsideAssetsDir(resolved.relPath, kb.assetsDir) || isInsideAssetsDir(resolved.canonicalRelPath, kb.assetsDir)) {
+          throw new KbToolError('KB_PATH_OUTSIDE_ROOT', `Cannot delete files inside reserved assets directory "${kb.assetsDir}".`)
+        }
+        assertCanOrganize(resolved.canonicalRelPath, policy)
+        const info = await stat(resolved.absPath)
+        if (!info.isFile()) {
+          throw new KbToolError('KB_SOURCE_READ_ONLY', `AI tools may only delete regular files, not directories: "${resolved.relPath}"`)
+        }
+
+        const canBackupBytes = info.size <= maxDeleteBackupBytes
+        const rawBytes = canBackupBytes ? await readFile(resolved.absPath) : undefined
+        const treatAsText = rawBytes !== undefined
+          && !isKnownBinaryExtension(resolved.relPath)
+          && !isKnownBinaryExtension(resolved.canonicalRelPath)
+          && info.size <= MAX_INLINE_TEXT_UNDO_BYTES
+          && !hasBinaryNulByte(rawBytes)
+
+        const textContent = treatAsText && rawBytes !== undefined ? new TextDecoder('utf-8').decode(rawBytes) : null
+        const binarySummary = `[Binary file: ${resolved.relPath} (${formatByteSize(info.size)})]`
+        const preview = textContent !== null
+          ? textContent.slice(0, 300)
+          : canBackupBytes
+            ? binarySummary
+            : `${binarySummary} — exceeds undo backup cap (${formatByteSize(maxDeleteBackupBytes)})`
 
         if (deps.confirmDelete !== undefined) {
           const outcome = await deps.confirmDelete({
             kbId: kb.id,
-            path: current.path,
+            path: resolved.relPath,
             preview,
             signal: exec.signal,
             agent: exec.agent,
             callId: exec.callId,
           })
           if (outcome === 'declined') {
-            throw new KbToolError('KB_DELETE_UNCONFIRMED', `Deletion of "${current.path}" was declined by the user.`)
+            throw new KbToolError('KB_DELETE_UNCONFIRMED', `Deletion of "${resolved.relPath}" was declined by the user.`)
           }
           if (outcome === 'unavailable' && args.confirmed !== true) {
             throw new KbToolError(
               'KB_DELETE_UNCONFIRMED',
-              `Deleting "${current.path}" requires explicit user confirmation. Ask the user to confirm before retrying with confirmed=true.`,
+              `Deleting "${resolved.relPath}" requires explicit user confirmation. Ask the user to confirm before retrying with confirmed=true.`,
             )
           }
         } else if (args.confirmed !== true) {
           throw new KbToolError(
             'KB_DELETE_UNCONFIRMED',
-            `Deleting "${current.path}" requires explicit user confirmation. Ask the user to confirm before retrying with confirmed=true.`,
+            `Deleting "${resolved.relPath}" requires explicit user confirmation. Ask the user to confirm before retrying with confirmed=true.`,
           )
         }
 
-        watcher.markInternalWrite(kb.id, current.path)
-        await deleteEntry(kb, current.path, { allowSource: false })
+        watcher.markInternalWrite(kb.id, resolved.relPath)
+        await deleteEntry(kb, resolved.relPath, { allowedExtensions: policy.aiOrganizeExtensions })
         const entry = await undoLog.record({
           kbId: kb.id,
           op: 'delete',
-          path: current.path,
-          beforeContent: current.content,
+          path: resolved.relPath,
+          beforeContent: textContent,
+          ...(textContent === null && rawBytes !== undefined ? { beforeBytes: rawBytes } : {}),
           afterContent: null,
         })
 
-        events.emit({ type: 'tree/changed', kbId: kb.id, path: current.path })
-        deps.onDocumentChanged?.(kb.id, current.path)
+        events.emit({ type: 'tree/changed', kbId: kb.id, path: resolved.relPath })
+        deps.onDocumentChanged?.(kb.id, resolved.relPath)
 
         const meta = buildBoundedEditMeta({
           editId: entry.editId,
           kbId: kb.id,
           op: 'delete',
-          path: current.path,
-          beforeContent: current.content,
+          path: resolved.relPath,
+          beforeContent: textContent ?? binarySummary,
           afterContent: '',
         })
         return {
-          content: `Deleted "${current.path}" (recoverable via editId: ${entry.editId}).`,
+          content: canBackupBytes
+            ? `Deleted "${resolved.relPath}" (recoverable via editId: ${entry.editId}).`
+            : `Deleted "${resolved.relPath}" (file exceeded undo backup limit; editId: ${entry.editId}).`,
           meta,
         }
       } catch (error: unknown) {

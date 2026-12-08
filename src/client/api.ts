@@ -5,7 +5,9 @@ import {
   KB_FETCH_ROUTES,
   KB_RPC_METHODS,
   pingResponseSchema,
+  settingsResponseSchema,
   type PingResponse,
+  type PluginSettingsSnapshot,
 } from '../shared/protocol.ts'
 import type { KbEditorContext, KbProjectionView } from '../shared/projection.ts'
 import type {
@@ -258,6 +260,24 @@ export class KnowledgeClientApi {
     signal?: AbortSignal,
   ): Promise<{ exists: boolean; reverted: boolean }> {
     return this.call(KB_RPC_METHODS.editsStatus, { editId }, signal)
+  }
+
+  async getSettings(signal?: AbortSignal): Promise<PluginSettingsSnapshot> {
+    return settingsResponseSchema.parse(await this.call(KB_RPC_METHODS.settingsGet, {}, signal))
+  }
+
+  async updateSettings(
+    patch: {
+      readonly aiOrganizeExtensions?: string | readonly string[]
+      readonly aiEditExtensions?: string | readonly string[]
+    },
+    signal?: AbortSignal,
+  ): Promise<PluginSettingsSnapshot> {
+    return settingsResponseSchema.parse(await this.call(KB_RPC_METHODS.settingsUpdate, patch, signal))
+  }
+
+  async resetSettings(signal?: AbortSignal): Promise<PluginSettingsSnapshot> {
+    return settingsResponseSchema.parse(await this.call(KB_RPC_METHODS.settingsReset, {}, signal))
   }
 
   async uploadMarkdownImage(

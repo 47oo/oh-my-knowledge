@@ -7,6 +7,12 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type { SourceExtractorService } from '../extract/service.ts'
 import type { KnowledgeBaseRegistry } from '../host/registry.ts'
 import type { LocalKnowledgeIndex } from '../search/local-index.ts'
+import {
+  DEFAULT_AI_EDIT_EXTENSIONS,
+  DEFAULT_AI_ORGANIZE_EXTENSIONS,
+  formatExtensionList,
+  type KnowledgeAiPolicy,
+} from '../shared/extension-policy.ts'
 import type { KnowledgeBaseId } from '../shared/types.ts'
 import { KB_RECORD_TYPES, type KbSessionStateService } from './projection.ts'
 import { createReadOnlyKbTools, type ToolImageAttachmentRef } from './tools.ts'
@@ -16,6 +22,10 @@ export interface QaBindingDeps {
   readonly extractor: SourceExtractorService
   readonly searchIndex: LocalKnowledgeIndex
   readonly sessionState: KbSessionStateService
+  /** Synchronous snapshot reader used when assembling per-turn system prompt context. */
+  readonly getAiPolicy?: () => KnowledgeAiPolicy
+  /** Async policy loader awaited by read-only tools (`kb_list`, `kb_read`) to eliminate cold-start races. */
+  readonly loadAiPolicy?: () => Promise<KnowledgeAiPolicy>
 }
 
 /**
@@ -33,7 +43,11 @@ export function installMainChatQaBinding(ctx: Context, deps: QaBindingDeps): voi
     return await attachments.saveImage(input)
   }
 
-  const readOnlyTools = createReadOnlyKbTools({ ...deps, saveImage })
+  const readOnlyTools = createReadOnlyKbTools({
+    ...deps,
+    getAiPolicy: deps.loadAiPolicy ?? deps.getAiPolicy,
+    saveImage,
+  })
   const readOnlyToolNames = readOnlyTools.map(tool => tool.name)
 
   ctx.inject(['tools'], (scope) => {
@@ -98,11 +112,17 @@ export function installMainChatQaBinding(ctx: Context, deps: QaBindingDeps): voi
           const all = deps.registry.listSync()
           const kb = all.find(item => item.id === state.editorKbId)
           if (kb === undefined) return ''
+          const policy: KnowledgeAiPolicy = deps.getAiPolicy?.() ?? {
+            aiOrganizeExtensions: DEFAULT_AI_ORGANIZE_EXTENSIONS,
+            aiEditExtensions: DEFAULT_AI_EDIT_EXTENSIONS,
+          }
           const lines = [
             '## Knowledge Base Editor Mode',
             `Active knowledge base: "${kb.name}" (id: ${kb.id}, notes: ${kb.markdownCount}, read-only references: ${kb.sourceCount}).`,
             kb.description ? `Description: ${kb.description}` : '',
-            'Read a note with `kb_read` before editing it with `kb_edit` or `kb_write`. Reference files (PDF/Word/Excel/CSV/PPT) are strictly read-only: inspect them and synthesize notes into `.md` files.',
+            `Allowed suffixes for text editing (kb_create/kb_write/kb_edit): [${formatExtensionList(policy.aiEditExtensions)}] (binary formats are never text-editable).`,
+            `Allowed suffixes for moving/deleting (kb_move/kb_delete): [${formatExtensionList(policy.aiOrganizeExtensions)}] (kb_move preserves file extension; kb_delete requires confirmation).`,
+            'Read a document with `kb_read` before editing it with `kb_edit` or `kb_write`. Reference files (PDF/Word/Excel/CSV/PPT) cannot be text-edited directly; synthesize summaries into Markdown notes.',
           ].filter(Boolean)
 
           if (state.editorContext !== null) {

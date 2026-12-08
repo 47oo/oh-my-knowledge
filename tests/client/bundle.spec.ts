@@ -316,6 +316,7 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
         expect.objectContaining({ name: 'tool.call.toolview', key: 'kb_create' }),
         expect.objectContaining({ name: 'tool.call.toolview', key: 'kb_move' }),
         expect.objectContaining({ name: 'tool.call.toolview', key: 'kb_delete' }),
+        expect.objectContaining({ name: 'plugins.bundle.config', key: 'oh-my-knowledge' }),
       ]),
     )
     expect(cleanups.length).toBeGreaterThan(0)

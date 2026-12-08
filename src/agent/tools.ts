@@ -3,11 +3,12 @@ import type { DefineToolOptions } from '@deepseek-ai/dsh-tools'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { SourceExtractorService } from '../extract/service.ts'
 import { KbToolError, toKbToolError } from '../host/errors.ts'
-import { listKnowledgeTree, readMarkdownDoc } from '../host/fs-store.ts'
+import { type AgentTreeNode, listAgentKnowledgeTree, readMarkdownDoc, readTextDoc, resolveKbPath } from '../host/fs-store.ts'
 import type { KnowledgeBaseRegistry } from '../host/registry.ts'
 import type { LocalKnowledgeIndex } from '../search/local-index.ts'
-import { classifyFileKind } from '../shared/path.ts'
-import type { KnowledgeBaseId, KnowledgeFileKind, TreeNode } from '../shared/types.ts'
+import { canAiEditTextPath, type KnowledgeAiPolicy } from '../shared/extension-policy.ts'
+import { classifyFileKind, isInsideAssetsDir } from '../shared/path.ts'
+import type { KnowledgeBaseId, KnowledgeFileKind } from '../shared/types.ts'
 import type { KbSessionStateService } from './projection.ts'
 
 const MAX_READ_CHARS = 18_000
@@ -65,6 +66,8 @@ export interface ReadOnlyToolDeps {
   readonly sessionState: KbSessionStateService
   /** Optional fixed KB scope (used by KB-page isolated editor sessions). */
   readonly fixedKbId?: KnowledgeBaseId
+  /** Optional live reader for configured AI file-extension permissions (allows listing and reading custom-policy files). */
+  readonly getAiPolicy?: () => KnowledgeAiPolicy | Promise<KnowledgeAiPolicy>
   /** Optional attachment persistence callback (wired to `ctx.attachments.saveImage`). */
   readonly saveImage?: (input: { data: Uint8Array; mediaType: 'image/png'; name: string }) => Promise<ToolImageAttachmentRef | undefined>
 }
@@ -79,7 +82,7 @@ function authorizedKbIdsFor(session: Session | undefined, deps: ReadOnlyToolDeps
   return state.kbIds as KnowledgeBaseId[]
 }
 
-function findDirSubtree(nodes: readonly TreeNode[], dirPath: string): readonly TreeNode[] | undefined {
+function findDirSubtree(nodes: readonly AgentTreeNode[], dirPath: string): readonly AgentTreeNode[] | undefined {
   if (dirPath === '') return nodes
   for (const node of nodes) {
     if (node.kind === 'folder') {
@@ -99,9 +102,13 @@ function findDirSubtree(nodes: readonly TreeNode[], dirPath: string): readonly T
  * @returns array of DSH ToolDefinitions.
  */
 export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
+  const resolvePolicy = async (): Promise<KnowledgeAiPolicy | undefined> => (
+    deps.getAiPolicy !== undefined ? await deps.getAiPolicy() : undefined
+  )
+
   const kbList = defineTool({
     name: 'kb_list',
-    description: 'List attached knowledge bases, or list Markdown notes and read-only reference files (PDF/Word/Excel/CSV/PPT) inside a specific attached knowledge base directory.',
+    description: 'List attached knowledge bases, or list Markdown notes, reference files (PDF/Word/Excel/CSV/PPT), and any additional files permitted by plugin extension settings inside an attached knowledge base directory.',
     parameters: {
       kbId: { type: 'string', description: 'Optional attached knowledge base ID. Omit to list attached knowledge bases.' },
       dirPath: { type: 'string', description: 'Optional relative folder path inside the knowledge base.' },
@@ -132,7 +139,8 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
           throw new KbToolError('KB_NOT_ATTACHED', `Knowledge base "${targetId}" is not attached to this conversation.`)
         }
         const kb = await deps.registry.get(targetId)
-        const tree = await listKnowledgeTree(kb)
+        const policy = await resolvePolicy()
+        const tree = await listAgentKnowledgeTree(kb, policy)
         const dir = (args.dirPath ?? '').trim().replace(/^\/+|\/+$/g, '')
         const entries = findDirSubtree(tree, dir)
         if (entries === undefined) {
@@ -258,7 +266,36 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
         const kb = await deps.registry.get(kbId)
         const fileKind = classifyFileKind(args.path)
         if (fileKind === undefined) {
-          throw new KbToolError('KB_INVALID_EXTENSION', `Unsupported file type: "${args.path}"`)
+          const policy = await resolvePolicy()
+          if (policy === undefined || !canAiEditTextPath(args.path, policy)) {
+            throw new KbToolError('KB_INVALID_EXTENSION', `Unsupported file type: "${args.path}"`)
+          }
+          const resolved = await resolveKbPath(kb, args.path, { mustExist: true })
+          if (isInsideAssetsDir(resolved.relPath, kb.assetsDir) || isInsideAssetsDir(resolved.canonicalRelPath, kb.assetsDir)) {
+            throw new KbToolError('KB_PATH_OUTSIDE_ROOT', `Cannot read files inside reserved assets directory "${kb.assetsDir}".`)
+          }
+          if (!canAiEditTextPath(resolved.canonicalRelPath, policy)) {
+            throw new KbToolError('KB_INVALID_EXTENSION', `Unsupported file type: "${args.path}"`)
+          }
+          const doc = await readTextDoc(kb, resolved.relPath, { allowAnyText: true })
+          const lines = doc.content.replace(/\r\n/g, '\n').split('\n')
+          const start = Math.max(1, Math.trunc(args.startLine ?? 1))
+          const end = Math.min(lines.length, Math.trunc(args.endLine ?? Math.min(lines.length, start + 250)))
+          const numbered = lines.slice(start - 1, end).map((text, idx) => `${start + idx}: ${text}`).join('\n')
+          const truncated = numbered.length > MAX_READ_CHARS
+          const body = truncated ? `${numbered.slice(0, MAX_READ_CHARS)}\n...[truncated]` : numbered
+          return {
+            content: JSON.stringify({
+              kbId: kb.id,
+              path: doc.path,
+              fileKind: 'text',
+              totalLines: lines.length,
+              startLine: start,
+              endLine: end,
+              truncated,
+              text: body,
+            }, null, 2),
+          }
         }
 
         if (fileKind === 'markdown') {

@@ -11,6 +11,7 @@ import { KbError, KbToolError } from './host/errors.ts'
 import { KnowledgeEventBus } from './host/events-stream.ts'
 import { createFileRegistryStore, KnowledgeBaseRegistry } from './host/registry.ts'
 import { registerHostTransport } from './host/rpc.ts'
+import { KnowledgeSettingsStore } from './host/settings-store.ts'
 import { KbUndoLog } from './host/undo-log.ts'
 import { KnowledgeWatcher } from './host/watcher.ts'
 import { LocalKnowledgeIndex } from './search/local-index.ts'
@@ -48,6 +49,10 @@ export function apply(ctx: Context, input: Partial<KnowledgePluginConfig> = {}):
   const registryPath = join(storageDir, 'registry.json')
   const cacheDir = join(dshHome, 'cache', 'oh-my-knowledge')
   const registry = new KnowledgeBaseRegistry(config, createFileRegistryStore(registryPath))
+  const settings = new KnowledgeSettingsStore(storageDir, {
+    aiOrganizeExtensions: config.aiOrganizeExtensions,
+    aiEditExtensions: config.aiEditExtensions,
+  })
   const extractor = new SourceExtractorService(cacheDir, config, () => resolveOptionalOfficeKit(ctx))
   const searchIndex = new LocalKnowledgeIndex(registry, extractor)
   const undoLog = new KbUndoLog(cacheDir)
@@ -81,6 +86,8 @@ export function apply(ctx: Context, input: Partial<KnowledgePluginConfig> = {}):
     events,
     watcher,
     sessionState,
+    getAiPolicy: () => settings.load(),
+    maxDeleteBackupBytes: config.maxSourceFileBytes,
     onDocumentChanged: (kbId, path) => syncPath(kbId, path),
   })
 
@@ -89,7 +96,10 @@ export function apply(ctx: Context, input: Partial<KnowledgePluginConfig> = {}):
     extractor,
     searchIndex,
     sessionState,
+    getAiPolicy: () => settings.getSnapshot(),
+    loadAiPolicy: () => settings.load(),
   })
+  trackTask(settings.load().catch(() => undefined))
   trackTask(registry.preload().catch(() => undefined))
 
   // Ordered teardown: stop admission, drain owned editor sessions and tracked background tasks,
@@ -106,6 +116,7 @@ export function apply(ctx: Context, input: Partial<KnowledgePluginConfig> = {}):
     pluginVersion: PLUGIN_VERSION,
     readyAt,
     config,
+    settings,
     registry,
     extractor,
     searchIndex,

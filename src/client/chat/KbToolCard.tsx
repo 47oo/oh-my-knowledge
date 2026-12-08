@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { DiffBlock, type DiffBlockLabels, type DiffHunk } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { InjectFace, PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
+import { classifyFileKind } from '../../shared/path.ts'
 import type { KbEditMeta } from '../../shared/projection.ts'
 import type { DocPath, KnowledgeBaseId } from '../../shared/types.ts'
 import { KbClientError, type KnowledgeClientApi } from '../api.ts'
@@ -178,7 +179,7 @@ export function KbToolCard(props: KbToolCardProps) {
           <span className={css.path} title={displayPath}>{displayPath}</span>
         </div>
         <div className={css.actions}>
-          {editMeta.op !== 'delete' && (
+          {editMeta.op !== 'delete' && classifyFileKind(editMeta.path) !== undefined && (
             <button
               type="button"
               className={css.actionBtn}

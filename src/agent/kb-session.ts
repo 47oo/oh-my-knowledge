@@ -12,6 +12,7 @@ import { atomicWriteFile } from '../host/fs-store.ts'
 import type { KnowledgeBaseRegistry } from '../host/registry.ts'
 import type { KbUndoLog } from '../host/undo-log.ts'
 import type { KnowledgeWatcher } from '../host/watcher.ts'
+import type { KnowledgeAiPolicy } from '../shared/extension-policy.ts'
 import type { DocPath, KnowledgeBaseId } from '../shared/types.ts'
 import { createKbEditorWriteTools } from './editor-tools.ts'
 import type { KbEditorContext, KbSessionStateService } from './projection.ts'
@@ -65,6 +66,8 @@ export class KbEditorSessionService {
       readonly events: KnowledgeEventBus
       readonly watcher: KnowledgeWatcher
       readonly sessionState: KbSessionStateService
+      readonly getAiPolicy?: () => KnowledgeAiPolicy | Promise<KnowledgeAiPolicy>
+      readonly maxDeleteBackupBytes?: number
       readonly onDocumentChanged?: (kbId: KnowledgeBaseId, path?: DocPath) => void
     },
   ) {
@@ -151,6 +154,8 @@ export class KbEditorSessionService {
       undoLog: this.deps.undoLog,
       events: this.deps.events,
       watcher: this.deps.watcher,
+      getAiPolicy: this.deps.getAiPolicy,
+      maxDeleteBackupBytes: this.deps.maxDeleteBackupBytes,
       onDocumentChanged: this.deps.onDocumentChanged,
       confirmDelete: async ({ path, preview, signal, agent, callId }) => {
         const approvalSvc = this.ctx.get('approval')
@@ -162,7 +167,7 @@ export class KbEditorSessionService {
           agent: targetAgent,
           toolName: 'kb_delete',
           ...(callId !== undefined ? { callId: callId as never } : {}),
-          reason: `Delete Markdown note "${path}".\n\nPreview:\n${preview}`,
+          reason: `Delete "${path}".\n\nPreview:\n${preview}`,
           signal,
         })
         if (outcome === 'allowed-once') return 'approved'
@@ -244,6 +249,7 @@ export class KbEditorSessionService {
 
     const task = (async (): Promise<KbSessionResult> => {
       await this.deps.sessionState.ready()
+      await this.deps.getAiPolicy?.()
       await this.ensureLoaded()
       await this.deps.registry.get(kbId)
       if (this.disposed) {
@@ -298,6 +304,7 @@ export class KbEditorSessionService {
       throw new KbError('kb/path-unavailable', 'Knowledge Base editor session service is disposed')
     }
     await this.deps.sessionState.ready()
+    await this.deps.getAiPolicy?.()
     await this.ensureLoaded()
     return await this.createNewInternal(kbId)
   }

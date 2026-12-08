@@ -25,9 +25,11 @@ import {
   kbUpdateRequestSchema,
   searchQueryRequestSchema,
   searchReindexRequestSchema,
+  settingsUpdateRequestSchema,
   sourceExtractedRequestSchema,
   sourceTablePageRequestSchema,
   type PingResponse,
+  type PluginSettingsSnapshot,
 } from '../shared/protocol.ts'
 import type { KbEditorSessionService } from '../agent/kb-session.ts'
 import type { KbSessionStateService } from '../agent/projection.ts'
@@ -48,6 +50,7 @@ import {
   saveMarkdownDoc,
 } from './fs-store.ts'
 import type { KnowledgeBaseRegistry } from './registry.ts'
+import type { KnowledgeSettingsStore } from './settings-store.ts'
 import { saveSourceFile, serveSourceFile } from './sources.ts'
 import type { KbUndoLog } from './undo-log.ts'
 import type { KnowledgeWatcher } from './watcher.ts'
@@ -56,6 +59,7 @@ export interface HostTransportDeps {
   readonly pluginVersion: string
   readonly readyAt: number
   readonly config: ResolvedKnowledgeConfig
+  readonly settings: KnowledgeSettingsStore
   readonly registry: KnowledgeBaseRegistry
   readonly extractor: SourceExtractorService
   readonly searchIndex: LocalKnowledgeIndex
@@ -350,6 +354,46 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
             }
             throw error
           }
+        }
+        case KB_RPC_METHODS.settingsGet: {
+          const current = await deps.settings.load()
+          const defaults = deps.settings.getDefaults()
+          const value: PluginSettingsSnapshot = {
+            aiOrganizeExtensions: [...current.aiOrganizeExtensions],
+            aiEditExtensions: [...current.aiEditExtensions],
+            defaults: {
+              aiOrganizeExtensions: [...defaults.aiOrganizeExtensions],
+              aiEditExtensions: [...defaults.aiEditExtensions],
+            },
+          }
+          return { ok: true, value }
+        }
+        case KB_RPC_METHODS.settingsUpdate: {
+          const req = settingsUpdateRequestSchema.parse(payload)
+          const updated = await deps.settings.update(req)
+          const defaults = deps.settings.getDefaults()
+          const value: PluginSettingsSnapshot = {
+            aiOrganizeExtensions: [...updated.aiOrganizeExtensions],
+            aiEditExtensions: [...updated.aiEditExtensions],
+            defaults: {
+              aiOrganizeExtensions: [...defaults.aiOrganizeExtensions],
+              aiEditExtensions: [...defaults.aiEditExtensions],
+            },
+          }
+          return { ok: true, value }
+        }
+        case KB_RPC_METHODS.settingsReset: {
+          const reset = await deps.settings.reset()
+          const defaults = deps.settings.getDefaults()
+          const value: PluginSettingsSnapshot = {
+            aiOrganizeExtensions: [...reset.aiOrganizeExtensions],
+            aiEditExtensions: [...reset.aiEditExtensions],
+            defaults: {
+              aiOrganizeExtensions: [...defaults.aiOrganizeExtensions],
+              aiEditExtensions: [...defaults.aiEditExtensions],
+            },
+          }
+          return { ok: true, value }
         }
         default:
           return {

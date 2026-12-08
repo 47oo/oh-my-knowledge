@@ -45,6 +45,9 @@ export const KB_RPC_METHODS = {
   kbSessionSetEditorContext: 'kbSession.setEditorContext',
   editsRevert: 'edits.revert',
   editsStatus: 'edits.status',
+  settingsGet: 'settings.get',
+  settingsUpdate: 'settings.update',
+  settingsReset: 'settings.reset',
 } as const
 
 /** Structured error codes returned across Host RPC and Fetch boundaries. */
@@ -204,3 +207,19 @@ export const editsRevertRequestSchema = z.object({
 export const editsStatusRequestSchema = z.object({
   editId: z.string().min(1),
 })
+
+export const settingsUpdateRequestSchema = z.object({
+  aiOrganizeExtensions: z.union([z.string().max(1000), z.array(z.string().max(64)).max(200)]).optional(),
+  aiEditExtensions: z.union([z.string().max(1000), z.array(z.string().max(64)).max(200)]).optional(),
+})
+
+export const settingsResponseSchema = z.object({
+  aiOrganizeExtensions: z.array(z.string()),
+  aiEditExtensions: z.array(z.string()),
+  defaults: z.object({
+    aiOrganizeExtensions: z.array(z.string()),
+    aiEditExtensions: z.array(z.string()),
+  }),
+})
+
+export type PluginSettingsSnapshot = z.infer<typeof settingsResponseSchema>

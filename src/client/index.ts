@@ -28,6 +28,7 @@ import {
   type UiWorkspaceDirectoryPickerLike,
 } from './desktop.ts'
 import { en, NS, zh, type KnowledgeLocaleKey } from './locales.ts'
+import { PluginConfigPanel, type PluginConfigPanelInjected } from './settings/PluginConfigPanel.tsx'
 import { KnowledgeNavigationStore } from './store.ts'
 import { KbAiSidebar, KbEditorConversation, type KbAiSidebarInjected } from './workspace/KbAiSidebar.tsx'
 import { KnowledgeIcon } from './workspace/KnowledgeIcon.tsx'
@@ -241,6 +242,7 @@ export function apply(ctx: ClientContext): void {
 
   const chatKbInjected: ChatKbInjected = { api, openKnowledgePanel, refreshSessionProjections }
   const toolCardInjected: KbToolCardInjected = { api, openKbTarget }
+  const pluginConfigInjected: PluginConfigPanelInjected = { api }
 
   ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main',
@@ -293,6 +295,13 @@ export function apply(ctx: ClientContext): void {
       inject: (): KbToolCardInjected => toolCardInjected,
     }, KbToolCard)), `oh-my-knowledge: tool card ${toolName}`)
   }
+
+  ctx.effect(() => ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+    name: 'plugins.bundle.config',
+    key: 'oh-my-knowledge',
+    locale: NS,
+    inject: (): PluginConfigPanelInjected => pluginConfigInjected,
+  }, PluginConfigPanel)), 'oh-my-knowledge: plugin config panel')
 
   // Intercept clicks on `kb://<kbId>/<path>#L12|#page=3|#sheet=X|#row=5` links rendered by Chat Markdown.
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
