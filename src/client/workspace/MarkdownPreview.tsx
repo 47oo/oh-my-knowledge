@@ -13,6 +13,7 @@ import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { extractHeadings, parseFrontmatter, resolveRelativeKbLink, type ResolvedInternalLink } from '../../shared/markdown-utils.ts'
 import type { DocPath, KnowledgeBaseId } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
+import { isDesktopScheme as detectDesktopScheme } from '../desktop.ts'
 import type { NS } from '../locales.ts'
 import { MermaidBlock } from './MermaidBlock.tsx'
 import css from './MarkdownPreview.module.css'
@@ -64,7 +65,7 @@ export function MarkdownPreview({
   const [desktopBlobUrls, setDesktopBlobUrls] = useState<Readonly<Record<string, string>>>({})
   const parsed = useMemo(() => parseFrontmatter(content), [content])
 
-  const isDesktopScheme = typeof window !== 'undefined' && window.location.protocol === 'dsh-app:'
+  const isDesktopScheme = detectDesktopScheme()
 
   // DSH Desktop serves the app under `dsh-app://app/`, where MarkdownText's `vocabularyImageUrl`
   // only admits `http(s):`, `blob:`, `data:`, and fixed core routes. Bridge local KB assets to `blob:` URLs there.

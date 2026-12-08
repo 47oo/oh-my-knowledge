@@ -6,6 +6,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, KnowledgeFileKind, TreeNode } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
+import type { SourceFileSaveResult } from '../desktop.ts'
 import type { NS } from '../locales.ts'
 import type { ActiveEditorSelection, KnowledgeNavigationState, KnowledgeNavTarget } from '../store.ts'
 import { EditorPane } from './EditorPane.tsx'
@@ -30,13 +31,33 @@ export interface KnowledgeNavActions {
   readonly renamePath: (kbId: KnowledgeBaseId, fromPath: DocPath, toPath: DocPath) => void
 }
 
-/** Host API, observable navigation hook seat, and narrow actions injected into {@link KnowledgePage}. */
+/** Reactive Desktop/Host capability flags and connection generation tracked by the plugin apply scope. */
+export interface KnowledgeDesktopState {
+  readonly connectionGeneration: number
+  readonly canPickDirectory: boolean
+  readonly canSaveAs: boolean
+}
+
+/** Desktop/Host platform actions injected into {@link KnowledgePage}. */
+export interface KnowledgeDesktopActions {
+  readonly pickDirectory: () => Promise<string | null>
+  readonly saveSourceFile: (options: {
+    readonly url: string
+    readonly filename: string
+    readonly mediaType?: string
+    readonly signal?: AbortSignal
+  }) => Promise<SourceFileSaveResult>
+}
+
+/** Host API, observable hook seats, and narrow actions injected into {@link KnowledgePage}. */
 export interface KnowledgePageInjected {
   readonly api: KnowledgeClientApi
   readonly navActions: KnowledgeNavActions
   readonly hooks: {
     readonly nav: ObservableSnapshot<KnowledgeNavigationState>
+    readonly desktopState: ObservableSnapshot<KnowledgeDesktopState>
   }
+  readonly desktop?: KnowledgeDesktopActions
 }
 
 /**
@@ -45,7 +66,9 @@ export interface KnowledgePageInjected {
 export function KnowledgePage({
   api,
   navActions,
+  desktop,
   useNav,
+  useDesktopState,
   useTheme,
   renderSlot,
   t,
@@ -54,6 +77,7 @@ export function KnowledgePage({
   & InjectFace<KnowledgePageInjected>
   & PropsLocale<typeof NS>) {
   const navState = useNav(state => state)
+  const desktopState = useDesktopState(state => state)
   const colorScheme = useTheme(state => state.active.colorScheme)
   const latestNavRef = useRef(navState)
   latestNavRef.current = navState
@@ -104,6 +128,14 @@ export function KnowledgePage({
     void refreshTree()
   }, [navState.activeKbId, refreshTree])
 
+  // Re-sync KB list and active tree when DSH establishes a new Host connection generation
+  // (e.g. Desktop wake from sleep or Host restart).
+  useEffect(() => {
+    if (desktopState.connectionGeneration === 0) return
+    void refreshKbs()
+    void refreshTree()
+  }, [desktopState.connectionGeneration, refreshKbs, refreshTree])
+
   useEffect(() => {
     return api.subscribeEvents((event) => {
       const snap = latestNavRef.current
@@ -121,7 +153,7 @@ export function KnowledgePage({
         setDocExternalSignal(n => n + 1)
       }
     })
-  }, [api, refreshKbs, refreshTree])
+  }, [api, refreshKbs, refreshTree, desktopState.connectionGeneration])
 
   const handleOpenFile = useCallback((path: DocPath, fileKind: KnowledgeFileKind) => {
     const kbId = latestNavRef.current.activeKbId
@@ -157,6 +189,8 @@ export function KnowledgePage({
             activePath={activeTarget?.path ?? null}
             tree={tree}
             t={t}
+            canPickDirectory={desktopState.canPickDirectory}
+            onPickDirectory={desktop?.pickDirectory}
             onSelectKb={id => navActions.selectKb(id)}
             onOpenFile={handleOpenFile}
             onRefreshKbs={refreshKbs}
@@ -215,6 +249,8 @@ export function KnowledgePage({
               showAiPanel={navState.showAiPanel}
               canGoBack={canGoBack}
               canGoForward={canGoForward}
+              canSaveAs={desktopState.canSaveAs}
+              onSaveSourceFile={desktop?.saveSourceFile}
               t={t}
               onGoBack={() => navActions.goBack()}
               onGoForward={() => navActions.goForward()}

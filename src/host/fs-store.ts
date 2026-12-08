@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, join, posix, resolve, win32 } from 'node:path'
 import {
   classifyFileKind,
   classifySourceKind,
@@ -18,6 +18,41 @@ import type {
 import { KbError } from './errors.ts'
 
 const IGNORED_DIRS = new Set(['node_modules', '.git', '.obsidian', '.svn', '.hg'])
+const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+
+/**
+ * Rename a file with brief retry on transient Windows file-lock errors (`EPERM` / `EACCES` / `EBUSY`).
+ * @param fromPath - source path.
+ * @param toPath - destination path.
+ * @param options - optional overrides for deterministic tests.
+ */
+export async function renameWithRetry(
+  fromPath: string,
+  toPath: string,
+  options: {
+    readonly renameFn?: (from: string, to: string) => Promise<void>
+    readonly maxAttempts?: number
+    readonly baseDelayMs?: number
+  } = {},
+): Promise<void> {
+  const renameFn = options.renameFn ?? rename
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 5)
+  const baseDelayMs = Math.max(0, options.baseDelayMs ?? 20)
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await renameFn(fromPath, toPath)
+      return
+    } catch (error: unknown) {
+      const code = typeof error === 'object' && error !== null && 'code' in error ? String(error.code) : ''
+      if (!TRANSIENT_RENAME_CODES.has(code) || attempt === maxAttempts) {
+        throw error
+      }
+      if (baseDelayMs > 0) {
+        await new Promise(resolveTimer => setTimeout(resolveTimer, baseDelayMs * attempt))
+      }
+    }
+  }
+}
 
 /**
  * Compute optimistic concurrency version from file metadata and content digest.
@@ -33,13 +68,50 @@ export function computeDocVersion(mtimeMs: number, size: number, bytes: Uint8Arr
 
 /**
  * Check whether `candidate` is strictly equal to or nested inside `root` after canonicalization.
+ * Handles Windows drive-letter casing and filenames beginning with `..` (e.g. `..notes.md`).
  * @param root - realpath-canonicalized root directory.
  * @param candidate - realpath-canonicalized candidate path.
+ * @param platform - optional OS platform override for tests.
  * @returns true if candidate stays within root.
  */
-export function isWithinRoot(root: string, candidate: string): boolean {
-  const rel = relative(root, candidate)
-  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+export function isWithinRoot(
+  root: string,
+  candidate: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const pathApi = platform === 'win32' ? win32 : posix
+  const normRoot = platform === 'win32' ? root.toLowerCase() : root
+  const normCandidate = platform === 'win32' ? candidate.toLowerCase() : candidate
+  const rel = pathApi.relative(normRoot, normCandidate)
+  return (
+    rel === ''
+    || (
+      rel !== '..'
+      && !rel.startsWith(`..${pathApi.sep}`)
+      && !rel.startsWith('../')
+      && !rel.startsWith('..\\')
+      && !pathApi.isAbsolute(rel)
+    )
+  )
+}
+
+/**
+ * Compute the physical destination path for a case-only rename while preserving the requested leaf casing.
+ * On case-insensitive filesystems (macOS APFS / Windows NTFS), `realpath` on the destination resolves back
+ * to the existing entry's old casing, so the leaf name must come from the validated target relative path.
+ * @param fromAbsPath - canonical source path on disk.
+ * @param toRelPath - validated POSIX destination relative path.
+ * @param platform - optional OS platform override for tests.
+ * @returns absolute destination path retaining the requested leaf casing.
+ */
+export function resolveCaseOnlyTargetPath(
+  fromAbsPath: string,
+  toRelPath: DocPath,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const pathApi = platform === 'win32' ? win32 : posix
+  const leaf = toRelPath.split('/').pop() ?? ''
+  return pathApi.join(pathApi.dirname(fromAbsPath), leaf)
 }
 
 /**
@@ -112,7 +184,7 @@ export async function atomicWriteFile(absPath: string, data: string | Uint8Array
   const tempPath = join(dirname(absPath), `.omk-tmp-${process.pid}-${randomBytes(6).toString('hex')}`)
   try {
     await writeFile(tempPath, data)
-    await rename(tempPath, absPath)
+    await renameWithRetry(tempPath, absPath)
   } catch (error: unknown) {
     await rm(tempPath, { force: true }).catch(() => undefined)
     throw error
@@ -354,7 +426,7 @@ export async function moveEntry(
     })
   }
 
-  const fromStat = await stat(from.absPath)
+  const fromStat = await lstat(from.absPath)
   if (fromStat.isFile()) {
     const fromKind = classifyFileKind(from.relPath)
     if (fromKind === undefined) {
@@ -374,20 +446,46 @@ export async function moveEntry(
     if (options.allowSource !== true) {
       throw new KbError('kb/source-read-only', 'AI tools may only move individual .md files', { path: from.relPath })
     }
-    if (to.absPath.startsWith(`${from.absPath}${sep}`)) {
+    const isCaseOnlyDirRename = from.relPath.toLowerCase() === to.relPath.toLowerCase()
+    if (!isCaseOnlyDirRename && isWithinRoot(from.absPath, to.absPath)) {
       throw new KbError('kb/bad-request', 'Cannot move a folder into itself', { fromPath: from.relPath, toPath: to.relPath })
     }
   }
 
+  let caseOnlyRename = false
   try {
-    await lstat(to.absPath)
-    throw new KbError('doc/already-exists', `Target already exists: "${to.relPath}"`, { path: to.relPath })
+    const toStat = await lstat(to.absPath)
+    if (
+      from.relPath.toLowerCase() === to.relPath.toLowerCase()
+      && fromStat.dev === toStat.dev
+      && fromStat.ino === toStat.ino
+    ) {
+      // On case-insensitive filesystems (macOS APFS / Windows NTFS), `lstat(to)` resolves to the same inode.
+      caseOnlyRename = true
+    } else {
+      throw new KbError('doc/already-exists', `Target already exists: "${to.relPath}"`, { path: to.relPath })
+    }
   } catch (error: unknown) {
     if (error instanceof KbError) throw error
   }
 
-  await mkdir(dirname(to.absPath), { recursive: true })
-  await rename(from.absPath, to.absPath)
+  if (caseOnlyRename) {
+    const targetAbsPath = resolveCaseOnlyTargetPath(from.absPath, to.relPath)
+    if (targetAbsPath === from.absPath) {
+      return { fromPath: from.relPath, toPath: to.relPath }
+    }
+    const stagingPath = join(dirname(targetAbsPath), `.omk-rename-${process.pid}-${randomBytes(6).toString('hex')}`)
+    await renameWithRetry(from.absPath, stagingPath)
+    try {
+      await renameWithRetry(stagingPath, targetAbsPath)
+    } catch (error: unknown) {
+      await renameWithRetry(stagingPath, from.absPath).catch(() => undefined)
+      throw error
+    }
+  } else {
+    await mkdir(dirname(to.absPath), { recursive: true })
+    await renameWithRetry(from.absPath, to.absPath)
+  }
   return { fromPath: from.relPath, toPath: to.relPath }
 }
 

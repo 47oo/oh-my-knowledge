@@ -239,7 +239,9 @@ export class KnowledgeBaseRegistry {
         if (error instanceof KbError) throw error
         throw new KbError('kb/path-unavailable', `Directory does not exist or is unreadable: "${input.rootPath}"`, { rootPath: input.rootPath }, { cause: error })
       }
-      const duplicate = [...this.records.values()].find(item => item.rootPath === realRoot)
+      const sameRoot = (a: string, b: string): boolean =>
+        process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+      const duplicate = [...this.records.values()].find(item => sameRoot(item.rootPath, realRoot))
       if (duplicate !== undefined) {
         throw new KbError('kb/bad-request', `Directory is already registered as "${duplicate.name}"`, {
           kbId: duplicate.id,

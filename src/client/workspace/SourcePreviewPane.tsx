@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ExtractedSourceDocument } from '../../extract/types.ts'
+import { sourceMimeTypeForPath } from '../../shared/path.ts'
 import type { DocPath, KnowledgeBaseId, SourceFileKind } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
+import { isDesktopScheme, saveReferenceFile, type SourceFileSaveResult } from '../desktop.ts'
 import type { NS } from '../locales.ts'
 import { TableViewer } from './TableViewer.tsx'
 import css from './SourcePreviewPane.module.css'
@@ -20,6 +22,13 @@ export interface SourcePreviewPaneProps {
   readonly showAiPanel: boolean
   readonly canGoBack: boolean
   readonly canGoForward: boolean
+  readonly canSaveAs?: boolean
+  readonly onSaveSourceFile?: (options: {
+    readonly url: string
+    readonly filename: string
+    readonly mediaType?: string
+    readonly signal?: AbortSignal
+  }) => Promise<SourceFileSaveResult>
   readonly t: TranslateNS<typeof NS>
   readonly onGoBack: () => void
   readonly onGoForward: () => void
@@ -45,6 +54,8 @@ export function SourcePreviewPane({
   showAiPanel,
   canGoBack,
   canGoForward,
+  canSaveAs = false,
+  onSaveSourceFile,
   t,
   onGoBack,
   onGoForward,
@@ -52,26 +63,66 @@ export function SourcePreviewPane({
   onCreateNoteWithAi,
   onError,
 }: SourcePreviewPaneProps) {
-  const [extracted, setExtracted] = useState<ExtractedSourceDocument | null>(null)
-  const [viewMode, setViewMode] = useState<'visual' | 'text'>('visual')
-  const [pdfAvailable, setPdfAvailable] = useState<boolean>(fileKind === 'pdf')
-
   const isTabular = fileKind === 'excel' || fileKind === 'csv'
   const isPdfNative = fileKind === 'pdf'
   const isOfficeDoc = fileKind === 'word' || fileKind === 'ppt'
+  const desktopScheme = isDesktopScheme()
+
+  const [extracted, setExtracted] = useState<ExtractedSourceDocument | null>(null)
+  const [viewMode, setViewMode] = useState<'visual' | 'text'>('visual')
+  const [pdfAvailable, setPdfAvailable] = useState<boolean>(fileKind === 'pdf')
+  const [desktopPdfBlobUrl, setDesktopPdfBlobUrl] = useState<string | null>(null)
+  const [pdfLoading, setPdfLoading] = useState<boolean>(() => desktopScheme && (isPdfNative || isOfficeDoc))
+  const [saving, setSaving] = useState<boolean>(false)
+  const saveAbortRef = useRef<AbortController | null>(null)
+
+  // Cancel any in-flight file fetch/save when switching files or unmounting.
+  useEffect(() => {
+    return () => {
+      saveAbortRef.current?.abort()
+      saveAbortRef.current = null
+    }
+  }, [kbId, path])
 
   useEffect(() => {
     const controller = new AbortController()
+    let createdBlobUrl: string | undefined
     setExtracted(null)
     setViewMode('visual')
     setPdfAvailable(isPdfNative)
+    setDesktopPdfBlobUrl(null)
+    setPdfLoading(false)
 
     void api.getSourceExtracted(kbId, path, controller.signal).then(
       (doc) => { if (!controller.signal.aborted) setExtracted(doc) },
       (err: unknown) => { if (!controller.signal.aborted) onError(err instanceof Error ? err.message : String(err)) },
     )
 
-    if (isOfficeDoc) {
+    if ((isPdfNative || isOfficeDoc) && desktopScheme) {
+      // Electron's Chromium PDF plugin does not reliably render inline iframes on custom schemes (`dsh-app://`).
+      // Fetch authenticated bytes and render via a lifecycle-managed `blob:` URL, falling back to extracted text on failure.
+      const pdfUrl = api.buildSourceUrl(kbId, path, { pdf: isOfficeDoc })
+      setPdfLoading(true)
+      void fetch(pdfUrl, { credentials: 'same-origin', signal: controller.signal })
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`PDF preview unavailable (${res.status})`)
+          const bytes = await res.arrayBuffer()
+          if (controller.signal.aborted) return
+          const blob = new Blob([bytes], { type: 'application/pdf' })
+          createdBlobUrl = URL.createObjectURL(blob)
+          setDesktopPdfBlobUrl(createdBlobUrl)
+          setPdfAvailable(true)
+          setPdfLoading(false)
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setDesktopPdfBlobUrl(null)
+            setPdfAvailable(false)
+            setPdfLoading(false)
+            setViewMode('text')
+          }
+        })
+    } else if (isOfficeDoc) {
       const pdfUrl = api.buildSourceUrl(kbId, path, { pdf: true })
       void fetch(pdfUrl, { method: 'HEAD', credentials: 'same-origin', signal: controller.signal })
         .then((res) => {
@@ -88,11 +139,49 @@ export function SourcePreviewPane({
         })
     }
 
-    return () => controller.abort()
-  }, [api, kbId, path, isPdfNative, isOfficeDoc, onError])
+    return () => {
+      controller.abort()
+      if (createdBlobUrl !== undefined) {
+        URL.revokeObjectURL(createdBlobUrl)
+      }
+    }
+  }, [api, kbId, path, isPdfNative, isOfficeDoc, desktopScheme, onError])
 
   const downloadUrl = api.buildSourceUrl(kbId, path, { download: true })
-  const visualPdfUrl = `${api.buildSourceUrl(kbId, path, { pdf: isOfficeDoc })}${targetPage ? `#page=${targetPage}` : ''}`
+  const filename = path.split('/').pop() ?? path
+  const visualPdfBase = desktopScheme
+    ? desktopPdfBlobUrl
+    : api.buildSourceUrl(kbId, path, { pdf: isOfficeDoc })
+  const visualPdfUrl = visualPdfBase !== null
+    ? `${visualPdfBase}${targetPage ? `#page=${targetPage}` : ''}`
+    : null
+
+  const handleSaveFile = async () => {
+    if (saving) return
+    const controller = new AbortController()
+    saveAbortRef.current = controller
+    setSaving(true)
+    try {
+      const saveFn = onSaveSourceFile ?? saveReferenceFile
+      await saveFn({
+        url: downloadUrl,
+        filename,
+        mediaType: sourceMimeTypeForPath(path),
+        signal: controller.signal,
+      })
+    } catch (error: unknown) {
+      if (!controller.signal.aborted) {
+        onError(error instanceof Error ? error.message : String(error))
+      }
+    } finally {
+      if (saveAbortRef.current === controller) {
+        saveAbortRef.current = null
+      }
+      if (!controller.signal.aborted) {
+        setSaving(false)
+      }
+    }
+  }
 
   return (
     <div className={css.pane}>
@@ -116,14 +205,10 @@ export function SourcePreviewPane({
           )}
           <Button
             variant="outline"
-            onClick={() => {
-              const a = document.createElement('a')
-              a.href = downloadUrl
-              a.download = path.split('/').pop() ?? path
-              a.click()
-            }}
+            disabled={saving}
+            onClick={() => void handleSaveFile()}
           >
-            {t('sourceDownload')}
+            {saving ? t('sourceSaving') : canSaveAs ? t('sourceSaveAs') : t('sourceDownload')}
           </Button>
           <Button
             variant="primary"
@@ -141,7 +226,7 @@ export function SourcePreviewPane({
         <div className={css.noticeBanner}>{t('sourceLowTextWarning')}</div>
       )}
 
-      {isOfficeDoc && !pdfAvailable && (
+      {!isTabular && !pdfAvailable && !pdfLoading && (
         <div className={css.noticeBanner}>{t('sourcePreviewFallback')}</div>
       )}
 
@@ -155,8 +240,10 @@ export function SourcePreviewPane({
           t={t}
           onError={onError}
         />
-      ) : viewMode === 'visual' && pdfAvailable ? (
-        <iframe className={css.pdfFrame} src={visualPdfUrl} title={path} />
+      ) : viewMode === 'visual' && pdfLoading ? (
+        <div className={css.pdfLoading} role="status">{t('sourcePdfLoading')}</div>
+      ) : viewMode === 'visual' && pdfAvailable && visualPdfUrl !== null ? (
+        <iframe key={visualPdfUrl} className={css.pdfFrame} src={visualPdfUrl} title={path} />
       ) : (
         <div className={css.textScroll}>
           {extracted?.sections.map((section, idx) => (

@@ -1,4 +1,5 @@
 .page {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -8,11 +9,32 @@
   color: var(--dsw-alias-label-primary);
 }
 
+/* Windows Desktop AppFrame already pads .frame by the caption height; avoid doubling the top inset. */
+:global(html[data-windows-titlebar]) .page,
+:global(html[data-platform='darwin'][data-fullscreen]) .page {
+  padding-top: 0;
+}
+
+/* In macOS fullscreen with a collapsed sidebar, keep clearance for the floating leading window controls. */
+:global(html[data-platform='darwin'][data-fullscreen]) :global([data-sidebar-collapsed]) .page {
+  padding-top: var(--dsh-frame-top-clearance, 48px);
+}
+
+/* macOS windowed top strip doubles as a native window drag region while interactive content stays no-drag. */
+:global(html[data-platform='darwin']:not([data-fullscreen])) .page::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: var(--dsh-frame-top-clearance, 48px);
+  -webkit-app-region: drag;
+}
+
 .workspace {
   flex: 1;
   min-height: 0;
   display: grid;
   grid-template-columns: 272px minmax(0, 1fr);
+  -webkit-app-region: no-drag;
 }
 
 .workspaceWithAi {

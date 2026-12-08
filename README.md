@@ -4,6 +4,7 @@ Portable local Markdown and reference-document knowledge base plugin for [DeepSe
 
 ## Features
 
+- **Full DSH Web & Desktop support (macOS, Windows, Linux)**: Runs on both DSH Web and the Electron-based DSH Desktop shell (`dsh-app://app/`), sharing the same `~/.dsh` knowledge bases and plugin state. On Desktop, it integrates the native OS folder picker for mounting directories, drag-a-folder-to-mount via Electron host paths, native **Save as** dialogs for reference documents, `blob:` bridging for PDF/Office previews and local images, automatic SSE recovery after Host reconnects, and platform-native macOS/Windows titlebar and fullscreen clearance.
 - **Portable pure-file storage**: Create managed knowledge bases under `~/.dsh/knowledge/<slug>/` or mount any existing local directory (such as an Obsidian vault or project docs tree). Zero hidden plugin metadata, databases, or lock files are ever written inside your knowledge base folders—copy or sync any folder with Git, Syncthing, or iCloud at any time.
 - **3-mode Markdown editor with images**:
   - **WYSIWYG** (default, powered by Milkdown v7)
@@ -27,19 +28,35 @@ pnpm install
 pnpm run build
 ```
 
-Then register it into your DSH `web` (or `desktop`) profile:
+### Option 1: Local link for development (Web & Desktop)
+
+Register the local plugin into your DSH `desktop` and/or `web` profile:
 
 ```sh
+# DSH Desktop profile (~/.dsh/profiles/desktop)
+dsh plugin --profile desktop add link:/absolute/path/to/oh-my-knowledge
+
+# DSH Web profile (~/.dsh/profiles/web)
 dsh plugin --profile web add link:/absolute/path/to/oh-my-knowledge
 ```
 
-Start DSH Web:
+Then launch DSH Desktop (or `dsh web` for Web).
+
+### Option 2: Self-contained tarball (`.tgz`) for DSH Desktop Plugins UI / distribution
+
+Pack a self-contained tarball (includes built `lib/index.js`, `lib/client.js`, `cordis.patch.yml`, `icon.svg`, and `locale/*.json`, with no local workspace `devDependencies`):
 
 ```sh
-dsh web
+pnpm run build && pnpm pack
 ```
 
-A **Knowledge base** entry appears in the left navigation rail, and a **Knowledge bases** picker appears in the Main Chat composer.
+Install the generated `oh-my-knowledge-<version>.tgz` either from DSH Desktop's **Plugins → Add plugin** panel or via CLI:
+
+```sh
+dsh plugin --profile desktop add /absolute/path/to/oh-my-knowledge-0.1.0.tgz
+```
+
+Once enabled, a **Knowledge base** entry appears in the left navigation rail, and a **Knowledge bases** picker appears in the Main Chat composer. Both DSH Web and DSH Desktop share the same `~/.dsh/knowledge/` and `~/.dsh/storage/oh-my-knowledge/` data directories.
 
 ## Configuration
 

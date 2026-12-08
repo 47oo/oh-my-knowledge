@@ -1,4 +1,5 @@
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
@@ -18,11 +19,24 @@ import { KnowledgeClientApi } from './api.ts'
 import { ComposerKbChips } from './chat/ComposerKbChips.tsx'
 import { ComposerKbPicker, type ChatKbInjected } from './chat/ComposerKbPicker.tsx'
 import { KbToolCard, type KbToolCardInjected } from './chat/KbToolCard.tsx'
+import {
+  canNativeSaveAs,
+  hasDirectoryPicker,
+  pickLocalDirectory,
+  saveReferenceFile,
+  type ClientFileActionsService,
+  type UiWorkspaceDirectoryPickerLike,
+} from './desktop.ts'
 import { en, NS, zh, type KnowledgeLocaleKey } from './locales.ts'
 import { KnowledgeNavigationStore } from './store.ts'
 import { KbAiSidebar, KbEditorConversation, type KbAiSidebarInjected } from './workspace/KbAiSidebar.tsx'
 import { KnowledgeIcon } from './workspace/KnowledgeIcon.tsx'
-import { KnowledgePage, type KnowledgeNavActions, type KnowledgePageInjected } from './workspace/KnowledgePage.tsx'
+import {
+  KnowledgePage,
+  type KnowledgeDesktopState,
+  type KnowledgeNavActions,
+  type KnowledgePageInjected,
+} from './workspace/KnowledgePage.tsx'
 
 export type {} from '../shared/projection.ts'
 export type {} from './workspace/KbAiSidebar.tsx'
@@ -55,6 +69,49 @@ export function apply(ctx: ClientContext): void {
 
   const getLayout = (): ILayout | undefined => ctx.get('layout') as ILayout | undefined
   const getSessions = (): ISessions | undefined => ctx.get('sessions') as ISessions | undefined
+  const getUiWorkspace = (): UiWorkspaceDirectoryPickerLike | undefined =>
+    ctx.get('uiWorkspace' as never) as UiWorkspaceDirectoryPickerLike | undefined
+  const getFileActions = (): ClientFileActionsService | undefined =>
+    ctx.get('fileActions' as never) as ClientFileActionsService | undefined
+
+  const desktopStateStore = createSnapshotStore<KnowledgeDesktopState>({
+    connectionGeneration: 0,
+    canPickDirectory: hasDirectoryPicker(getUiWorkspace()),
+    canSaveAs: canNativeSaveAs(getFileActions()),
+  })
+
+  const syncDesktopCapabilities = () => {
+    const prev = desktopStateStore.getSnapshot()
+    const canPickDirectory = hasDirectoryPicker(getUiWorkspace())
+    const canSaveAs = canNativeSaveAs(getFileActions())
+    if (prev.canPickDirectory !== canPickDirectory || prev.canSaveAs !== canSaveAs) {
+      desktopStateStore.set({ ...prev, canPickDirectory, canSaveAs })
+    }
+  }
+
+  if (typeof ctx.on === 'function') {
+    ctx.on('connection/reset', () => {
+      const prev = desktopStateStore.getSnapshot()
+      desktopStateStore.set({
+        ...prev,
+        connectionGeneration: prev.connectionGeneration + 1,
+      })
+    })
+  }
+
+  // Track optional DSH services that may activate after this plugin mounts so UI buttons update reactively.
+  if (typeof ctx.inject === 'function') {
+    for (const serviceName of ['uiWorkspace', 'fileActions'] as const) {
+      ctx.inject([serviceName as never], (scope) => {
+        scope.effect(() => {
+          syncDesktopCapabilities()
+          return () => {
+            syncDesktopCapabilities()
+          }
+        }, `oh-my-knowledge: observe optional ${serviceName}`)
+      })
+    }
+  }
 
   const navActions: KnowledgeNavActions = {
     selectKb: kbId => nav.selectKb(kbId),
@@ -104,7 +161,14 @@ export function apply(ctx: ClientContext): void {
   const pageInjected: KnowledgePageInjected = {
     api,
     navActions,
-    hooks: { nav: nav.store },
+    hooks: {
+      nav: nav.store,
+      desktopState: desktopStateStore,
+    },
+    desktop: {
+      pickDirectory: () => pickLocalDirectory(getUiWorkspace()),
+      saveSourceFile: options => saveReferenceFile({ ...options, fileActions: getFileActions() }),
+    },
   }
   const sidebarInjected: KbAiSidebarInjected = {
     api,

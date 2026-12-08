@@ -168,6 +168,22 @@
   font-size: 13px;
 }
 
+.pathRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pathRow > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.pathRow button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .checkboxRow {
   display: flex;
   align-items: center;

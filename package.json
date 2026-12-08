@@ -7,7 +7,7 @@
   "icon": "./icon.svg",
   "engines": {
     "node": ">=22.0.0",
-    "dsh": ">=0.2.0 <1.0.0"
+    "dsh": ">=0.2.0-0 <1.0.0"
   },
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",

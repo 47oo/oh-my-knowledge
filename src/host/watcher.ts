@@ -3,6 +3,13 @@ import { classifyFileKind, isInsideAssetsDir, isMarkdownPath } from '../shared/p
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseRecord } from '../shared/types.ts'
 import type { KnowledgeEventBus } from './events-stream.ts'
 
+const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32'
+
+function suppressionKey(kbId: KnowledgeBaseId, relPath: string): string {
+  const normalized = relPath.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
+  return `${kbId}:${CASE_INSENSITIVE_FS ? normalized.toLowerCase() : normalized}`
+}
+
 interface WatchedEntry {
   readonly watcher: FSWatcher
   readonly rootPath: string
@@ -31,7 +38,7 @@ export class KnowledgeWatcher {
    * @param relPath - normalized POSIX relative path.
    */
   markInternalWrite(kbId: KnowledgeBaseId, relPath: string): void {
-    const key = `${kbId}:${relPath}`
+    const key = suppressionKey(kbId, relPath)
     this.suppressed.set(key, Date.now() + Math.max(this.debounceMs * 2, 1000))
   }
 
@@ -69,7 +76,7 @@ export class KnowledgeWatcher {
           if (rel === '' || rel.startsWith('.') || rel.includes('/.') || rel.includes('node_modules')) return
           if (isInsideAssetsDir(rel, record.assetsDir)) return
 
-          const suppressKey = `${record.id}:${rel}`
+          const suppressKey = suppressionKey(record.id, rel)
           const suppressedUntil = this.suppressed.get(suppressKey)
           if (suppressedUntil !== undefined && Date.now() <= suppressedUntil) {
             return

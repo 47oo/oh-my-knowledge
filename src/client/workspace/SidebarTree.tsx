@@ -3,6 +3,7 @@ import { Button, FileTypeIcon, Input, Modal } from '@deepseek-ai/dsh-client-ui-p
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, KnowledgeFileKind, TreeNode } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
+import { basenameOfLocalPath, extractDroppedLocalFolder } from '../desktop.ts'
 import type { NS } from '../locales.ts'
 import css from './SidebarTree.module.css'
 
@@ -13,6 +14,8 @@ export interface SidebarTreeProps {
   readonly activePath: DocPath | null
   readonly tree: readonly TreeNode[]
   readonly t: TranslateNS<typeof NS>
+  readonly canPickDirectory?: boolean
+  readonly onPickDirectory?: () => Promise<string | null>
   readonly onSelectKb: (kbId: KnowledgeBaseId) => void
   readonly onOpenFile: (path: DocPath, fileKind: KnowledgeFileKind) => void
   readonly onRefreshKbs: (selectKbId?: KnowledgeBaseId) => Promise<void>
@@ -44,6 +47,8 @@ export function SidebarTree({
   activePath,
   tree,
   t,
+  canPickDirectory = false,
+  onPickDirectory,
   onSelectKb,
   onOpenFile,
   onRefreshKbs,
@@ -88,13 +93,30 @@ export function SidebarTree({
     })
   }
 
-  const openModal = (next: ModalMode) => {
-    setNameInput('')
+  const openModal = (next: ModalMode, prefill?: { readonly name?: string; readonly path?: string }) => {
+    setNameInput(prefill?.name ?? '')
     setDescInput('')
-    setPathInput(next?.kind === 'rename' ? next.fromPath : next?.kind === 'create-note' ? `${next.dirPrefix}` : next?.kind === 'create-folder' ? `${next.dirPrefix}` : '')
+    setPathInput(
+      prefill?.path
+        ?? (next?.kind === 'rename' ? next.fromPath : next?.kind === 'create-note' ? `${next.dirPrefix}` : next?.kind === 'create-folder' ? `${next.dirPrefix}` : ''),
+    )
     setDeleteDiskFiles(false)
     setModalError(null)
     setModal(next)
+  }
+
+  const handleBrowseFolder = async () => {
+    if (onPickDirectory === undefined) return
+    try {
+      const picked = await onPickDirectory()
+      if (picked === null || picked.trim() === '') return
+      setPathInput(picked)
+      setNameInput(prev => (prev.trim() === '' ? basenameOfLocalPath(picked) : prev))
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error)
+      setModalError(msg)
+      onError(msg)
+    }
   }
 
   const handleUploadFiles = async (files: FileList | readonly File[], dirPath = '') => {
@@ -126,6 +148,11 @@ export function SidebarTree({
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault()
     setDragOver(false)
+    const droppedFolder = extractDroppedLocalFolder(event.dataTransfer)
+    if (droppedFolder !== null) {
+      openModal({ kind: 'mount-kb' }, { name: droppedFolder.name, path: droppedFolder.rootPath })
+      return
+    }
     if (event.dataTransfer.files.length > 0) {
       void handleUploadFiles(event.dataTransfer.files)
     }
@@ -392,7 +419,14 @@ export function SidebarTree({
                 {modal.kind === 'mount-kb' && (
                   <label className={css.field}>
                     <span>{t('kbPathLabel')}</span>
-                    <Input value={pathInput} onChange={e => setPathInput(e.target.value)} placeholder={t('kbPathPlaceholder')} />
+                    <div className={css.pathRow}>
+                      <Input value={pathInput} onChange={e => setPathInput(e.target.value)} placeholder={t('kbPathPlaceholder')} />
+                      {canPickDirectory && onPickDirectory !== undefined && (
+                        <Button variant="outline" type="button" onClick={() => void handleBrowseFolder()}>
+                          {t('browseFolder')}
+                        </Button>
+                      )}
+                    </div>
                   </label>
                 )}
                 <label className={css.field}>

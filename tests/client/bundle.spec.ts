@@ -25,7 +25,7 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
       dsh?: { bundle?: { patch?: string }; client?: { platform?: string; inject?: string[] } }
     }
     expect(manifest.name).toBe('oh-my-knowledge')
-    expect(manifest.engines?.dsh).toBeTypeOf('string')
+    expect(manifest.engines?.dsh).toBe('>=0.2.0-0 <1.0.0')
     expect(manifest.dsh?.bundle?.patch).toBe('./cordis.patch.yml')
     expect(manifest.dsh?.client?.platform).toBe('web')
     expect(existsSync(resolve(ROOT, 'cordis.patch.yml'))).toBe(true)
@@ -96,6 +96,9 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
     expect(styleEntries.length).toBeGreaterThan(0)
     const combinedCss = styleEntries.map(([, entry]) => entry.text()).join('\n')
     expect(combinedCss).toContain('--dsh-frame-top-clearance')
+    expect(combinedCss).toContain('data-windows-titlebar')
+    expect(combinedCss).toContain('data-fullscreen')
+    expect(combinedCss).toContain('-webkit-app-region')
 
     const mockRequire = (specifier: string): unknown => {
       if (specifier === 'react') {
@@ -150,7 +153,7 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
     expect(exportsObj.apply).toBeTypeOf('function')
 
     const registeredLocales: string[] = []
-    const registeredSlots: Array<{ name: string; id?: string; key?: string }> = []
+    const registeredSlots: Array<{ name: string; id?: string; key?: string; inject?: () => unknown }> = []
     const cleanups: Array<() => void> = []
 
     const connectionMock = {
@@ -163,14 +166,33 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
       },
     }
 
+    const connectionResetHandlers: Array<() => void> = []
+    const injectedWatchers = new Map<string, () => void>()
+    const optionalServices: Record<string, unknown> = {}
     const mockCtx = {
       effect(fn: () => (() => void) | void) {
         const dispose = fn()
         if (typeof dispose === 'function') cleanups.push(dispose)
       },
+      on(event: string, listener: () => void) {
+        if (event === 'connection/reset') connectionResetHandlers.push(listener)
+        return () => {}
+      },
+      inject(deps: string[], fn: (scope: { effect(cb: () => (() => void) | void): void }) => void) {
+        for (const dep of deps) {
+          injectedWatchers.set(dep, () => {
+            fn({
+              effect(cb: () => (() => void) | void) {
+                const dispose = cb()
+                if (typeof dispose === 'function') cleanups.push(dispose)
+              },
+            })
+          })
+        }
+      },
       get(key: string) {
         if (key === 'connection') return connectionMock
-        return undefined
+        return optionalServices[key]
       },
       locale: {
         register(ns: string) {
@@ -211,6 +233,31 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
       ]),
     )
     expect(cleanups.length).toBeGreaterThan(0)
+    expect(connectionResetHandlers.length).toBe(1)
+
+    const mainSlot = registeredSlots.find(slot => slot.name === 'main' && slot.key === KB_PANEL_ID)
+    const injected = mainSlot?.inject?.() as {
+      hooks?: { desktopState?: { getSnapshot(): { connectionGeneration: number; canPickDirectory: boolean; canSaveAs: boolean } } }
+    }
+    expect(injected?.hooks?.desktopState?.getSnapshot()).toEqual({
+      connectionGeneration: 0,
+      canPickDirectory: false,
+      canSaveAs: false,
+    })
+
+    // Simulate connection/reset and late activation of optional uiWorkspace/fileActions services
+    connectionResetHandlers[0]!()
+    optionalServices.uiWorkspace = { pickDirectory: async () => '/tmp/kb' }
+    optionalServices.fileActions = { canSaveAs: true, save: async () => ({ status: 'cancelled' }) }
+    injectedWatchers.get('uiWorkspace')?.()
+    injectedWatchers.get('fileActions')?.()
+
+    expect(injected?.hooks?.desktopState?.getSnapshot()).toEqual({
+      connectionGeneration: 1,
+      canPickDirectory: true,
+      canSaveAs: true,
+    })
+
     for (const dispose of cleanups) dispose()
   })
 })
