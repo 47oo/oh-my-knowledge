@@ -122,7 +122,14 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
     expect(combinedCss).toContain('data-fullscreen')
     expect(combinedCss).toContain('-webkit-app-region')
 
+    const requestedSpecifiers = new Set<string>()
+    // Mirror DSH 0.2.2's ClientModuleSystem.makeRequire(): platform seeds are matched
+    // by exact canonical key BEFORE stripClientSuffix(), so a "/client" suffix on a
+    // platform package (e.g. "@deepseek-ai/dsh-client-ui-primitives/client") misses
+    // the seed table on released DSH <=0.2.2 while bare package names work on both
+    // <=0.2.2 (platform seed) and >=0.2.3 (immediately dynamic plugin).
     const mockRequire = (specifier: string): unknown => {
+      requestedSpecifiers.add(specifier)
       if (specifier === 'react') {
         return {
           useCallback: () => () => {},
@@ -150,7 +157,7 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
           },
         }
       }
-      if (specifier === '@deepseek-ai/dsh-client-ui-primitives' || specifier === '@deepseek-ai/dsh-client-ui-primitives/client') {
+      if (specifier === '@deepseek-ai/dsh-client-ui-primitives') {
         return {
           Button: () => null,
           StateDot: () => null,
@@ -167,10 +174,15 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
           DiffBlock: () => null,
         }
       }
-      throw new Error(`Unexpected external require: ${specifier}`)
+      throw new Error(
+        `client-modules: require("${specifier}") missed the module table — not a platform seed word, not a materialized module, `
+        + 'and no registered package factory (a build-time externals drift, or a dynamic dependency that did not arrive)',
+      )
     }
 
     const exportsObj = loaded!.factory(mockRequire)
+    expect([...requestedSpecifiers]).not.toContain('@deepseek-ai/dsh-client-ui-primitives/client')
+    expect(requestedSpecifiers.has('@deepseek-ai/dsh-client-ui-primitives')).toBe(true)
     expect(exportsObj.inject).toEqual(['slots', 'locale', 'connection'])
     expect(exportsObj.apply).toBeTypeOf('function')
 

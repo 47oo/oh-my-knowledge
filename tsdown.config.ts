@@ -138,6 +138,22 @@ function createDshCssPlugins(styleMarker: string): TsdownPlugin[] {
   ]
 }
 
+function createCanonicalPlatformExternalsPlugin(): TsdownPlugin {
+  return {
+    name: 'omk-canonical-platform-externals',
+    resolveId: {
+      order: 'pre',
+      handler(source) {
+        const canonical = stripClientSuffix(source)
+        if (canonical !== source && PLATFORM_EXTERNALS.has(canonical)) {
+          return { id: canonical, external: true }
+        }
+        return null
+      },
+    },
+  }
+}
+
 function createBrowserNodeShimPlugin(): TsdownPlugin {
   return {
     name: 'omk-browser-node-shims',
@@ -193,7 +209,7 @@ export default defineConfig([
     minify: { compress: false, mangle: false },
     clean: false,
     deps: {
-      neverBundle: isPlatformExternal,
+      neverBundle: (specifier: string) => PLATFORM_EXTERNALS.has(specifier),
       alwaysBundle: (specifier: string) => !isPlatformExternal(specifier),
       onlyBundle: false,
     },
@@ -213,7 +229,7 @@ export default defineConfig([
       'import.meta.env.MODE': JSON.stringify(process.env.NODE_ENV ?? 'production'),
       'import.meta.env': JSON.stringify({ MODE: process.env.NODE_ENV ?? 'production' }),
     },
-    plugins: [createBrowserNodeShimPlugin(), ...createDshCssPlugins(styleMarker)],
+    plugins: [createCanonicalPlatformExternalsPlugin(), createBrowserNodeShimPlugin(), ...createDshCssPlugins(styleMarker)],
     outputOptions: {
       codeSplitting: false,
       entryFileNames: 'client.js',
