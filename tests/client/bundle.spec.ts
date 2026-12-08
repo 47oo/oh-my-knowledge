@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import vm from 'node:vm'
@@ -37,6 +38,27 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
     const zhMeta = JSON.parse(readFileSync(resolve(ROOT, 'locale/zh.json'), 'utf8')) as { meta?: { title?: string } }
     expect(enMeta.meta?.title).toBe('Knowledge base')
     expect(zhMeta.meta?.title).toBe('知识库')
+  })
+
+  it('tracks built runtime bundles in Git and declares Host @deepseek-ai peers for GitHub and link installs', () => {
+    const manifest = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')) as {
+      peerDependencies?: Record<string, string>
+    }
+    expect(manifest.peerDependencies).toMatchObject({
+      '@deepseek-ai/cordis': expect.any(String),
+      '@deepseek-ai/schemastery': expect.any(String),
+      '@deepseek-ai/dsh-error': expect.any(String),
+      '@deepseek-ai/dsh-tools': expect.any(String),
+      '@deepseek-ai/dsh-session': expect.any(String),
+    })
+
+    if (existsSync(resolve(ROOT, '.git'))) {
+      const tracked = execFileSync('git', ['ls-files', 'lib/index.js', 'lib/client.js'], {
+        cwd: ROOT,
+        encoding: 'utf8',
+      }).trim().split(/\r?\n/).filter(Boolean)
+      expect(tracked).toEqual(['lib/client.js', 'lib/index.js'])
+    }
   })
 
   it('loads built lib/client.js into DSH __ModuleLoader__ and registers sidebar + main panel', () => {

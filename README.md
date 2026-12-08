@@ -28,7 +28,15 @@ pnpm install
 pnpm run build
 ```
 
-### Option 1: Local link for development (Web & Desktop)
+### Option 1: Install directly from GitHub in DSH Desktop
+
+Prebuilt runtime bundles (`lib/index.js` and `lib/client.js`) are tracked in this repository, so you can install directly in DSH Desktop via **Plugins → Add plugin** using the repository URL (or via CLI):
+
+```sh
+dsh plugin --profile desktop add https://github.com/47oo/oh-my-knowledge.git
+```
+
+### Option 2: Local link for development (Web & Desktop)
 
 Register the local plugin into your DSH `desktop` and/or `web` profile:
 
@@ -42,7 +50,7 @@ dsh plugin --profile web add link:/absolute/path/to/oh-my-knowledge
 
 Then launch DSH Desktop (or `dsh web` for Web).
 
-### Option 2: Self-contained tarball (`.tgz`) for DSH Desktop Plugins UI / distribution
+### Option 3: Self-contained tarball (`.tgz`) for DSH Desktop Plugins UI / distribution
 
 Pack a self-contained tarball (includes built `lib/index.js`, `lib/client.js`, `cordis.patch.yml`, `icon.svg`, and `locale/*.json`, with no local workspace `devDependencies`):
 
