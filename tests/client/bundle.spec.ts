@@ -47,6 +47,7 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
     expect(manifest.peerDependencies).toMatchObject({
       '@deepseek-ai/cordis': expect.any(String),
       '@deepseek-ai/schemastery': expect.any(String),
+      '@deepseek-ai/dsh-agent': expect.any(String),
       '@deepseek-ai/dsh-error': expect.any(String),
       '@deepseek-ai/dsh-tools': expect.any(String),
       '@deepseek-ai/dsh-session': expect.any(String),

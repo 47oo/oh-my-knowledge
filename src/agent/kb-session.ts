@@ -2,8 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
-import type {} from '@deepseek-ai/dsh-agent'
+import { installModelSelection, type Agent, type AgentHandle, type AgentOptions } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-user-approval'
@@ -30,6 +29,14 @@ type KbSessionResult = {
 
 function isUnsupportedSideOriginError(error: unknown): boolean {
   return error instanceof Error && /session header origin must be "subagent"/i.test(error.message)
+}
+
+interface AgentDefaultModelLike {
+  currentSelection(): {
+    readonly provider: string
+    readonly model: string
+    readonly reasoningEffort?: AgentOptions['reasoningEffort']
+  }
 }
 
 /**
@@ -111,6 +118,27 @@ export class KbEditorSessionService {
     }
     await Promise.allSettled(handles.map(handle => handle.dispose()))
     await this.persist()
+  }
+
+  private resolveDefaultAgentOptions(): AgentOptions | undefined {
+    const readSelection = () => {
+      const defaults = this.ctx.get('agentDefaultModel' as never) as AgentDefaultModelLike | undefined
+      if (defaults === undefined || typeof defaults.currentSelection !== 'function') return undefined
+      return defaults.currentSelection()
+    }
+    if (readSelection() === undefined) return undefined
+    // Mirror SessionController: a Session without a recorded model/selection follows live default-model changes.
+    return {
+      get provider() { return readSelection()?.provider },
+      get model() { return readSelection()?.model },
+      get reasoningEffort() { return readSelection()?.reasoningEffort },
+    }
+  }
+
+  private installEditorModelSelection(agentCtx: Context): void {
+    if (typeof agentCtx.on === 'function') {
+      installModelSelection(agentCtx)
+    }
   }
 
   private attachEditorTools(agentCtx: Context, sessionId: SessionId, kbId: KnowledgeBaseId): void {
@@ -230,9 +258,12 @@ export class KbEditorSessionService {
         }
         if (agents !== undefined) {
           try {
+            const agentOptions = this.resolveDefaultAgentOptions()
             const resumed = await agents.resume({
               resumeSessionId: existingId,
+              ...(agentOptions !== undefined ? { agentOptions } : {}),
               setup: (agentCtx, agent) => {
+                this.installEditorModelSelection(agentCtx)
                 this.attachEditorTools(agentCtx, agent.session.id, kbId)
               },
             })
@@ -283,8 +314,10 @@ export class KbEditorSessionService {
       }
 
       const sessionId = `session-${randomUUID()}` as SessionId
+      const agentOptions = this.resolveDefaultAgentOptions()
       const createWithOrigin = (useSideOrigin: boolean) => agents.create({
         sessionId,
+        ...(agentOptions !== undefined ? { agentOptions } : {}),
         meta: {
           // DSH >=0.2.3 accepts 'side' to hide KB editor sessions from the main sidebar;
           // cast bridges older prebuilt @deepseek-ai/dsh-agent declarations that narrowed origin to 'subagent'.
@@ -293,6 +326,7 @@ export class KbEditorSessionService {
           cwd: kb.rootPath,
         },
         setup: (agentCtx, agent) => {
+          this.installEditorModelSelection(agentCtx)
           this.deps.sessionState.markEditorSession(agent.session, kbId)
           this.attachEditorTools(agentCtx, agent.session.id, kbId)
         },

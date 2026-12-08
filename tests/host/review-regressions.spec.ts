@@ -422,4 +422,136 @@ describe('Code review security & lifecycle regressions', () => {
     await legacyFork.dispose()
     await modernFork.dispose()
   })
+
+  it('passes live agentDefaultModel agentOptions and installs model-selection notices on both create and resume', async () => {
+    const kb = await registry.createManaged({ name: 'DefaultModelKb', initReadme: false })
+
+    let currentModel: { provider: string; model: string; reasoningEffort?: string } = {
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      reasoningEffort: 'medium',
+    }
+
+    const createOptionsSeen: Array<Record<string, unknown> | undefined> = []
+    const resumeOptionsSeen: Array<Record<string, unknown> | undefined> = []
+    const preStepListeners: Array<Context> = []
+
+    const storageDir = join(tmpRoot, 'storage-default-model')
+    const events = new KnowledgeEventBus()
+    const watcher = new KnowledgeWatcher(events, 50)
+    const undoLog = new KbUndoLog(join(tmpRoot, 'cache-default-model'))
+
+    // Phase 1: create a new KB editor session and verify agentOptions getters track agentDefaultModel live
+    const root1 = new Context()
+    const agents1 = new Map<SessionId, { session: Session; ctx: Context }>()
+    root1.provide('agentDefaultModel' as never, {
+      currentSelection: () => ({ ...currentModel }),
+    } as never)
+    root1.provide('agents', {
+      get: (id: SessionId) => agents1.get(id),
+      create: async (opts: {
+        sessionId: SessionId
+        agentOptions?: Record<string, unknown>
+        meta?: Record<string, unknown>
+        setup?: (agentCtx: Context, agent: { session: Session; ctx: Context }) => void
+      }) => {
+        createOptionsSeen.push(opts.agentOptions)
+        const session = Session.create(opts.sessionId)
+        const agentCtx = new Context()
+        const origOn = agentCtx.on.bind(agentCtx)
+        agentCtx.on = ((name: string, ...rest: unknown[]) => {
+          if (name === 'agent/pre-step') preStepListeners.push(agentCtx)
+          return (origOn as (...args: unknown[]) => () => void)(name, ...rest)
+        }) as typeof agentCtx.on
+        const agent = { session, ctx: agentCtx }
+        opts.setup?.(agentCtx, agent)
+        agents1.set(opts.sessionId, agent)
+        return { agent, dispose: async () => { agents1.delete(opts.sessionId) } }
+      },
+      resume: async () => { throw new Error('unexpected resume') },
+    } as never)
+
+    let createdSessionId: SessionId | undefined
+    const sessionState1 = new KbSessionStateService()
+    const fork1 = await root1.plugin(async (ctx) => {
+      sessionState1.register(ctx)
+      const svc = new KbEditorSessionService(ctx, storageDir, {
+        registry,
+        undoLog,
+        events,
+        watcher,
+        sessionState: sessionState1,
+      })
+      ctx.effect(() => () => svc.disposeAll())
+      createdSessionId = (await svc.getOrCreate(kb.id)).sessionId
+    })
+
+    expect(createOptionsSeen).toHaveLength(1)
+    expect(createOptionsSeen[0]).toBeDefined()
+    expect(createOptionsSeen[0]?.provider).toBe('deepseek')
+    expect(createOptionsSeen[0]?.model).toBe('deepseek-chat')
+    expect(createOptionsSeen[0]?.reasoningEffort).toBe('medium')
+
+    // Changing default model dynamically is observed through the live getters (matching SessionController)
+    currentModel = { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'high' }
+    expect(createOptionsSeen[0]?.model).toBe('deepseek-reasoner')
+    expect(createOptionsSeen[0]?.reasoningEffort).toBe('high')
+    expect(preStepListeners).toHaveLength(1)
+
+    await fork1.dispose()
+
+    // Phase 2: simulate Host restart and verify agents.resume also receives live agentOptions and installs model selection
+    const root2 = new Context()
+    const agents2 = new Map<SessionId, { session: Session; ctx: Context }>()
+    root2.provide('agentDefaultModel' as never, {
+      currentSelection: () => ({ ...currentModel }),
+    } as never)
+    root2.provide('agents', {
+      get: (id: SessionId) => agents2.get(id),
+      create: async () => { throw new Error('unexpected create on resume') },
+      resume: async (opts: {
+        resumeSessionId: SessionId
+        agentOptions?: Record<string, unknown>
+        setup?: (agentCtx: Context, agent: { session: Session; ctx: Context }) => void
+      }) => {
+        resumeOptionsSeen.push(opts.agentOptions)
+        const session = Session.create(opts.resumeSessionId)
+        const agentCtx = new Context()
+        const origOn = agentCtx.on.bind(agentCtx)
+        agentCtx.on = ((name: string, ...rest: unknown[]) => {
+          if (name === 'agent/pre-step') preStepListeners.push(agentCtx)
+          return (origOn as (...args: unknown[]) => () => void)(name, ...rest)
+        }) as typeof agentCtx.on
+        const agent = { session, ctx: agentCtx }
+        opts.setup?.(agentCtx, agent)
+        agents2.set(opts.resumeSessionId, agent)
+        return { agent, dispose: async () => { agents2.delete(opts.resumeSessionId) } }
+      },
+    } as never)
+
+    const sessionState2 = new KbSessionStateService()
+    const fork2 = await root2.plugin(async (ctx) => {
+      sessionState2.register(ctx)
+      const svc = new KbEditorSessionService(ctx, storageDir, {
+        registry,
+        undoLog,
+        events,
+        watcher,
+        sessionState: sessionState2,
+      })
+      ctx.effect(() => () => svc.disposeAll())
+      const resumed = await svc.getOrCreate(kb.id)
+      expect(resumed.sessionId).toBe(createdSessionId)
+    })
+
+    expect(resumeOptionsSeen).toHaveLength(1)
+    expect(resumeOptionsSeen[0]?.provider).toBe('deepseek')
+    expect(resumeOptionsSeen[0]?.model).toBe('deepseek-reasoner')
+    expect(resumeOptionsSeen[0]?.reasoningEffort).toBe('high')
+    expect(preStepListeners).toHaveLength(2)
+
+    watcher.close()
+    events.close()
+    await fork2.dispose()
+  })
 })
