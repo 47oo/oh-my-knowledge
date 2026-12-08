@@ -28,9 +28,14 @@ type KbSessionResult = {
   readonly history: readonly SessionId[]
 }
 
+function isUnsupportedSideOriginError(error: unknown): boolean {
+  return error instanceof Error && /session header origin must be "subagent"/i.test(error.message)
+}
+
 /**
- * Manages isolated DSH Sessions (`origin: 'side'`, `agentPreset: 'minimal'`) for the Knowledge Base page's
- * right-side AI editing panel, scoping Markdown-only write tools onto each editor agent's `agent.ctx`.
+ * Manages isolated DSH Sessions (`origin: 'side'` on DSH >=0.2.3, omitted on DSH <=0.2.2;
+ * `agentPreset: 'minimal'`) for the Knowledge Base page's right-side AI editing panel,
+ * scoping Markdown-only write tools onto each editor agent's `agent.ctx`.
  */
 export class KbEditorSessionService {
   private activeByKb = new Map<KnowledgeBaseId, SessionId>()
@@ -38,6 +43,7 @@ export class KbEditorSessionService {
   private readonly ownedHandles = new Map<SessionId, AgentHandle>()
   private readonly inflightByKb = new Map<KnowledgeBaseId, Promise<KbSessionResult>>()
   private readonly attachedContexts = new WeakSet<Context>()
+  private supportsSideOrigin = true
   private loaded = false
   private disposed = false
   private writeQueue: Promise<unknown> = Promise.resolve()
@@ -277,12 +283,12 @@ export class KbEditorSessionService {
       }
 
       const sessionId = `session-${randomUUID()}` as SessionId
-      const handle = await agents.create({
+      const createWithOrigin = (useSideOrigin: boolean) => agents.create({
         sessionId,
         meta: {
-          // Runtime dsh-session / ui-workspace accept 'side' to exclude KB editor sessions from the main sidebar;
+          // DSH >=0.2.3 accepts 'side' to hide KB editor sessions from the main sidebar;
           // cast bridges older prebuilt @deepseek-ai/dsh-agent declarations that narrowed origin to 'subagent'.
-          origin: 'side' as never,
+          ...(useSideOrigin ? { origin: 'side' as never } : {}),
           agentPreset: 'minimal',
           cwd: kb.rootPath,
         },
@@ -291,6 +297,21 @@ export class KbEditorSessionService {
           this.attachEditorTools(agentCtx, agent.session.id, kbId)
         },
       })
+
+      let handle: AgentHandle
+      if (this.supportsSideOrigin) {
+        try {
+          handle = await createWithOrigin(true)
+        } catch (error: unknown) {
+          if (!isUnsupportedSideOriginError(error)) throw error
+          // DSH <=0.2.2 only accepts undefined or 'subagent' as session header origin, and 'subagent'
+          // is fenced from interactive user prompts by session-controller; omit origin on those hosts.
+          this.supportsSideOrigin = false
+          handle = await createWithOrigin(false)
+        }
+      } else {
+        handle = await createWithOrigin(false)
+      }
       if (this.disposed) {
         await handle.dispose()
         throw new KbError('kb/path-unavailable', 'Knowledge Base editor session service is disposed')

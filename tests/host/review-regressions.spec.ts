@@ -305,4 +305,121 @@ describe('Code review security & lifecycle regressions', () => {
       }
     }
   })
+
+  it('falls back to omitting session origin on DSH <=0.2.2 when origin "side" is rejected, while keeping origin "side" on DSH >=0.2.3', async () => {
+    const kb = await registry.createManaged({ name: 'OriginCompat', initReadme: false })
+
+    // 1. DSH <=0.2.2 host rejects origin: 'side' with 'session header origin must be "subagent"'
+    const legacyRoot = new Context()
+    const legacyCreateMetas: Array<Record<string, unknown> | undefined> = []
+    const legacyAgents = new Map<SessionId, { session: Session; ctx: Context }>()
+
+    legacyRoot.provide('agents', {
+      get: (id: SessionId) => legacyAgents.get(id),
+      create: async (opts: {
+        sessionId: SessionId
+        meta?: Record<string, unknown>
+        setup?: (agentCtx: Context, agent: { session: Session; ctx: Context }) => void
+      }) => {
+        legacyCreateMetas.push(opts.meta)
+        if (opts.meta?.origin !== undefined && opts.meta.origin !== 'subagent') {
+          throw new Error('session header origin must be "subagent"')
+        }
+        const session = Session.create(opts.sessionId, [], {
+          version: 4,
+          id: opts.sessionId,
+          createdAt: Date.now(),
+          isSeeded: false,
+          ...(opts.meta ?? {}),
+        } as never)
+        const agentCtx = new Context()
+        const agent = { session, ctx: agentCtx }
+        opts.setup?.(agentCtx, agent)
+        legacyAgents.set(opts.sessionId, agent)
+        return { agent, dispose: async () => { legacyAgents.delete(opts.sessionId) } }
+      },
+      resume: async () => { throw new Error('not persisted') },
+    } as never)
+
+    const events = new KnowledgeEventBus()
+    const watcher = new KnowledgeWatcher(events, 50)
+    const undoLog = new KbUndoLog(join(tmpRoot, 'cache-legacy'))
+    const sessionState = new KbSessionStateService()
+
+    const legacyFork = await legacyRoot.plugin(async (ctx) => {
+      sessionState.register(ctx)
+      const svc = new KbEditorSessionService(ctx, join(tmpRoot, 'storage-legacy'), {
+        registry,
+        undoLog,
+        events,
+        watcher,
+        sessionState,
+      })
+      ctx.effect(() => () => svc.disposeAll())
+
+      const first = await svc.getOrCreate(kb.id)
+      const firstAgent = legacyAgents.get(first.sessionId)
+      expect(firstAgent).toBeDefined()
+      expect(firstAgent!.session.header.origin).toBeUndefined()
+      expect(firstAgent!.session.header.agentPreset).toBe('minimal')
+      expect(sessionState.stateOf(firstAgent!.session).mode).toBe('kb-editor')
+
+      // Subsequent createNew remembers that side origin is unsupported and skips the throwing attempt.
+      const second = await svc.createNew(kb.id)
+      const secondAgent = legacyAgents.get(second.sessionId)
+      expect(secondAgent!.session.header.origin).toBeUndefined()
+      expect(legacyCreateMetas.map(meta => meta?.origin)).toEqual(['side', undefined, undefined])
+    })
+
+    // 2. DSH >=0.2.3 host accepts origin: 'side' directly
+    const modernRoot = new Context()
+    const modernCreateMetas: Array<Record<string, unknown> | undefined> = []
+    const modernAgents = new Map<SessionId, { session: Session; ctx: Context }>()
+
+    modernRoot.provide('agents', {
+      get: (id: SessionId) => modernAgents.get(id),
+      create: async (opts: {
+        sessionId: SessionId
+        meta?: Record<string, unknown>
+        setup?: (agentCtx: Context, agent: { session: Session; ctx: Context }) => void
+      }) => {
+        modernCreateMetas.push(opts.meta)
+        const session = Session.create(opts.sessionId, [], {
+          version: 4,
+          id: opts.sessionId,
+          createdAt: Date.now(),
+          isSeeded: false,
+          ...(opts.meta ?? {}),
+        } as never)
+        const agentCtx = new Context()
+        const agent = { session, ctx: agentCtx }
+        opts.setup?.(agentCtx, agent)
+        modernAgents.set(opts.sessionId, agent)
+        return { agent, dispose: async () => { modernAgents.delete(opts.sessionId) } }
+      },
+      resume: async () => { throw new Error('not persisted') },
+    } as never)
+
+    const modernSessionState = new KbSessionStateService()
+    const modernFork = await modernRoot.plugin(async (ctx) => {
+      modernSessionState.register(ctx)
+      const svc = new KbEditorSessionService(ctx, join(tmpRoot, 'storage-modern'), {
+        registry,
+        undoLog,
+        events,
+        watcher,
+        sessionState: modernSessionState,
+      })
+      ctx.effect(() => () => svc.disposeAll())
+
+      const created = await svc.getOrCreate(kb.id)
+      expect(modernAgents.get(created.sessionId)?.session.header.origin).toBe('side')
+      expect(modernCreateMetas.map(meta => meta?.origin)).toEqual(['side'])
+    })
+
+    watcher.close()
+    events.close()
+    await legacyFork.dispose()
+    await modernFork.dispose()
+  })
 })
