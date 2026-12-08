@@ -350,6 +350,7 @@ export function EditorPane({
               value={content}
               externalRevision={externalRevision}
               jumpTarget={jumpTarget}
+              colorScheme={colorScheme}
               t={t}
               onChange={handleEdit}
               onUploadImage={handleUploadImage}

@@ -156,6 +156,8 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
     expect(combinedCss).toContain('data-windows-titlebar')
     expect(combinedCss).toContain('data-fullscreen')
     expect(combinedCss).toContain('-webkit-app-region')
+    expect(combinedCss).toContain('--dsw-alias-markdown-code-block-banner')
+    expect(combinedCss).toContain('--dsw-font-markdown-code-block')
 
     const requestedSpecifiers = new Set<string>()
     // Mirror DSH 0.2.2's ClientModuleSystem.makeRequire(): platform seeds are matched
@@ -207,6 +209,8 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
           FenceMathBlock: () => null,
           ImageLightbox: () => null,
           DiffBlock: () => null,
+          useCodeHighlighter: () => () => undefined,
+          writeClipboard: async () => true,
         }
       }
       throw new Error(

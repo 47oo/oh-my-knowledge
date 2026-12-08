@@ -1,16 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { defaultValueCtx, Editor, rootCtx, schemaCtx, serializerCtx } from '@milkdown/kit/core'
-import { commonmark, imageSchema } from '@milkdown/kit/preset/commonmark'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { defaultValueCtx, Editor, editorViewCtx, rootCtx, schemaCtx, serializerCtx } from '@milkdown/kit/core'
+import { codeBlockSchema, commonmark, imageSchema } from '@milkdown/kit/preset/commonmark'
 import { gfm } from '@milkdown/kit/preset/gfm'
 import { clipboard } from '@milkdown/kit/plugin/clipboard'
 import { history } from '@milkdown/kit/plugin/history'
 import { listener, listenerCtx } from '@milkdown/kit/plugin/listener'
 import { trailing } from '@milkdown/kit/plugin/trailing'
 import { Fragment as ProseFragment, type Node as ProseNode } from '@milkdown/kit/prose/model'
-import { Plugin, PluginKey } from '@milkdown/kit/prose/state'
+import { Plugin, PluginKey, TextSelection } from '@milkdown/kit/prose/state'
 import type { EditorView, NodeView } from '@milkdown/kit/prose/view'
 import { $prose, $view, replaceAll } from '@milkdown/kit/utils'
-import { ImageLightbox } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { ImageLightbox, type CodeHighlighter } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import {
   extractHeadings,
@@ -24,6 +24,17 @@ import type { KnowledgeClientApi } from '../api.ts'
 import { extractClipboardImages } from '../clipboard-images.ts'
 import type { NS } from '../locales.ts'
 import type { ActiveEditorSelection } from '../store.ts'
+import {
+  CodeLanguageHighlighter,
+  WysiwygCodeBlockPortals,
+  type CodeBlockPortalRecord,
+} from './WysiwygCodeBlock.tsx'
+import {
+  createCodeBlockKeymapPlugin,
+  createCodeHighlightPlugin,
+  getSpecialFenceKind,
+  OMK_CODE_HIGHLIGHT_KEY,
+} from './wysiwyg-code-block.ts'
 import css from './WysiwygEditor.module.css'
 
 export interface WysiwygEditorProps {
@@ -34,6 +45,7 @@ export interface WysiwygEditorProps {
   /** Monotonic counter bumped only on external reload / document switch so typing doesn't reset cursor. */
   readonly externalRevision: number
   readonly jumpTarget?: { readonly line: number; readonly seq: number }
+  readonly colorScheme: 'light' | 'dark'
   readonly t: TranslateNS<typeof NS>
   readonly onChange: (nextMarkdown: string) => void
   readonly onUploadImage: (file: File) => Promise<string | null>
@@ -66,6 +78,9 @@ function isDirectExternalImageSrc(src: string): boolean {
  * Milkdown (ProseMirror + Remark) WYSIWYG Markdown editor.
  * - Uses a dedicated ProseMirror `NodeView` for `image` so `node.attrs.src` stays a pure portable relative path
  *   (`./assets/...`) while the rendered `<img>` loads from `/api/oh-my-knowledge/asset` without DOMObserver corruption.
+ * - Uses a DSH-styled `code_block` `NodeView` with live Shiki syntax highlighting (via DSH `useCodeHighlighter`),
+ *   editable language selector, copy button, `Tab`/`Shift+Tab`/`Mod+A` ergonomics, and visual preview toggle
+ *   for `mermaid` and `math`/`latex`/`tex` fences.
  * - Registers a high-priority ProseMirror paste/drop plugin ahead of `@milkdown/plugin-clipboard` so copied images
  *   (including browser/chat clipboards that include `text/html` alongside image bytes) upload to `<kb>/assets/` and
  *   insert right at the cursor.
@@ -77,6 +92,7 @@ export function WysiwygEditor({
   value,
   externalRevision,
   jumpTarget,
+  colorScheme,
   t,
   onChange,
   onUploadImage,
@@ -90,6 +106,8 @@ export function WysiwygEditor({
   const latestOnUpload = useRef(onUploadImage)
   const latestOnSelection = useRef(onSelectionChange)
   const hadSelectionRef = useRef(false)
+  const highlightersRef = useRef(new Map<string, CodeHighlighter>())
+  const nextPortalIdRef = useRef(0)
 
   const parsed = useMemo(() => parseFrontmatter(value), [value])
   const envelopeRef = useRef(parsed.rawEnvelope)
@@ -97,6 +115,8 @@ export function WysiwygEditor({
   const editorBodyRef = useRef(parsed.body)
   const [ready, setReady] = useState(false)
   const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null)
+  const [codeLanguages, setCodeLanguages] = useState<readonly string[]>([])
+  const [portalRecords, setPortalRecords] = useState<readonly CodeBlockPortalRecord[]>([])
 
   latestOnChange.current = onChange
   latestOnUpload.current = onUploadImage
@@ -104,11 +124,55 @@ export function WysiwygEditor({
   envelopeRef.current = parsed.rawEnvelope
   latestPropBodyRef.current = parsed.body
 
+  const refreshCodeHighlights = useCallback(() => {
+    const editor = editorRef.current
+    if (editor === null) return
+    try {
+      editor.action((ctx) => {
+        const view = ctx.get(editorViewCtx)
+        if (!view.isDestroyed) {
+          view.dispatch(view.state.tr.setMeta(OMK_CODE_HIGHLIGHT_KEY, { refresh: true }))
+        }
+      })
+    } catch (_editorNotReady) {
+      // Milkdown editor may still be booting or tearing down; ready-effect will refresh once mounted.
+    }
+  }, [])
+
+  const handleHighlighterUpdate = useCallback((language: string, highlighter: CodeHighlighter) => {
+    highlightersRef.current.set(language, highlighter)
+    refreshCodeHighlights()
+  }, [refreshCodeHighlights])
+
+  useEffect(() => {
+    if (ready && codeLanguages.length > 0) {
+      refreshCodeHighlights()
+    }
+  }, [ready, codeLanguages, refreshCodeHighlights])
+
   useEffect(() => {
     const mountEl = hostRef.current
     if (mountEl === null) return
     let disposed = false
     setReady(false)
+    setCodeLanguages([])
+    setPortalRecords([])
+
+    const upsertPortal = (record: CodeBlockPortalRecord) => {
+      if (disposed) return
+      setPortalRecords((prev) => {
+        const idx = prev.findIndex(item => item.id === record.id)
+        if (idx < 0) return [...prev, record]
+        const next = prev.slice()
+        next[idx] = record
+        return next
+      })
+    }
+
+    const removePortal = (id: number) => {
+      if (disposed) return
+      setPortalRecords(prev => prev.filter(item => item.id !== id))
+    }
 
     const resolveDisplaySrc = (rawSrc: string): string => {
       if (isDirectExternalImageSrc(rawSrc)) return rawSrc
@@ -144,6 +208,163 @@ export function WysiwygEditor({
         ignoreMutation: () => true,
       }
     })
+
+    const kbCodeBlockNodeView = $view(codeBlockSchema.node, () => (initialNode, view, getPos): NodeView => {
+      const id = ++nextPortalIdRef.current
+      let currentNode = initialNode
+      let currentLang = typeof initialNode.attrs.language === 'string' ? initialNode.attrs.language : ''
+      let currentMode: 'edit' | 'preview' = getSpecialFenceKind(currentLang) !== null && initialNode.textContent.trim() !== ''
+        ? 'preview'
+        : 'edit'
+
+      const dom = document.createElement('div')
+      dom.className = css.codeCard ?? ''
+
+      const bannerHost = document.createElement('div')
+      bannerHost.className = css.codeBannerHost ?? ''
+      bannerHost.contentEditable = 'false'
+
+      const previewHost = document.createElement('div')
+      previewHost.className = css.codePreviewHost ?? ''
+      previewHost.contentEditable = 'false'
+
+      const pre = document.createElement('pre')
+      pre.className = css.codePre ?? ''
+
+      const codeEl = document.createElement('code')
+      codeEl.className = css.codeContent ?? ''
+      pre.appendChild(codeEl)
+
+      dom.appendChild(bannerHost)
+      dom.appendChild(previewHost)
+      dom.appendChild(pre)
+
+      const syncDomState = () => {
+        const special = getSpecialFenceKind(currentLang)
+        if (special === null) currentMode = 'edit'
+        dom.dataset.language = currentLang
+        dom.dataset.special = special ?? ''
+        dom.dataset.preview = currentMode === 'preview' ? 'true' : 'false'
+        pre.hidden = currentMode === 'preview'
+        previewHost.hidden = currentMode !== 'preview'
+      }
+
+      const onChangeLanguage = (nextLanguage: string) => {
+        const pos = typeof getPos === 'function' ? getPos() : undefined
+        if (typeof pos !== 'number') return
+        const liveNode = view.state.doc.nodeAt(pos)
+        if (liveNode === null || liveNode.type !== currentNode.type) return
+        const normalized = nextLanguage.trim()
+        const prevSpecial = getSpecialFenceKind(liveNode.attrs.language)
+        const nextSpecial = getSpecialFenceKind(normalized)
+        if (nextSpecial === null) {
+          currentMode = 'edit'
+        } else if (prevSpecial === null && liveNode.textContent.trim() !== '') {
+          currentMode = 'preview'
+        }
+        if ((liveNode.attrs.language ?? '') !== normalized) {
+          const tr = view.state.tr.setNodeMarkup(pos, undefined, {
+            ...liveNode.attrs,
+            language: normalized,
+          })
+          view.dispatch(tr)
+        } else {
+          syncDomState()
+          publishPortal()
+        }
+      }
+
+      const onToggleMode = (nextMode: 'edit' | 'preview') => {
+        if (getSpecialFenceKind(currentLang) === null) return
+        currentMode = nextMode
+        syncDomState()
+        publishPortal()
+        if (nextMode === 'edit') {
+          const pos = typeof getPos === 'function' ? getPos() : undefined
+          if (typeof pos === 'number' && !view.isDestroyed) {
+            const liveNode = view.state.doc.nodeAt(pos)
+            const caretPos = liveNode !== null ? pos + 1 + liveNode.textContent.length : pos + 1
+            const clamped = Math.min(Math.max(1, caretPos), view.state.doc.content.size)
+            view.focus()
+            view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, clamped)))
+          }
+        }
+      }
+
+      const publishPortal = () => {
+        upsertPortal({
+          id,
+          bannerHost,
+          previewHost,
+          language: currentLang,
+          code: currentNode.textContent,
+          mode: currentMode,
+          onChangeLanguage,
+          onToggleMode,
+        })
+      }
+
+      syncDomState()
+      publishPortal()
+
+      return {
+        dom,
+        contentDOM: codeEl,
+        update(nextNode) {
+          if (nextNode.type !== currentNode.type) return false
+          const prevLang = currentLang
+          const nextLang = typeof nextNode.attrs.language === 'string' ? nextNode.attrs.language : ''
+          currentNode = nextNode
+          currentLang = nextLang
+          if (getSpecialFenceKind(nextLang) === null) {
+            currentMode = 'edit'
+          } else if (getSpecialFenceKind(prevLang) === null && nextNode.textContent.trim() !== '') {
+            currentMode = 'preview'
+          }
+          syncDomState()
+          publishPortal()
+          return true
+        },
+        stopEvent(event) {
+          const target = event.target
+          if (target instanceof Node && (bannerHost.contains(target) || previewHost.contains(target))) {
+            return true
+          }
+          return false
+        },
+        ignoreMutation(mutation) {
+          if (mutation.type === 'selection') return false
+          const target = mutation.target
+          if (target === dom || bannerHost.contains(target) || previewHost.contains(target)) {
+            return true
+          }
+          if (target === pre && mutation.type === 'attributes') {
+            return true
+          }
+          return false
+        },
+        destroy() {
+          removePortal(id)
+        },
+      }
+    })
+
+    const kbCodeHighlightPlugin = $prose(() =>
+      createCodeHighlightPlugin({
+        getHighlighter: lang => highlightersRef.current.get(lang),
+        onLanguagesChange: (langs) => {
+          if (!disposed) setCodeLanguages(langs)
+        },
+        diffClasses: {
+          add: css.diffAdd ?? '',
+          del: css.diffDel ?? '',
+          hunk: css.diffHunk ?? '',
+          meta: css.diffMeta ?? '',
+        },
+      }),
+    )
+
+    const kbCodeKeymapPlugin = $prose(() => createCodeBlockKeymapPlugin())
 
     const uploadAndInsertImages = async (
       view: EditorView,
@@ -247,6 +468,9 @@ export function WysiwygEditor({
         .use(commonmark)
         .use(gfm)
         .use(kbImageNodeView)
+        .use(kbCodeBlockNodeView)
+        .use(kbCodeHighlightPlugin)
+        .use(kbCodeKeymapPlugin)
         .use(kbImagePasteDropPlugin)
         .use(history)
         .use(clipboard)
@@ -266,6 +490,8 @@ export function WysiwygEditor({
 
     return () => {
       disposed = true
+      setCodeLanguages([])
+      setPortalRecords([])
       const current = editorRef.current
       editorRef.current = null
       if (current !== null) {
@@ -379,6 +605,18 @@ export function WysiwygEditor({
       )}
       {!ready && <div className={css.loading}>{t('editorLoading')}</div>}
       <div ref={hostRef} className={css.surface} />
+      {codeLanguages.map(language => (
+        <CodeLanguageHighlighter
+          key={language}
+          language={language}
+          onUpdate={handleHighlighterUpdate}
+        />
+      ))}
+      <WysiwygCodeBlockPortals
+        records={portalRecords}
+        colorScheme={colorScheme}
+        t={t}
+      />
       {lightbox !== null && (
         <ImageLightbox
           src={lightbox.src}
