@@ -55,7 +55,7 @@ const CSS_MODULE_PREFIX = '\0omk-css-module:'
 const CSS_GLOBAL_PREFIX = '\0omk-css-global:'
 const CSS_VIRTUAL_SUFFIX = '.mjs'
 
-function createDshCssPlugins(styleMarker: string): TsdownPlugin[] {
+function createDshCssPlugins(styleDeclMarker: string, styleMetaMarker: string): TsdownPlugin[] {
   const styles = new Map<string, { path: string; css: string }>()
 
   const resolveCss = (source: string, importer: string | undefined): string => {
@@ -116,8 +116,9 @@ function createDshCssPlugins(styleMarker: string): TsdownPlugin[] {
     {
       name: 'omk-dsh-style-factory',
       renderChunk(code, chunk) {
-        const markerIndex = code.indexOf(styleMarker)
-        if (markerIndex < 0) return null
+        const declIndex = code.indexOf(styleDeclMarker)
+        const metaIndex = code.indexOf(styleMetaMarker)
+        if (declIndex < 0 && metaIndex < 0) return null
         const resources = new Map<string, string>()
         for (const moduleId of Object.keys(chunk.modules)) {
           const entry = styles.get(moduleId)
@@ -127,11 +128,20 @@ function createDshCssPlugins(styleMarker: string): TsdownPlugin[] {
           .map(([path, css]) => `${JSON.stringify(path)}: { text: () => ${JSON.stringify(css)} }`)
           .join(',')
         const output = new Rolldown.RolldownMagicString(code)
-        output.overwrite(
-          markerIndex,
-          markerIndex + styleMarker.length,
-          resources.size === 0 ? '' : `, meta: () => ({ stylesheets: {${styleExpr}} })`,
-        )
+        if (declIndex >= 0) {
+          output.overwrite(
+            declIndex,
+            declIndex + styleDeclMarker.length,
+            resources.size === 0 ? '' : `var __omkStyles = {${styleExpr}};`,
+          )
+        }
+        if (metaIndex >= 0) {
+          output.overwrite(
+            metaIndex,
+            metaIndex + styleMetaMarker.length,
+            resources.size === 0 ? '' : ', meta: () => ({ stylesheets: __omkStyles })',
+          )
+        }
         return output
       },
     },
@@ -178,7 +188,8 @@ function createBrowserNodeShimPlugin(): TsdownPlugin {
   }
 }
 
-const styleMarker = `/*__omkStyles_${randomBytes(12).toString('hex')}__*/`
+const styleDeclMarker = `/*__omkStylesDecl_${randomBytes(12).toString('hex')}__*/`
+const styleMetaMarker = `/*__omkStylesMeta_${randomBytes(12).toString('hex')}__*/`
 
 export default defineConfig([
   {
@@ -229,13 +240,17 @@ export default defineConfig([
       'import.meta.env.MODE': JSON.stringify(process.env.NODE_ENV ?? 'production'),
       'import.meta.env': JSON.stringify({ MODE: process.env.NODE_ENV ?? 'production' }),
     },
-    plugins: [createCanonicalPlatformExternalsPlugin(), createBrowserNodeShimPlugin(), ...createDshCssPlugins(styleMarker)],
+    plugins: [
+      createCanonicalPlatformExternalsPlugin(),
+      createBrowserNodeShimPlugin(),
+      ...createDshCssPlugins(styleDeclMarker, styleMetaMarker),
+    ],
     outputOptions: {
       codeSplitting: false,
       entryFileNames: 'client.js',
-      banner: () => `window.__ModuleLoader__.load({ id: ${JSON.stringify(PACKAGE_ID)}, factory: (require) => {`,
+      banner: () => `(() => { ${styleDeclMarker} window.__ModuleLoader__.load({ id: ${JSON.stringify(PACKAGE_ID)}, factory: (require) => {`,
       intro: 'var module = { exports: {} }; var exports = module.exports;',
-      footer: `return module.exports; }${styleMarker} });`,
+      footer: `return module.exports; }${styleMetaMarker} }); })();`,
     },
   },
 ])

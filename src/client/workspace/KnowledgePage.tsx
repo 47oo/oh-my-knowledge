@@ -56,6 +56,7 @@ export interface KnowledgePageInjected {
   readonly hooks: {
     readonly nav: ObservableSnapshot<KnowledgeNavigationState>
     readonly desktopState: ObservableSnapshot<KnowledgeDesktopState>
+    readonly colorScheme: ObservableSnapshot<'light' | 'dark'>
   }
   readonly desktop?: KnowledgeDesktopActions
 }
@@ -69,7 +70,7 @@ export function KnowledgePage({
   desktop,
   useNav,
   useDesktopState,
-  useTheme,
+  useColorScheme,
   renderSlot,
   t,
 }: PropsRuntime<'main'>
@@ -78,7 +79,7 @@ export function KnowledgePage({
   & PropsLocale<typeof NS>) {
   const navState = useNav(state => state)
   const desktopState = useDesktopState(state => state)
-  const colorScheme = useTheme(state => state.active.colorScheme)
+  const colorScheme = useColorScheme(state => state)
   const latestNavRef = useRef(navState)
   latestNavRef.current = navState
 

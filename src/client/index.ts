@@ -51,6 +51,22 @@ declare module '@deepseek-ai/dsh-client-ui-slots/client' {
 const PANEL_ID = KB_PANEL_ID as MainPanelId
 const KB_WRITE_TOOL_NAMES = ['kb_edit', 'kb_write', 'kb_create', 'kb_move', 'kb_delete'] as const
 
+/** Compiled stylesheet map injected into the enclosing bundle IIFE by tsdown.config.ts. */
+declare const __omkStyles: Record<string, { readonly text: () => string }> | undefined
+
+interface ThemeServiceLike {
+  getTheme?(): { readonly active?: { readonly colorScheme?: 'light' | 'dark' } }
+}
+
+function readColorScheme(theme: ThemeServiceLike | undefined): 'light' | 'dark' {
+  const fromService = theme?.getTheme?.()?.active?.colorScheme
+  if (fromService === 'dark' || fromService === 'light') return fromService
+  if (typeof document !== 'undefined' && document.body?.hasAttribute?.('data-ds-dark-theme')) {
+    return 'dark'
+  }
+  return 'light'
+}
+
 /** Browser services required by oh-my-knowledge client plugin. */
 export const inject = ['slots', 'locale', 'connection']
 
@@ -61,6 +77,34 @@ export const inject = ['slots', 'locale', 'connection']
  * @param ctx - Browser Cordis plugin context.
  */
 export function apply(ctx: ClientContext): void {
+  // DSH >=0.2.3 DocumentStyles installs meta().stylesheets with [data-path] before apply(ctx);
+  // on DSH <=0.2.2 hosts that ignore meta(), install and clean up our compiled styles here.
+  const legacyStyles = typeof __omkStyles !== 'undefined' ? __omkStyles : undefined
+  if (legacyStyles !== undefined && typeof document !== 'undefined' && typeof document.head?.appendChild === 'function') {
+    ctx.effect(() => {
+      const hasManagedStyles = typeof document.querySelector === 'function'
+        && document.querySelector(`style[data-plugin=${JSON.stringify(KB_PANEL_ID)}][data-path]`) !== null
+      if (hasManagedStyles) return () => {}
+      const created: HTMLStyleElement[] = []
+      for (const [stylePath, entry] of Object.entries(legacyStyles)) {
+        const tagId = `${KB_PANEL_ID}/${stylePath}`
+        if (typeof document.querySelector === 'function'
+          && document.querySelector(`style[data-plugin-css=${JSON.stringify(tagId)}]`) !== null) {
+          continue
+        }
+        const tag = document.createElement('style')
+        tag.setAttribute('data-plugin', KB_PANEL_ID)
+        tag.setAttribute('data-plugin-css', tagId)
+        tag.textContent = entry.text()
+        document.head.appendChild(tag)
+        created.push(tag)
+      }
+      return () => {
+        for (const tag of created) tag.remove?.()
+      }
+    }, 'oh-my-knowledge: legacy style fallback')
+  }
+
   ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'oh-my-knowledge: locales')
   const t = ctx.locale.bind(NS)
   const connection = ctx.get('connection') as ConnectionHandle
@@ -69,6 +113,8 @@ export function apply(ctx: ClientContext): void {
 
   const getLayout = (): ILayout | undefined => ctx.get('layout') as ILayout | undefined
   const getSessions = (): ISessions | undefined => ctx.get('sessions') as ISessions | undefined
+  const getTheme = (): ThemeServiceLike | undefined =>
+    ctx.get('theme' as never) as ThemeServiceLike | undefined
   const getUiWorkspace = (): UiWorkspaceDirectoryPickerLike | undefined =>
     ctx.get('uiWorkspace' as never) as UiWorkspaceDirectoryPickerLike | undefined
   const getFileActions = (): ClientFileActionsService | undefined =>
@@ -79,6 +125,7 @@ export function apply(ctx: ClientContext): void {
     canPickDirectory: hasDirectoryPicker(getUiWorkspace()),
     canSaveAs: canNativeSaveAs(getFileActions()),
   })
+  const colorSchemeStore = createSnapshotStore<'light' | 'dark'>(readColorScheme(getTheme()))
 
   const syncDesktopCapabilities = () => {
     const prev = desktopStateStore.getSnapshot()
@@ -86,6 +133,13 @@ export function apply(ctx: ClientContext): void {
     const canSaveAs = canNativeSaveAs(getFileActions())
     if (prev.canPickDirectory !== canPickDirectory || prev.canSaveAs !== canSaveAs) {
       desktopStateStore.set({ ...prev, canPickDirectory, canSaveAs })
+    }
+  }
+
+  const syncColorScheme = (next?: 'light' | 'dark') => {
+    const resolved = next ?? readColorScheme(getTheme())
+    if (colorSchemeStore.getSnapshot() !== resolved) {
+      colorSchemeStore.set(resolved)
     }
   }
 
@@ -97,16 +151,22 @@ export function apply(ctx: ClientContext): void {
         connectionGeneration: prev.connectionGeneration + 1,
       })
     })
+    ctx.on('theme/change' as never, ((snapshot?: { readonly active?: { readonly colorScheme?: 'light' | 'dark' } }) => {
+      const scheme = snapshot?.active?.colorScheme
+      syncColorScheme(scheme === 'dark' || scheme === 'light' ? scheme : undefined)
+    }) as never)
   }
 
-  // Track optional DSH services that may activate after this plugin mounts so UI buttons update reactively.
+  // Track optional DSH services that may activate after this plugin mounts so UI buttons and theme update reactively.
   if (typeof ctx.inject === 'function') {
-    for (const serviceName of ['uiWorkspace', 'fileActions'] as const) {
+    for (const serviceName of ['uiWorkspace', 'fileActions', 'theme'] as const) {
       ctx.inject([serviceName as never], (scope) => {
         scope.effect(() => {
           syncDesktopCapabilities()
+          syncColorScheme()
           return () => {
             syncDesktopCapabilities()
+            syncColorScheme()
           }
         }, `oh-my-knowledge: observe optional ${serviceName}`)
       })
@@ -164,6 +224,7 @@ export function apply(ctx: ClientContext): void {
     hooks: {
       nav: nav.store,
       desktopState: desktopStateStore,
+      colorScheme: colorSchemeStore,
     },
     desktop: {
       pickDirectory: () => pickLocalDirectory(getUiWorkspace()),

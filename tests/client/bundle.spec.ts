@@ -67,10 +67,33 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
     const code = readFileSync(bundlePath, 'utf8')
 
     let loaded: RegisteredClientModule | undefined
+    const appendedHeadNodes: Array<{
+      attrs: Record<string, string>
+      textContent: string
+      removed: boolean
+      setAttribute: (k: string, v: string) => void
+      remove: () => void
+    }> = []
     const mockDocument = {
-      createElement: () => ({ style: {}, setAttribute: () => {}, getElementsByTagName: () => [] }),
+      createElement: () => {
+        const node = {
+          style: {},
+          attrs: {} as Record<string, string>,
+          textContent: '',
+          removed: false,
+          setAttribute(k: string, v: string) { this.attrs[k] = v },
+          remove() { this.removed = true },
+          getElementsByTagName: () => [],
+        }
+        return node
+      },
       createElementNS: () => ({ style: {}, setAttribute: () => {} }),
-      head: { appendChild: () => {} },
+      querySelector: () => null,
+      head: {
+        appendChild: (node: (typeof appendedHeadNodes)[number]) => {
+          appendedHeadNodes.push(node)
+        },
+      },
       body: { appendChild: () => {}, hasAttribute: () => false },
       documentElement: { style: {}, dataset: {} },
     }
@@ -137,8 +160,8 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
           useLayoutEffect: () => {},
           useId: () => 'id-1',
           useMemo: (fn: () => unknown) => fn(),
-          useRef: () => ({ current: null }),
-          useState: () => [null, () => {}],
+          useRef: (init: unknown = null) => ({ current: init }),
+          useState: (init: unknown) => [typeof init === 'function' ? (init as () => unknown)() : init, () => {}],
         }
       }
       if (specifier === 'react-dom') return { createPortal: (node: unknown) => node }
@@ -187,7 +210,13 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
     expect(exportsObj.apply).toBeTypeOf('function')
 
     const registeredLocales: string[] = []
-    const registeredSlots: Array<{ name: string; id?: string; key?: string; inject?: () => unknown }> = []
+    const registeredSlots: Array<{
+      name: string
+      id?: string
+      key?: string
+      inject?: () => unknown
+      component?: (props: Record<string, unknown>) => unknown
+    }> = []
     const cleanups: Array<() => void> = []
 
     const connectionMock = {
@@ -201,6 +230,7 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
     }
 
     const connectionResetHandlers: Array<() => void> = []
+    const themeChangeHandlers: Array<(snapshot?: { active?: { colorScheme?: 'light' | 'dark' } }) => void> = []
     const injectedWatchers = new Map<string, () => void>()
     const optionalServices: Record<string, unknown> = {}
     const mockCtx = {
@@ -208,8 +238,11 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
         const dispose = fn()
         if (typeof dispose === 'function') cleanups.push(dispose)
       },
-      on(event: string, listener: () => void) {
-        if (event === 'connection/reset') connectionResetHandlers.push(listener)
+      on(event: string, listener: (...args: unknown[]) => void) {
+        if (event === 'connection/reset') connectionResetHandlers.push(listener as () => void)
+        if (event === 'theme/change') {
+          themeChangeHandlers.push(listener as (snapshot?: { active?: { colorScheme?: 'light' | 'dark' } }) => void)
+        }
         return () => {}
       },
       inject(deps: string[], fn: (scope: { effect(cb: () => (() => void) | void): void }) => void) {
@@ -242,8 +275,8 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
         inject(_slotName: string, fn: () => unknown) {
           fn()
         },
-        register(desc: { name: string; id?: string; key?: string }) {
-          registeredSlots.push(desc)
+        register(desc: { name: string; id?: string; key?: string; inject?: () => unknown }, component?: (props: Record<string, unknown>) => unknown) {
+          registeredSlots.push({ ...desc, component })
           return () => {}
         },
       },
@@ -251,6 +284,10 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
 
     exportsObj.apply!(mockCtx)
     expect(registeredLocales).toContain(KB_LOCALE_NS)
+    // Legacy DSH <=0.2.2 fallback injects <style data-plugin="oh-my-knowledge"> tags when DocumentStyles did not mount [data-path].
+    expect(appendedHeadNodes.length).toBeGreaterThan(0)
+    expect(appendedHeadNodes.every(node => node.attrs['data-plugin'] === KB_PANEL_ID && typeof node.attrs['data-plugin-css'] === 'string')).toBe(true)
+
     expect(registeredSlots).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'main', key: KB_PANEL_ID }),
@@ -268,30 +305,59 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
     )
     expect(cleanups.length).toBeGreaterThan(0)
     expect(connectionResetHandlers.length).toBe(1)
+    expect(themeChangeHandlers.length).toBe(1)
 
     const mainSlot = registeredSlots.find(slot => slot.name === 'main' && slot.key === KB_PANEL_ID)
     const injected = mainSlot?.inject?.() as {
-      hooks?: { desktopState?: { getSnapshot(): { connectionGeneration: number; canPickDirectory: boolean; canSaveAs: boolean } } }
+      api?: unknown
+      navActions?: unknown
+      desktop?: unknown
+      hooks?: {
+        nav?: { getSnapshot(): unknown }
+        desktopState?: { getSnapshot(): { connectionGeneration: number; canPickDirectory: boolean; canSaveAs: boolean } }
+        colorScheme?: { getSnapshot(): 'light' | 'dark' }
+      }
     }
     expect(injected?.hooks?.desktopState?.getSnapshot()).toEqual({
       connectionGeneration: 0,
       canPickDirectory: false,
       canSaveAs: false,
     })
+    expect(injected?.hooks?.colorScheme?.getSnapshot()).toBe('light')
 
-    // Simulate connection/reset and late activation of optional uiWorkspace/fileActions services
+    // Render KnowledgePage with DSH <=0.2.2 standard props (no global useTheme) to guard against blank-page crashes.
+    expect(mainSlot?.component).toBeTypeOf('function')
+    expect(() => mainSlot!.component!({
+      api: injected.api,
+      navActions: injected.navActions,
+      desktop: injected.desktop,
+      useNav: <T,>(sel: (s: unknown) => T) => sel(injected.hooks!.nav!.getSnapshot()),
+      useDesktopState: <T,>(sel: (s: unknown) => T) => sel(injected.hooks!.desktopState!.getSnapshot()),
+      useColorScheme: <T,>(sel: (s: unknown) => T) => sel(injected.hooks!.colorScheme!.getSnapshot()),
+      renderSlot: () => null,
+      t: (key: string) => key,
+    })).not.toThrow()
+
+    // Simulate connection/reset, theme/change, and late activation of optional uiWorkspace/fileActions/theme services
     connectionResetHandlers[0]!()
+    themeChangeHandlers[0]!({ active: { colorScheme: 'dark' } })
+    expect(injected?.hooks?.colorScheme?.getSnapshot()).toBe('dark')
+
     optionalServices.uiWorkspace = { pickDirectory: async () => '/tmp/kb' }
     optionalServices.fileActions = { canSaveAs: true, save: async () => ({ status: 'cancelled' }) }
+    optionalServices.theme = { getTheme: () => ({ active: { colorScheme: 'light' } }) }
     injectedWatchers.get('uiWorkspace')?.()
     injectedWatchers.get('fileActions')?.()
+    injectedWatchers.get('theme')?.()
 
     expect(injected?.hooks?.desktopState?.getSnapshot()).toEqual({
       connectionGeneration: 1,
       canPickDirectory: true,
       canSaveAs: true,
     })
+    expect(injected?.hooks?.colorScheme?.getSnapshot()).toBe('light')
 
     for (const dispose of cleanups) dispose()
+    expect(appendedHeadNodes.every(node => node.removed)).toBe(true)
   })
 })
