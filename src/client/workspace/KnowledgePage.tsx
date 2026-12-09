@@ -66,6 +66,15 @@ function folderExpansionKey(kbId: KnowledgeBaseId, folderPath: string): string {
   return `${kbId}:${folderPath}`
 }
 
+function kbIdOfExpansionKey(key: string): KnowledgeBaseId {
+  const colon = key.indexOf(':')
+  return (colon < 0 ? key : key.slice(0, colon)) as KnowledgeBaseId
+}
+
+function isAbortError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError'
+}
+
 /**
  * Knowledge Base workspace main panel (left multi-KB tree, center 3-mode Markdown editor / source preview, right AI slot).
  */
@@ -90,6 +99,7 @@ export function KnowledgePage({
 
   const [kbs, setKbs] = useState<readonly KnowledgeBaseSummary[]>([])
   const [treesByKb, setTreesByKb] = useState<Readonly<Record<string, readonly TreeNode[]>>>({})
+  const [treeErrorsByKb, setTreeErrorsByKb] = useState<Readonly<Record<string, string>>>({})
   const [loadingKbIds, setLoadingKbIds] = useState<ReadonlySet<KnowledgeBaseId>>(() => new Set())
   const [expandedKbs, setExpandedKbs] = useState<ReadonlySet<KnowledgeBaseId>>(() => new Set())
   const [expandedFolders, setExpandedFolders] = useState<ReadonlySet<string>>(() => new Set())
@@ -101,8 +111,23 @@ export function KnowledgePage({
   const expandedKbsRef = useRef(expandedKbs)
   expandedKbsRef.current = expandedKbs
   const treeReqSeqRef = useRef<Map<KnowledgeBaseId, number>>(new Map())
+  const kbListReqSeqRef = useRef(0)
+  const lifecycleAbortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    lifecycleAbortRef.current = controller
+    return () => {
+      controller.abort()
+      if (lifecycleAbortRef.current === controller) {
+        lifecycleAbortRef.current = null
+      }
+    }
+  }, [])
 
   const loadKbTree = useCallback(async (kbId: KnowledgeBaseId) => {
+    const signal = lifecycleAbortRef.current?.signal
+    if (signal?.aborted) return
     const seq = (treeReqSeqRef.current.get(kbId) ?? 0) + 1
     treeReqSeqRef.current.set(kbId, seq)
     setLoadingKbIds((prev) => {
@@ -111,16 +136,26 @@ export function KnowledgePage({
       next.add(kbId)
       return next
     })
+    setTreeErrorsByKb((prev) => {
+      if (!(kbId in prev)) return prev
+      const next = { ...prev }
+      delete next[kbId]
+      return next
+    })
     try {
-      const nextTree = await api.getTree(kbId)
-      if (treeReqSeqRef.current.get(kbId) !== seq) return
+      const nextTree = await api.getTree(kbId, signal)
+      if (signal?.aborted || treeReqSeqRef.current.get(kbId) !== seq) return
       setTreesByKb(prev => ({ ...prev, [kbId]: nextTree }))
     } catch (error: unknown) {
-      if (treeReqSeqRef.current.get(kbId) !== seq) return
-      setTreesByKb(prev => ({ ...prev, [kbId]: [] }))
-      setErrorMessage(error instanceof Error ? error.message : String(error))
+      if (signal?.aborted || isAbortError(error) || treeReqSeqRef.current.get(kbId) !== seq) return
+      const msg = error instanceof Error ? error.message : String(error)
+      // Retain any previously loaded tree rather than collapsing failure into an empty-folder state.
+      setTreeErrorsByKb(prev => ({ ...prev, [kbId]: msg }))
+      if (treesByKbRef.current[kbId] !== undefined) {
+        setErrorMessage(msg)
+      }
     } finally {
-      if (treeReqSeqRef.current.get(kbId) === seq) {
+      if (!signal?.aborted && treeReqSeqRef.current.get(kbId) === seq) {
         setLoadingKbIds((prev) => {
           if (!prev.has(kbId)) return prev
           const next = new Set(prev)
@@ -184,10 +219,39 @@ export function KnowledgePage({
   }, [navActions])
 
   const refreshKbs = useCallback(async (selectId?: KnowledgeBaseId) => {
+    const signal = lifecycleAbortRef.current?.signal
+    if (signal?.aborted) return
+    if (selectId !== undefined) {
+      // Apply requested KB selection immediately so concurrent SSE refreshes preserve it.
+      navActions.selectKb(selectId)
+    }
+    const seq = kbListReqSeqRef.current + 1
+    kbListReqSeqRef.current = seq
     try {
-      const list = await api.listKnowledgeBases()
+      const list = await api.listKnowledgeBases(signal)
+      if (signal?.aborted || kbListReqSeqRef.current !== seq) return
       setKbs(list)
       const validIds = new Set(list.map(item => item.id))
+
+      for (const existingId of treeReqSeqRef.current.keys()) {
+        if (!validIds.has(existingId)) {
+          treeReqSeqRef.current.delete(existingId)
+        }
+      }
+
+      const snap = latestNavRef.current
+      const staleNavKbIds = new Set<KnowledgeBaseId>()
+      if (snap.activeTarget !== null && !validIds.has(snap.activeTarget.kbId)) {
+        staleNavKbIds.add(snap.activeTarget.kbId)
+      }
+      for (const item of snap.history) {
+        if (!validIds.has(item.kbId)) {
+          staleNavKbIds.add(item.kbId)
+        }
+      }
+      for (const staleId of staleNavKbIds) {
+        navActions.clearRemovedKb(staleId)
+      }
 
       setExpandedKbs((prev) => {
         let changed = false
@@ -199,11 +263,31 @@ export function KnowledgePage({
         return changed ? next : prev
       })
 
+      setExpandedFolders((prev) => {
+        let changed = false
+        const next = new Set<string>()
+        for (const key of prev) {
+          if (validIds.has(kbIdOfExpansionKey(key))) next.add(key)
+          else changed = true
+        }
+        return changed ? next : prev
+      })
+
       setTreesByKb((prev) => {
         let changed = false
         const next: Record<string, readonly TreeNode[]> = {}
         for (const [id, nodes] of Object.entries(prev)) {
           if (validIds.has(id as KnowledgeBaseId)) next[id] = nodes
+          else changed = true
+        }
+        return changed ? next : prev
+      })
+
+      setTreeErrorsByKb((prev) => {
+        let changed = false
+        const next: Record<string, string> = {}
+        for (const [id, err] of Object.entries(prev)) {
+          if (validIds.has(id as KnowledgeBaseId)) next[id] = err
           else changed = true
         }
         return changed ? next : prev
@@ -226,6 +310,7 @@ export function KnowledgePage({
         }
       }
     } catch (error: unknown) {
+      if (signal?.aborted || isAbortError(error) || kbListReqSeqRef.current !== seq) return
       setErrorMessage(error instanceof Error ? error.message : String(error))
     }
   }, [api, loadKbTree, navActions])
@@ -252,6 +337,9 @@ export function KnowledgePage({
     return api.subscribeEvents((event) => {
       const snap = latestNavRef.current
       if (event.type === 'kb/changed') {
+        if (event.reason === 'removed') {
+          navActions.clearRemovedKb(event.kbId)
+        }
         void refreshKbs()
       } else if (event.type === 'tree/changed') {
         if (expandedKbsRef.current.has(event.kbId) || treesByKbRef.current[event.kbId] !== undefined) {
@@ -267,7 +355,7 @@ export function KnowledgePage({
         setDocExternalSignal(n => n + 1)
       }
     })
-  }, [api, loadKbTree, refreshKbs, desktopState.connectionGeneration])
+  }, [api, loadKbTree, navActions, refreshKbs, desktopState.connectionGeneration])
 
   const handleOpenFile = useCallback((kbId: KnowledgeBaseId, path: DocPath, fileKind: KnowledgeFileKind) => {
     navActions.openTarget({ kbId, path, fileKind })
@@ -302,6 +390,7 @@ export function KnowledgePage({
             activeTargetKbId={activeTarget?.kbId ?? null}
             activePath={activeTarget?.path ?? null}
             treesByKb={treesByKb}
+            treeErrorsByKb={treeErrorsByKb}
             loadingKbIds={loadingKbIds}
             expandedKbs={expandedKbs}
             expandedFolders={expandedFolders}

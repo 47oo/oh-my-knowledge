@@ -5,7 +5,11 @@ import { basename, dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { resolveKnowledgeConfig } from '../../src/host/config.ts'
 import { createFileRegistryStore, KnowledgeBaseRegistry } from '../../src/host/registry.ts'
-import { formatKnowledgeBaseTags, parseKnowledgeBaseTags } from '../../src/shared/tags.ts'
+import {
+  formatKnowledgeBaseTags,
+  normalizeManagedFolderName,
+  parseKnowledgeBaseTags,
+} from '../../src/shared/tags.ts'
 
 describe('KnowledgeBaseRegistry (M1)', () => {
   let baseDir: string
@@ -73,9 +77,17 @@ describe('KnowledgeBaseRegistry (M1)', () => {
   it('defaults KB name to directory name, preserves CJK/spaces, normalizes tags, and loads legacy registries', async () => {
     expect(parseKnowledgeBaseTags(' #产品, 工作；Product、产品  ')).toEqual(['产品', '工作', 'Product'])
     expect(formatKnowledgeBaseTags(['产品', '工作'])).toBe('产品, 工作')
+    expect(normalizeManagedFolderName('   ')).toBeNull()
+    expect(normalizeManagedFolderName('///')).toBeNull()
+    expect(normalizeManagedFolderName('...')).toBeNull()
+    expect(normalizeManagedFolderName('CON')).toBe('CON-kb')
 
     const config = resolveKnowledgeConfig({ defaultRoot: managedRoot })
     const registry = new KnowledgeBaseRegistry(config, createFileRegistryStore(registryFile))
+
+    // Rejects empty or illegal-only folder names instead of silently falling back to "knowledge-base"
+    await expect(registry.createManaged({ name: '///' })).rejects.toMatchObject({ code: 'kb/bad-request' })
+    await expect(registry.createManaged({ name: '...' })).rejects.toMatchObject({ code: 'kb/bad-request' })
 
     // Managed KB preserves Chinese folder name and appends -1 on collision while keeping name synced to folder
     const first = await registry.createManaged({ name: '产品 文档', tags: '产品, 2026，工作' })

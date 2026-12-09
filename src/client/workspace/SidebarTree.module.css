@@ -91,6 +91,11 @@
   color: var(--dsw-alias-label-primary);
 }
 
+.row:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: -2px;
+}
+
 .kbRow {
   height: 30px;
   font-weight: 500;
@@ -191,6 +196,46 @@
   text-overflow: ellipsis;
 }
 
+.kbErrorRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px 6px 28px;
+  font-size: 12px;
+  color: var(--dsw-alias-state-error-primary);
+  line-height: 1.4;
+}
+
+.kbErrorText {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.retryBtn {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 0.5px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.retryBtn:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 1px;
+}
+
+@media (hover: hover) {
+  .retryBtn:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
 .rowLabel {
   flex: 1;
   min-width: 0;
@@ -215,18 +260,30 @@
     display: flex;
   }
 
-  .kbRow:hover .kbTags {
+  .kbRow:hover .kbTags,
+  .kbRow:focus-within .kbTags {
     display: none;
   }
-}
-
-.kbRow:focus-within .kbTags {
-  display: none;
 }
 
 @media (hover: none) {
   .rowActions {
     display: flex;
+  }
+
+  .kbRow {
+    height: auto;
+    min-height: 30px;
+    flex-wrap: wrap;
+    padding-block: 4px;
+    row-gap: 3px;
+  }
+
+  .kbTags {
+    order: 2;
+    flex-basis: 100%;
+    max-width: 100%;
+    padding-inline-start: 28px;
   }
 }
 

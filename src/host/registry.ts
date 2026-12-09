@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { lstat, mkdir, readFile, realpath, rm, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
-import { parseKnowledgeBaseTags } from '../shared/tags.ts'
+import { normalizeManagedFolderName, parseKnowledgeBaseTags } from '../shared/tags.ts'
 import type { KnowledgeBaseId, KnowledgeBaseRecord, KnowledgeBaseSummary } from '../shared/types.ts'
 import type { ResolvedKnowledgeConfig } from './config.ts'
 import { KbError } from './errors.ts'
@@ -19,21 +19,6 @@ const recordSchema = z.object({
   createdAt: z.number(),
   updatedAt: z.number(),
 })
-
-const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
-
-function sanitizeManagedFolderName(raw: string, fallback = 'knowledge-base'): string {
-  const cleaned = raw
-    .trim()
-    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '-')
-    .replace(/\s+/g, ' ')
-    .replace(/^[.\s-]+|[.\s-]+$/g, '')
-    .slice(0, 80)
-    .trim()
-  if (cleaned === '') return fallback
-  if (WINDOWS_RESERVED_NAME_RE.test(cleaned)) return `${cleaned}-kb`
-  return cleaned
-}
 
 const registryFileSchema = z.object({
   version: z.literal(1),
@@ -190,9 +175,12 @@ export class KnowledgeBaseRegistry {
   }): Promise<KnowledgeBaseRecord> {
     return this.enqueue(async () => {
       await this.ensureLoaded()
+      const baseFolder = normalizeManagedFolderName(input.name)
+      if (baseFolder === null) {
+        throw new KbError('kb/bad-request', `Invalid knowledge base folder name: "${input.name}"`, { name: input.name })
+      }
       const assetsDir = normalizeAssetsDir(input.assetsDir, this.config.defaultAssetsDir)
       await mkdir(this.config.defaultRoot, { recursive: true })
-      const baseFolder = sanitizeManagedFolderName(input.name, 'knowledge-base')
       let targetDir = join(this.config.defaultRoot, baseFolder)
       let suffix = 1
       while (true) {

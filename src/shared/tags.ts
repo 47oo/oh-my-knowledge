@@ -39,3 +39,26 @@ export function parseKnowledgeBaseTags(input: string | readonly string[] | undef
 export function formatKnowledgeBaseTags(tags: readonly string[]): string {
   return tags.join(', ')
 }
+
+const WINDOWS_RESERVED_FOLDER_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
+
+/**
+ * Sanitize and validate a user-entered folder name for a new managed knowledge base.
+ * Preserves CJK characters and single spaces while stripping path separators and control characters.
+ * Returns `null` when the input contains no valid directory characters so callers fail explicitly.
+ * @param raw - user-provided folder name.
+ * @returns sanitized non-empty folder name, or `null` when invalid.
+ */
+export function normalizeManagedFolderName(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (trimmed === '') return null
+  const cleaned = trimmed
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s-]+|[.\s-]+$/g, '')
+    .slice(0, 80)
+    .trim()
+  if (cleaned === '') return null
+  if (WINDOWS_RESERVED_FOLDER_RE.test(cleaned)) return `${cleaned}-kb`
+  return cleaned
+}

@@ -1,7 +1,7 @@
-import { useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent } from 'react'
+import { useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent, type KeyboardEvent } from 'react'
 import { Button, FileTypeIcon, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
-import { formatKnowledgeBaseTags, parseKnowledgeBaseTags } from '../../shared/tags.ts'
+import { formatKnowledgeBaseTags, normalizeManagedFolderName, parseKnowledgeBaseTags } from '../../shared/tags.ts'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, KnowledgeFileKind, TreeNode } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
 import { basenameOfLocalPath, extractDroppedLocalFolder } from '../desktop.ts'
@@ -16,6 +16,7 @@ export interface SidebarTreeProps {
   readonly activeTargetKbId: KnowledgeBaseId | null
   readonly activePath: DocPath | null
   readonly treesByKb: Readonly<Record<string, readonly TreeNode[]>>
+  readonly treeErrorsByKb: Readonly<Record<string, string>>
   readonly loadingKbIds: ReadonlySet<KnowledgeBaseId>
   readonly expandedKbs: ReadonlySet<KnowledgeBaseId>
   readonly expandedFolders: ReadonlySet<string>
@@ -56,9 +57,27 @@ function buildKbTooltip(kb: KnowledgeBaseSummary): string {
   return lines.join('\n')
 }
 
+function handleExpandableRowKeyDown(
+  event: KeyboardEvent<HTMLDivElement>,
+  isOpen: boolean,
+  onToggle: () => void,
+): void {
+  if (event.target !== event.currentTarget) return
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault()
+    onToggle()
+  } else if (event.key === 'ArrowRight' && !isOpen) {
+    event.preventDefault()
+    onToggle()
+  } else if (event.key === 'ArrowLeft' && isOpen) {
+    event.preventDefault()
+    onToggle()
+  }
+}
+
 /**
  * Left pane displaying all registered knowledge bases as top-level collapsible folders with inline tags,
- * per-KB actions, on-demand tree expansion, and folder/file drag-and-drop.
+ * per-KB actions, keyboard/ARIA tree navigation, on-demand tree expansion, and folder/file drag-and-drop.
  */
 export function SidebarTree({
   api,
@@ -67,6 +86,7 @@ export function SidebarTree({
   activeTargetKbId,
   activePath,
   treesByKb,
+  treeErrorsByKb,
   loadingKbIds,
   expandedKbs,
   expandedFolders,
@@ -134,6 +154,7 @@ export function SidebarTree({
       const picked = await onPickDirectory()
       if (picked === null || picked.trim() === '') return
       setPathInput(picked)
+      setModalError(null)
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error)
       setModalError(msg)
@@ -205,6 +226,19 @@ export function SidebarTree({
   const handleSubmitModal = async () => {
     if (modal === null || submitting) return
     setModalError(null)
+
+    if (modal.kind === 'create-kb') {
+      if (normalizeManagedFolderName(nameInput) === null) {
+        setModalError(t('kbErrorNameRequired'))
+        return
+      }
+    } else if (modal.kind === 'mount-kb') {
+      if (pathInput.trim() === '') {
+        setModalError(t('kbErrorPathRequired'))
+        return
+      }
+    }
+
     setSubmitting(true)
     try {
       if (modal.kind === 'create-kb') {
@@ -279,6 +313,36 @@ export function SidebarTree({
     }
   }
 
+  const renderKbMetadataFields = (autofocusTags: boolean) => (
+    <>
+      <label className={css.field}>
+        <span>{t('kbTagsLabel')}</span>
+        <Input
+          {...(autofocusTags ? { 'data-modal-autofocus': '' } : {})}
+          value={tagsInput}
+          onChange={e => setTagsInput(e.target.value)}
+          placeholder={t('kbTagsPlaceholder')}
+        />
+        <span className={css.fieldHint}>{t('kbTagsHint')}</span>
+        {parsedTagsPreview.length > 0 && (
+          <div className={css.tagPreviewRow}>
+            {parsedTagsPreview.map(tag => (
+              <span key={tag} className={css.kbTag}>{tag}</span>
+            ))}
+          </div>
+        )}
+      </label>
+      <label className={css.field}>
+        <span>{t('kbDescLabel')}</span>
+        <Input
+          value={descInput}
+          onChange={e => setDescInput(e.target.value)}
+          placeholder={t('kbDescPlaceholder')}
+        />
+      </label>
+    </>
+  )
+
   const renderNodes = (kbId: KnowledgeBaseId, nodes: readonly TreeNode[], depth: number) =>
     nodes.map((node) => {
       if (node.kind === 'folder') {
@@ -287,8 +351,12 @@ export function SidebarTree({
           <div key={node.path}>
             <div
               className={css.row}
+              role="treeitem"
+              tabIndex={0}
+              aria-expanded={isOpen}
               style={{ '--omk-depth-indent': `${8 + depth * 14}px` } as CSSProperties}
               onClick={() => onToggleFolder(kbId, node.path)}
+              onKeyDown={e => handleExpandableRowKeyDown(e, isOpen, () => onToggleFolder(kbId, node.path))}
             >
               <span className={css.chevron}>{isOpen ? '▾' : '▸'}</span>
               <FileTypeIcon kind="folder" size={16} />
@@ -332,7 +400,11 @@ export function SidebarTree({
                 </button>
               </span>
             </div>
-            {isOpen && renderNodes(kbId, node.children, depth + 1)}
+            {isOpen && (
+              <div role="group">
+                {renderNodes(kbId, node.children, depth + 1)}
+              </div>
+            )}
           </div>
         )
       }
@@ -342,8 +414,18 @@ export function SidebarTree({
         <div
           key={node.path}
           className={`${css.row} ${isActive ? css.rowActive : ''}`}
+          role="treeitem"
+          tabIndex={0}
+          aria-selected={isActive}
           style={{ '--omk-depth-indent': `${20 + depth * 14}px` } as CSSProperties}
           onClick={() => onOpenFile(kbId, node.path, node.fileKind)}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              onOpenFile(kbId, node.path, node.fileKind)
+            }
+          }}
         >
           <FileTypeIcon path={node.name} size={16} />
           <span className={css.rowLabel} title={node.path}>{node.name}</span>
@@ -414,6 +496,7 @@ export function SidebarTree({
             const isOpen = expandedKbs.has(kb.id)
             const isActiveKb = activeKbId === kb.id
             const kbTree = treesByKb[kb.id]
+            const kbTreeError = treeErrorsByKb[kb.id]
             const isLoading = loadingKbIds.has(kb.id)
             const visibleTags = kb.tags.slice(0, MAX_INLINE_KB_TAGS)
             const extraTagCount = kb.tags.length - visibleTags.length
@@ -421,8 +504,6 @@ export function SidebarTree({
               <div
                 key={kb.id}
                 className={`${css.kbSection} ${dragOverKbId === kb.id ? css.kbDropTarget : ''}`}
-                role="treeitem"
-                aria-expanded={isOpen}
                 onDragOver={(e) => {
                   e.preventDefault()
                   e.stopPropagation()
@@ -438,9 +519,14 @@ export function SidebarTree({
               >
                 <div
                   className={`${css.row} ${css.kbRow} ${isActiveKb ? css.kbRowActive : ''} ${!kb.available ? css.kbRowUnavailable : ''}`}
+                  role="treeitem"
+                  tabIndex={0}
+                  aria-expanded={isOpen}
+                  aria-selected={isActiveKb}
                   style={{ '--omk-depth-indent': '6px' } as CSSProperties}
                   title={buildKbTooltip(kb)}
                   onClick={() => onToggleKb(kb.id)}
+                  onKeyDown={e => handleExpandableRowKeyDown(e, isOpen, () => onToggleKb(kb.id))}
                 >
                   <span className={css.chevron}>{isOpen ? '▾' : '▸'}</span>
                   <KnowledgeGlyph size={15} />
@@ -515,6 +601,17 @@ export function SidebarTree({
                       <div className={css.kbNotice}>{t('kbUnavailable')}: {kb.rootPath}</div>
                     ) : isLoading && kbTree === undefined ? (
                       <div className={css.kbNotice}>{t('treeLoading')}</div>
+                    ) : kbTree === undefined && kbTreeError !== undefined ? (
+                      <div className={css.kbErrorRow} role="alert">
+                        <span className={css.kbErrorText}>{t('treeLoadError', { message: kbTreeError })}</span>
+                        <button
+                          type="button"
+                          className={css.retryBtn}
+                          onClick={() => void onRefreshKbTree(kb.id)}
+                        >
+                          {t('retry')}
+                        </button>
+                      </div>
                     ) : (kbTree ?? []).length === 0 ? (
                       <div className={css.kbNotice}>{t('emptyTree')}</div>
                     ) : (
@@ -558,34 +655,14 @@ export function SidebarTree({
                   <Input
                     data-modal-autofocus=""
                     value={nameInput}
-                    onChange={e => setNameInput(e.target.value)}
+                    onChange={(e) => {
+                      setNameInput(e.target.value)
+                      setModalError(null)
+                    }}
                     placeholder={t('kbNamePlaceholder')}
                   />
                 </label>
-                <label className={css.field}>
-                  <span>{t('kbTagsLabel')}</span>
-                  <Input
-                    value={tagsInput}
-                    onChange={e => setTagsInput(e.target.value)}
-                    placeholder={t('kbTagsPlaceholder')}
-                  />
-                  <span className={css.fieldHint}>{t('kbTagsHint')}</span>
-                  {parsedTagsPreview.length > 0 && (
-                    <div className={css.tagPreviewRow}>
-                      {parsedTagsPreview.map(tag => (
-                        <span key={tag} className={css.kbTag}>{tag}</span>
-                      ))}
-                    </div>
-                  )}
-                </label>
-                <label className={css.field}>
-                  <span>{t('kbDescLabel')}</span>
-                  <Input
-                    value={descInput}
-                    onChange={e => setDescInput(e.target.value)}
-                    placeholder={t('kbDescPlaceholder')}
-                  />
-                </label>
+                {renderKbMetadataFields(false)}
               </>
             )}
 
@@ -597,7 +674,10 @@ export function SidebarTree({
                     <Input
                       data-modal-autofocus=""
                       value={pathInput}
-                      onChange={e => setPathInput(e.target.value)}
+                      onChange={(e) => {
+                        setPathInput(e.target.value)
+                        setModalError(null)
+                      }}
                       placeholder={t('kbPathPlaceholder')}
                     />
                     {canPickDirectory && onPickDirectory !== undefined && (
@@ -612,30 +692,7 @@ export function SidebarTree({
                     </span>
                   )}
                 </label>
-                <label className={css.field}>
-                  <span>{t('kbTagsLabel')}</span>
-                  <Input
-                    value={tagsInput}
-                    onChange={e => setTagsInput(e.target.value)}
-                    placeholder={t('kbTagsPlaceholder')}
-                  />
-                  <span className={css.fieldHint}>{t('kbTagsHint')}</span>
-                  {parsedTagsPreview.length > 0 && (
-                    <div className={css.tagPreviewRow}>
-                      {parsedTagsPreview.map(tag => (
-                        <span key={tag} className={css.kbTag}>{tag}</span>
-                      ))}
-                    </div>
-                  )}
-                </label>
-                <label className={css.field}>
-                  <span>{t('kbDescLabel')}</span>
-                  <Input
-                    value={descInput}
-                    onChange={e => setDescInput(e.target.value)}
-                    placeholder={t('kbDescPlaceholder')}
-                  />
-                </label>
+                {renderKbMetadataFields(false)}
               </>
             )}
 
@@ -645,31 +702,7 @@ export function SidebarTree({
                   <span className={css.editKbName}>{modal.kb.name}</span>
                   <span className={css.editKbPath}>{modal.kb.rootPath}</span>
                 </div>
-                <label className={css.field}>
-                  <span>{t('kbTagsLabel')}</span>
-                  <Input
-                    data-modal-autofocus=""
-                    value={tagsInput}
-                    onChange={e => setTagsInput(e.target.value)}
-                    placeholder={t('kbTagsPlaceholder')}
-                  />
-                  <span className={css.fieldHint}>{t('kbTagsHint')}</span>
-                  {parsedTagsPreview.length > 0 && (
-                    <div className={css.tagPreviewRow}>
-                      {parsedTagsPreview.map(tag => (
-                        <span key={tag} className={css.kbTag}>{tag}</span>
-                      ))}
-                    </div>
-                  )}
-                </label>
-                <label className={css.field}>
-                  <span>{t('kbDescLabel')}</span>
-                  <Input
-                    value={descInput}
-                    onChange={e => setDescInput(e.target.value)}
-                    placeholder={t('kbDescPlaceholder')}
-                  />
-                </label>
+                {renderKbMetadataFields(true)}
               </>
             )}
 
