@@ -28,6 +28,7 @@ export interface KnowledgeNavActions {
   readonly setSelection: (selection: ActiveEditorSelection | null) => void
   readonly requestAiPrompt: (prompt: string) => void
   readonly clearDeletedPath: (kbId: KnowledgeBaseId, path: DocPath) => void
+  readonly clearRemovedKb: (kbId: KnowledgeBaseId) => void
   readonly renamePath: (kbId: KnowledgeBaseId, fromPath: DocPath, toPath: DocPath) => void
 }
 
@@ -61,8 +62,12 @@ export interface KnowledgePageInjected {
   readonly desktop?: KnowledgeDesktopActions
 }
 
+function folderExpansionKey(kbId: KnowledgeBaseId, folderPath: string): string {
+  return `${kbId}:${folderPath}`
+}
+
 /**
- * Knowledge Base workspace main panel (left KB/tree, center 3-mode Markdown editor / source preview, right AI slot).
+ * Knowledge Base workspace main panel (left multi-KB tree, center 3-mode Markdown editor / source preview, right AI slot).
  */
 export function KnowledgePage({
   api,
@@ -84,14 +89,126 @@ export function KnowledgePage({
   latestNavRef.current = navState
 
   const [kbs, setKbs] = useState<readonly KnowledgeBaseSummary[]>([])
-  const [tree, setTree] = useState<readonly TreeNode[]>([])
+  const [treesByKb, setTreesByKb] = useState<Readonly<Record<string, readonly TreeNode[]>>>({})
+  const [loadingKbIds, setLoadingKbIds] = useState<ReadonlySet<KnowledgeBaseId>>(() => new Set())
+  const [expandedKbs, setExpandedKbs] = useState<ReadonlySet<KnowledgeBaseId>>(() => new Set())
+  const [expandedFolders, setExpandedFolders] = useState<ReadonlySet<string>>(() => new Set())
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [docExternalSignal, setDocExternalSignal] = useState(0)
+
+  const treesByKbRef = useRef(treesByKb)
+  treesByKbRef.current = treesByKb
+  const expandedKbsRef = useRef(expandedKbs)
+  expandedKbsRef.current = expandedKbs
+  const treeReqSeqRef = useRef<Map<KnowledgeBaseId, number>>(new Map())
+
+  const loadKbTree = useCallback(async (kbId: KnowledgeBaseId) => {
+    const seq = (treeReqSeqRef.current.get(kbId) ?? 0) + 1
+    treeReqSeqRef.current.set(kbId, seq)
+    setLoadingKbIds((prev) => {
+      if (prev.has(kbId)) return prev
+      const next = new Set(prev)
+      next.add(kbId)
+      return next
+    })
+    try {
+      const nextTree = await api.getTree(kbId)
+      if (treeReqSeqRef.current.get(kbId) !== seq) return
+      setTreesByKb(prev => ({ ...prev, [kbId]: nextTree }))
+    } catch (error: unknown) {
+      if (treeReqSeqRef.current.get(kbId) !== seq) return
+      setTreesByKb(prev => ({ ...prev, [kbId]: [] }))
+      setErrorMessage(error instanceof Error ? error.message : String(error))
+    } finally {
+      if (treeReqSeqRef.current.get(kbId) === seq) {
+        setLoadingKbIds((prev) => {
+          if (!prev.has(kbId)) return prev
+          const next = new Set(prev)
+          next.delete(kbId)
+          return next
+        })
+      }
+    }
+  }, [api])
+
+  const expandKbPath = useCallback((kbId: KnowledgeBaseId, targetPath?: string, includeLeaf = false) => {
+    setExpandedKbs((prev) => {
+      if (prev.has(kbId)) return prev
+      const next = new Set(prev)
+      next.add(kbId)
+      return next
+    })
+    if (targetPath !== undefined && targetPath !== '') {
+      const parts = targetPath.split('/').filter(Boolean)
+      const limit = includeLeaf ? parts.length : Math.max(0, parts.length - 1)
+      if (limit > 0) {
+        setExpandedFolders((prev) => {
+          const next = new Set(prev)
+          let current = ''
+          for (let i = 0; i < limit; i += 1) {
+            current = current === '' ? parts[i]! : `${current}/${parts[i]!}`
+            next.add(folderExpansionKey(kbId, current))
+          }
+          return next
+        })
+      }
+    }
+    if (treesByKbRef.current[kbId] === undefined) {
+      void loadKbTree(kbId)
+    }
+  }, [loadKbTree])
+
+  const toggleKbExpanded = useCallback((kbId: KnowledgeBaseId) => {
+    navActions.selectKb(kbId)
+    const willExpand = !expandedKbsRef.current.has(kbId)
+    setExpandedKbs((prev) => {
+      const next = new Set(prev)
+      if (next.has(kbId)) next.delete(kbId)
+      else next.add(kbId)
+      return next
+    })
+    if (willExpand && treesByKbRef.current[kbId] === undefined) {
+      void loadKbTree(kbId)
+    }
+  }, [loadKbTree, navActions])
+
+  const toggleFolderExpanded = useCallback((kbId: KnowledgeBaseId, folderPath: DocPath) => {
+    navActions.selectKb(kbId)
+    const key = folderExpansionKey(kbId, folderPath)
+    setExpandedFolders((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }, [navActions])
 
   const refreshKbs = useCallback(async (selectId?: KnowledgeBaseId) => {
     try {
       const list = await api.listKnowledgeBases()
       setKbs(list)
+      const validIds = new Set(list.map(item => item.id))
+
+      setExpandedKbs((prev) => {
+        let changed = false
+        const next = new Set<KnowledgeBaseId>()
+        for (const id of prev) {
+          if (validIds.has(id)) next.add(id)
+          else changed = true
+        }
+        return changed ? next : prev
+      })
+
+      setTreesByKb((prev) => {
+        let changed = false
+        const next: Record<string, readonly TreeNode[]> = {}
+        for (const [id, nodes] of Object.entries(prev)) {
+          if (validIds.has(id as KnowledgeBaseId)) next[id] = nodes
+          else changed = true
+        }
+        return changed ? next : prev
+      })
+
       const currentId = selectId ?? latestNavRef.current.activeKbId
       const valid = list.find(item => item.id === currentId)
       if (valid !== undefined) {
@@ -101,49 +218,45 @@ export function KnowledgePage({
       } else {
         navActions.selectKb(null)
       }
-    } catch (error: unknown) {
-      setErrorMessage(error instanceof Error ? error.message : String(error))
-    }
-  }, [api, navActions])
 
-  const refreshTree = useCallback(async () => {
-    const kbId = latestNavRef.current.activeKbId
-    if (kbId === null) {
-      setTree([])
-      return
-    }
-    try {
-      const next = await api.getTree(kbId)
-      setTree(next)
+      // Keep already-expanded available KBs synchronized when KB metadata or connection state refreshes.
+      for (const item of list) {
+        if (item.available && expandedKbsRef.current.has(item.id)) {
+          void loadKbTree(item.id)
+        }
+      }
     } catch (error: unknown) {
-      setTree([])
       setErrorMessage(error instanceof Error ? error.message : String(error))
     }
-  }, [api])
+  }, [api, loadKbTree, navActions])
 
   useEffect(() => {
     void refreshKbs()
   }, [refreshKbs])
 
+  // Auto-expand the containing KB and parent folders whenever a file is opened (including via search or kb:// links).
   useEffect(() => {
-    void refreshTree()
-  }, [navState.activeKbId, refreshTree])
+    const target = navState.activeTarget
+    if (target === null) return
+    expandKbPath(target.kbId, target.path, false)
+  }, [navState.activeTarget, expandKbPath])
 
-  // Re-sync KB list and active tree when DSH establishes a new Host connection generation
+  // Re-sync KB list and expanded trees when DSH establishes a new Host connection generation
   // (e.g. Desktop wake from sleep or Host restart).
   useEffect(() => {
     if (desktopState.connectionGeneration === 0) return
     void refreshKbs()
-    void refreshTree()
-  }, [desktopState.connectionGeneration, refreshKbs, refreshTree])
+  }, [desktopState.connectionGeneration, refreshKbs])
 
   useEffect(() => {
     return api.subscribeEvents((event) => {
       const snap = latestNavRef.current
       if (event.type === 'kb/changed') {
         void refreshKbs()
-      } else if (event.type === 'tree/changed' && event.kbId === snap.activeKbId) {
-        void refreshTree()
+      } else if (event.type === 'tree/changed') {
+        if (expandedKbsRef.current.has(event.kbId) || treesByKbRef.current[event.kbId] !== undefined) {
+          void loadKbTree(event.kbId)
+        }
       } else if (
         event.type === 'doc/changed'
         && event.origin !== 'self'
@@ -154,16 +267,15 @@ export function KnowledgePage({
         setDocExternalSignal(n => n + 1)
       }
     })
-  }, [api, refreshKbs, refreshTree, desktopState.connectionGeneration])
+  }, [api, loadKbTree, refreshKbs, desktopState.connectionGeneration])
 
-  const handleOpenFile = useCallback((path: DocPath, fileKind: KnowledgeFileKind) => {
-    const kbId = latestNavRef.current.activeKbId
-    if (kbId === null) return
+  const handleOpenFile = useCallback((kbId: KnowledgeBaseId, path: DocPath, fileKind: KnowledgeFileKind) => {
     navActions.openTarget({ kbId, path, fileKind })
   }, [navActions])
 
   const activeKb = kbs.find(item => item.id === navState.activeKbId) ?? null
   const activeTarget = navState.activeTarget
+  const targetKb = activeTarget !== null ? (kbs.find(item => item.id === activeTarget.kbId) ?? null) : null
   const canGoBack = navState.historyIndex > 0
   const canGoForward = navState.historyIndex >= 0 && navState.historyIndex < navState.history.length - 1
 
@@ -187,22 +299,29 @@ export function KnowledgePage({
             api={api}
             kbs={kbs}
             activeKbId={navState.activeKbId}
+            activeTargetKbId={activeTarget?.kbId ?? null}
             activePath={activeTarget?.path ?? null}
-            tree={tree}
+            treesByKb={treesByKb}
+            loadingKbIds={loadingKbIds}
+            expandedKbs={expandedKbs}
+            expandedFolders={expandedFolders}
             t={t}
             canPickDirectory={desktopState.canPickDirectory}
             onPickDirectory={desktop?.pickDirectory}
-            onSelectKb={id => navActions.selectKb(id)}
+            onToggleKb={toggleKbExpanded}
+            onToggleFolder={toggleFolderExpanded}
+            onExpandKbPath={expandKbPath}
             onOpenFile={handleOpenFile}
             onRefreshKbs={refreshKbs}
-            onRefreshTree={refreshTree}
+            onRefreshKbTree={loadKbTree}
+            onKbRemoved={kbId => navActions.clearRemovedKb(kbId)}
             onEntryDeleted={(kbId, path) => navActions.clearDeletedPath(kbId, path)}
             onEntryRenamed={(kbId, fromPath, toPath) => navActions.renamePath(kbId, fromPath, toPath)}
             onError={setErrorMessage}
           />
         </div>
         <main className={css.centerColumn}>
-          {activeTarget === null || activeKb === null ? (
+          {activeTarget === null || targetKb === null ? (
             <div className={css.emptyCenter}>
               <p>{t('selectDocPrompt')}</p>
             </div>
@@ -211,7 +330,7 @@ export function KnowledgePage({
               key={`${activeTarget.kbId}:${activeTarget.path}`}
               api={api}
               kbId={activeTarget.kbId}
-              kbName={activeKb.name}
+              kbName={targetKb.name}
               docPath={activeTarget.path}
               targetLine={activeTarget.line}
               colorScheme={colorScheme}
@@ -241,7 +360,7 @@ export function KnowledgePage({
               key={`${activeTarget.kbId}:${activeTarget.path}`}
               api={api}
               kbId={activeTarget.kbId}
-              kbName={activeKb.name}
+              kbName={targetKb.name}
               path={activeTarget.path}
               fileKind={activeTarget.fileKind}
               targetPage={activeTarget.page}

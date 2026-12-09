@@ -1,10 +1,11 @@
 import { existsSync } from 'node:fs'
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { resolveKnowledgeConfig } from '../../src/host/config.ts'
 import { createFileRegistryStore, KnowledgeBaseRegistry } from '../../src/host/registry.ts'
+import { formatKnowledgeBaseTags, parseKnowledgeBaseTags } from '../../src/shared/tags.ts'
 
 describe('KnowledgeBaseRegistry (M1)', () => {
   let baseDir: string
@@ -67,5 +68,59 @@ describe('KnowledgeBaseRegistry (M1)', () => {
     expect(listed).toHaveLength(1)
     expect(listed[0]!.id).toBe(mounted.id)
     expect(listed[0]!.available).toBe(false)
+  })
+
+  it('defaults KB name to directory name, preserves CJK/spaces, normalizes tags, and loads legacy registries', async () => {
+    expect(parseKnowledgeBaseTags(' #产品, 工作；Product、产品  ')).toEqual(['产品', '工作', 'Product'])
+    expect(formatKnowledgeBaseTags(['产品', '工作'])).toBe('产品, 工作')
+
+    const config = resolveKnowledgeConfig({ defaultRoot: managedRoot })
+    const registry = new KnowledgeBaseRegistry(config, createFileRegistryStore(registryFile))
+
+    // Managed KB preserves Chinese folder name and appends -1 on collision while keeping name synced to folder
+    const first = await registry.createManaged({ name: '产品 文档', tags: '产品, 2026，工作' })
+    expect(basename(first.rootPath)).toBe('产品 文档')
+    expect(first.name).toBe('产品 文档')
+    expect(first.tags).toEqual(['产品', '2026', '工作'])
+
+    const second = await registry.createManaged({ name: '产品 文档', tags: ['归档'] })
+    expect(basename(second.rootPath)).toBe('产品 文档-1')
+    expect(second.name).toBe('产品 文档-1')
+    expect(second.tags).toEqual(['归档'])
+
+    // Mounted KB without explicit name uses directory basename and persists tags
+    await mkdir(mountedDir, { recursive: true })
+    const mounted = await registry.mountLocal({ rootPath: mountedDir, tags: '外部, #Vault' })
+    expect(mounted.name).toBe('external-vault')
+    expect(mounted.tags).toEqual(['外部', 'Vault'])
+
+    // Editing tags & description preserves directory name
+    const updated = await registry.update(mounted.id, { tags: '核心 资料', description: 'Updated' })
+    expect(updated.name).toBe('external-vault')
+    expect(updated.tags).toEqual(['核心', '资料'])
+    expect(updated.description).toBe('Updated')
+
+    // Legacy registry.json without tags field loads seamlessly with empty tags array
+    const legacyFile = join(baseDir, 'legacy', 'registry.json')
+    await mkdir(dirname(legacyFile), { recursive: true })
+    await writeFile(
+      legacyFile,
+      JSON.stringify({
+        version: 1,
+        records: [{
+          id: 'kb_legacy',
+          name: 'Legacy KB',
+          description: '',
+          rootPath: mountedDir,
+          kind: 'mounted',
+          assetsDir: 'assets',
+          createdAt: 1,
+          updatedAt: 2,
+        }],
+      }),
+    )
+    const legacyRegistry = new KnowledgeBaseRegistry(config, createFileRegistryStore(legacyFile))
+    const legacyRec = await legacyRegistry.get('kb_legacy')
+    expect(legacyRec.tags).toEqual([])
   })
 })

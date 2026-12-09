@@ -61,14 +61,22 @@ export function ComposerKbChips({
   return (
     <div className={css.bar} role="list" aria-label={t('chatKbButton')}>
       {attachedIds.map((kbId) => {
-        const name = byId[kbId]?.name ?? kbId
+        const kb = byId[kbId]
+        const name = kb?.name ?? kbId
+        const tooltip = kb === undefined
+          ? name
+          : [
+            kb.name,
+            kb.tags.length > 0 ? kb.tags.map(tag => `#${tag}`).join(' ') : '',
+            kb.rootPath,
+          ].filter(Boolean).join('\n')
         return (
           <span key={kbId} className={css.chip} role="listitem">
             <button
               type="button"
               className={css.chipOpen}
               onClick={() => openKnowledgePanel(kbId)}
-              title={name}
+              title={tooltip}
             >
               <KnowledgeGlyph size={12} />
               <span className={css.chipLabel}>{name}</span>

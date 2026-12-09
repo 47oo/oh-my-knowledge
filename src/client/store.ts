@@ -61,8 +61,8 @@ export class KnowledgeNavigationStore {
     this.store.set({
       ...prev,
       activeKbId: kbId,
-      activeTarget: prev.activeTarget?.kbId === kbId ? prev.activeTarget : null,
-      selection: null,
+      activeTarget: kbId === null ? null : prev.activeTarget,
+      selection: kbId === null ? null : prev.selection,
     })
   }
 
@@ -162,6 +162,25 @@ export class KnowledgeNavigationStore {
     if (prev.pendingAiPrompt === null) return null
     this.store.set({ ...prev, pendingAiPrompt: null })
     return prev.pendingAiPrompt
+  }
+
+  /** Clear active target and prune history entries belonging to a removed knowledge base. */
+  clearRemovedKb(kbId: KnowledgeBaseId): void {
+    const prev = this.store.getSnapshot()
+    const nextHistory = prev.history.filter(item => item.kbId !== kbId)
+    const activeRemoved = prev.activeTarget !== null && prev.activeTarget.kbId === kbId
+    const nextActiveKbId = prev.activeKbId === kbId ? null : prev.activeKbId
+    if (!activeRemoved && nextActiveKbId === prev.activeKbId && nextHistory.length === prev.history.length) return
+    const nextActive = activeRemoved ? null : prev.activeTarget
+    const nextIndex = nextActive !== null ? nextHistory.lastIndexOf(nextActive) : nextHistory.length - 1
+    this.store.set({
+      ...prev,
+      activeKbId: nextActiveKbId,
+      activeTarget: nextActive,
+      history: nextHistory,
+      historyIndex: nextIndex,
+      selection: activeRemoved ? null : prev.selection,
+    })
   }
 
   /** Clear active target (and prune history) when a file or folder is deleted. */

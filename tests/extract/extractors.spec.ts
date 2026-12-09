@@ -25,6 +25,7 @@ describe('reference document extractors & private cache (M3)', () => {
       id: 'kb_ext' as KnowledgeBaseId,
       name: 'Ext KB',
       description: '',
+      tags: [],
       rootPath: kbDir,
       kind: 'mounted',
       assetsDir: 'assets',

@@ -119,6 +119,7 @@ export function installMainChatQaBinding(ctx: Context, deps: QaBindingDeps): voi
           const lines = [
             '## Knowledge Base Editor Mode',
             `Active knowledge base: "${kb.name}" (id: ${kb.id}, notes: ${kb.markdownCount}, read-only references: ${kb.sourceCount}).`,
+            kb.tags.length > 0 ? `Tags: ${kb.tags.join(', ')}` : '',
             kb.description ? `Description: ${kb.description}` : '',
             `Allowed suffixes for text editing (kb_create/kb_write/kb_edit): [${formatExtensionList(policy.aiEditExtensions)}] (binary formats are never text-editable).`,
             `Allowed suffixes for moving/deleting (kb_move/kb_delete): [${formatExtensionList(policy.aiOrganizeExtensions)}] (kb_move preserves file extension; kb_delete requires confirmation).`,
@@ -145,7 +146,7 @@ export function installMainChatQaBinding(ctx: Context, deps: QaBindingDeps): voi
         if (attached.length === 0) return ''
 
         const listLines = attached.map(kb =>
-          `- "${kb.name}" (id: ${kb.id}, notes: ${kb.markdownCount}, references: ${kb.sourceCount})${kb.description ? `: ${kb.description}` : ''}`,
+          `- "${kb.name}" (id: ${kb.id}${kb.tags.length > 0 ? `, tags: [${kb.tags.join(', ')}]` : ''}, notes: ${kb.markdownCount}, references: ${kb.sourceCount})${kb.description ? `: ${kb.description}` : ''}`,
         )
 
         return [

@@ -1,8 +1,8 @@
 import { randomBytes } from 'node:crypto'
 import { lstat, mkdir, readFile, realpath, rm, stat } from 'node:fs/promises'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
-import { sanitizeSegment } from '../shared/path.ts'
+import { parseKnowledgeBaseTags } from '../shared/tags.ts'
 import type { KnowledgeBaseId, KnowledgeBaseRecord, KnowledgeBaseSummary } from '../shared/types.ts'
 import type { ResolvedKnowledgeConfig } from './config.ts'
 import { KbError } from './errors.ts'
@@ -12,12 +12,28 @@ const recordSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   description: z.string(),
+  tags: z.array(z.string()).optional().default([]),
   rootPath: z.string().min(1),
   kind: z.enum(['managed', 'mounted']),
   assetsDir: z.string().min(1),
   createdAt: z.number(),
   updatedAt: z.number(),
 })
+
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
+
+function sanitizeManagedFolderName(raw: string, fallback = 'knowledge-base'): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s-]+|[.\s-]+$/g, '')
+    .slice(0, 80)
+    .trim()
+  if (cleaned === '') return fallback
+  if (WINDOWS_RESERVED_NAME_RE.test(cleaned)) return `${cleaned}-kb`
+  return cleaned
+}
 
 const registryFileSchema = z.object({
   version: z.literal(1),
@@ -44,6 +60,7 @@ export function createFileRegistryStore(filePath: string): RegistryStoreAdapter 
         return parsed.records.map(r => ({
           ...r,
           id: r.id as KnowledgeBaseId,
+          tags: parseKnowledgeBaseTags(r.tags),
         }))
       } catch (error: unknown) {
         const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
@@ -160,12 +177,14 @@ export class KnowledgeBaseRegistry {
 
   /**
    * Create a new managed knowledge base directory under `config.defaultRoot`.
-   * @param input - name, optional description, assets directory, and welcome note flag.
+   * Preserves valid directory names (including spaces and CJK) and binds `record.name` to the created folder name.
+   * @param input - folder name, optional description, tags, assets directory, and welcome note flag.
    * @returns newly registered knowledge base record.
    */
   async createManaged(input: {
     readonly name: string
     readonly description?: string
+    readonly tags?: string | readonly string[]
     readonly assetsDir?: string
     readonly initReadme?: boolean
   }): Promise<KnowledgeBaseRecord> {
@@ -173,13 +192,13 @@ export class KnowledgeBaseRegistry {
       await this.ensureLoaded()
       const assetsDir = normalizeAssetsDir(input.assetsDir, this.config.defaultAssetsDir)
       await mkdir(this.config.defaultRoot, { recursive: true })
-      const baseSlug = sanitizeSegment(input.name, 'knowledge-base')
-      let targetDir = join(this.config.defaultRoot, baseSlug)
+      const baseFolder = sanitizeManagedFolderName(input.name, 'knowledge-base')
+      let targetDir = join(this.config.defaultRoot, baseFolder)
       let suffix = 1
       while (true) {
         try {
           await stat(targetDir)
-          targetDir = join(this.config.defaultRoot, `${baseSlug}-${suffix}`)
+          targetDir = join(this.config.defaultRoot, `${baseFolder}-${suffix}`)
           suffix += 1
         } catch {
           break
@@ -187,12 +206,14 @@ export class KnowledgeBaseRegistry {
       }
       await mkdir(targetDir, { recursive: true })
       const realRoot = await realpath(targetDir)
+      const folderName = basename(realRoot) || baseFolder
       const now = Date.now()
       const id = `kb_${randomBytes(6).toString('hex')}` as KnowledgeBaseId
       const record: KnowledgeBaseRecord = {
         id,
-        name: input.name.trim(),
+        name: folderName,
         description: (input.description ?? '').trim(),
+        tags: parseKnowledgeBaseTags(input.tags),
         rootPath: realRoot,
         kind: 'managed',
         assetsDir,
@@ -214,13 +235,15 @@ export class KnowledgeBaseRegistry {
 
   /**
    * Mount an existing local directory as a portable knowledge base without writing metadata files into it.
-   * @param input - display name, existing absolute directory path, and optional metadata.
+   * Defaults `record.name` to the directory basename when `name` is omitted.
+   * @param input - existing absolute directory path, optional name override, tags, and metadata.
    * @returns newly registered knowledge base record.
    */
   async mountLocal(input: {
-    readonly name: string
+    readonly name?: string
     readonly rootPath: string
     readonly description?: string
+    readonly tags?: string | readonly string[]
     readonly assetsDir?: string
   }): Promise<KnowledgeBaseRecord> {
     return this.enqueue(async () => {
@@ -249,12 +272,15 @@ export class KnowledgeBaseRegistry {
         })
       }
       const assetsDir = normalizeAssetsDir(input.assetsDir, this.config.defaultAssetsDir)
+      const folderName = basename(realRoot) || realRoot
+      const resolvedName = input.name !== undefined && input.name.trim() !== '' ? input.name.trim() : folderName
       const now = Date.now()
       const id = `kb_${randomBytes(6).toString('hex')}` as KnowledgeBaseId
       const record: KnowledgeBaseRecord = {
         id,
-        name: input.name.trim(),
+        name: resolvedName,
         description: (input.description ?? '').trim(),
+        tags: parseKnowledgeBaseTags(input.tags),
         rootPath: realRoot,
         kind: 'mounted',
         assetsDir,
@@ -268,7 +294,7 @@ export class KnowledgeBaseRegistry {
   }
 
   /**
-   * Update mutable metadata (name, description, assetsDir, or relocated mounted rootPath).
+   * Update mutable metadata (name, description, tags, assetsDir, or relocated mounted rootPath).
    * @param kbId - target knowledge base ID.
    * @param patch - fields to update.
    * @returns updated record.
@@ -278,6 +304,7 @@ export class KnowledgeBaseRegistry {
     patch: {
       readonly name?: string
       readonly description?: string
+      readonly tags?: string | readonly string[]
       readonly rootPath?: string
       readonly assetsDir?: string
     },
@@ -307,10 +334,16 @@ export class KnowledgeBaseRegistry {
           throw new KbError('kb/path-unavailable', `Directory is unavailable: "${patch.rootPath}"`, { rootPath: patch.rootPath }, { cause: error })
         }
       }
+      const nextName = patch.name !== undefined
+        ? patch.name.trim()
+        : patch.rootPath !== undefined && current.name === (basename(current.rootPath) || current.rootPath)
+          ? (basename(nextRoot) || nextRoot)
+          : current.name
       const updated: KnowledgeBaseRecord = {
         ...current,
-        name: patch.name !== undefined ? patch.name.trim() : current.name,
+        name: nextName,
         description: patch.description !== undefined ? patch.description.trim() : current.description,
+        tags: patch.tags !== undefined ? parseKnowledgeBaseTags(patch.tags) : current.tags,
         rootPath: nextRoot,
         assetsDir: patch.assetsDir !== undefined ? normalizeAssetsDir(patch.assetsDir, current.assetsDir) : current.assetsDir,
         updatedAt: Date.now(),

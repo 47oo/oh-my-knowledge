@@ -127,6 +127,7 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
             .map(kb => ({
               id: kb.id,
               name: kb.name,
+              tags: kb.tags,
               description: kb.description,
               available: kb.available,
               markdownCount: kb.markdownCount,

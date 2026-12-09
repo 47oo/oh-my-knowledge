@@ -74,7 +74,7 @@ describe('M5 multi-KB Q&A projection, citations & read-only tools', () => {
   })
 
   it('restricts kb_list, kb_search, and kb_read strictly to attached KBs', async () => {
-    const allowedKb = await registry.createManaged({ name: 'Public KB', initReadme: false })
+    const allowedKb = await registry.createManaged({ name: 'Public KB', tags: ['product', 'faq'], initReadme: false })
     const secretKb = await registry.createManaged({ name: 'Secret KB', initReadme: false })
     await writeFile(join(allowedKb.rootPath, 'faq.md'), '# FAQ\n\nAnswer is 42.\n')
     await writeFile(join(allowedKb.rootPath, 'metrics.csv'), 'k,v\nlatency,12ms\n')
@@ -92,9 +92,10 @@ describe('M5 multi-KB Q&A projection, citations & read-only tools', () => {
 
     const execCtx = { agent: { session }, signal: new AbortController().signal, callId: 'c1' } as never
 
-    // Listing attached KBs returns only allowedKb
+    // Listing attached KBs returns only allowedKb along with its tags
     const listRes = await kbList.execute({}, execCtx)
     expect(listRes.content).toContain(allowedKb.id)
+    expect(listRes.content).toContain('"product"')
     expect(listRes.content).not.toContain(secretKb.id)
 
     // Search cannot leak secretKb

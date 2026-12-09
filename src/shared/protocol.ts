@@ -87,17 +87,21 @@ export const pingResponseSchema = z.object({
 
 export type PingResponse = z.infer<typeof pingResponseSchema>
 
+const tagsInputSchema = z.union([z.string().max(500), z.array(z.string().max(64)).max(40)])
+
 export const kbCreateRequestSchema = z.object({
   name: z.string().trim().min(1).max(120),
   description: z.string().trim().max(500).optional(),
+  tags: tagsInputSchema.optional(),
   assetsDir: z.string().trim().min(1).max(120).optional(),
   initReadme: z.boolean().optional(),
 })
 
 export const kbMountRequestSchema = z.object({
-  name: z.string().trim().min(1).max(120),
+  name: z.string().trim().min(1).max(120).optional(),
   rootPath: z.string().trim().min(1),
   description: z.string().trim().max(500).optional(),
+  tags: tagsInputSchema.optional(),
   assetsDir: z.string().trim().min(1).max(120).optional(),
 })
 
@@ -105,6 +109,7 @@ export const kbUpdateRequestSchema = z.object({
   kbId: z.string().min(1),
   name: z.string().trim().min(1).max(120).optional(),
   description: z.string().trim().max(500).optional(),
+  tags: tagsInputSchema.optional(),
   rootPath: z.string().trim().min(1).optional(),
   assetsDir: z.string().trim().min(1).max(120).optional(),
 })

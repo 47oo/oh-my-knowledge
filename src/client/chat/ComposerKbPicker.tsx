@@ -196,11 +196,18 @@ export function ComposerKbPicker({
             {items.map((kb) => {
               const checked = attachedSet.has(kb.id)
               const inventory = t('kbInventoryMeta', { notes: kb.markdownCount, files: kb.sourceCount })
+              const tooltip = [
+                kb.name,
+                kb.tags.length > 0 ? kb.tags.map(tag => `#${tag}`).join(' ') : '',
+                kb.description,
+                kb.rootPath,
+              ].filter(Boolean).join('\n')
               return (
                 <button
                   key={kb.id}
                   type="button"
                   className={css.item}
+                  title={tooltip}
                   disabled={busy || !kb.available}
                   onClick={() => void toggleKb(kb.id)}
                 >
@@ -212,7 +219,19 @@ export function ComposerKbPicker({
                     tabIndex={-1}
                   />
                   <span className={css.itemBody}>
-                    <span className={css.itemName}>{kb.name}</span>
+                    <span className={css.itemTitleRow}>
+                      <span className={css.itemName}>{kb.name}</span>
+                      {kb.tags.length > 0 && (
+                        <span className={css.itemTags}>
+                          {kb.tags.slice(0, 3).map(tag => (
+                            <span key={tag} className={css.itemTag}>{tag}</span>
+                          ))}
+                          {kb.tags.length > 3 && (
+                            <span className={css.itemTagMore}>+{kb.tags.length - 3}</span>
+                          )}
+                        </span>
+                      )}
+                    </span>
                     <span className={css.itemMeta}>
                       {kb.available
                         ? `${inventory}${kb.description ? ` · ${kb.description}` : ''}`

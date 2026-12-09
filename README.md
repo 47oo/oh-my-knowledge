@@ -5,7 +5,7 @@ Portable local Markdown and reference-document knowledge base plugin for [DeepSe
 ## Features
 
 - **Full DSH Web & Desktop support (macOS, Windows, Linux)**: Runs on both DSH Web and the Electron-based DSH Desktop shell (`dsh-app://app/`), sharing the same `~/.dsh` knowledge bases and plugin state. On Desktop, it integrates the native OS folder picker for mounting directories, drag-a-folder-to-mount via Electron host paths, native **Save as** dialogs for reference documents, `blob:` bridging for PDF/Office previews and local images, automatic SSE recovery after Host reconnects, and platform-native macOS/Windows titlebar and fullscreen clearance.
-- **Portable pure-file storage**: Create managed knowledge bases under `~/.dsh/knowledge/<slug>/` or mount any existing local directory (such as an Obsidian vault or project docs tree). Zero hidden plugin metadata, databases, or lock files are ever written inside your knowledge base folders—copy or sync any folder with Git, Syncthing, or iCloud at any time.
+- **Portable pure-file storage & multi-KB tree**: Create managed knowledge bases under `~/.dsh/knowledge/<folder>/` or mount any existing local directory (such as an Obsidian vault or project docs tree). Each knowledge base uses its folder name by default, supports custom tags for quick identification, and appears directly as a top-level collapsible folder in the sidebar—zero hidden plugin metadata, databases, or lock files are ever written inside your knowledge base folders.
 - **3-mode Markdown editor with images**:
   - **WYSIWYG** (default, powered by Milkdown v7)
   - **Mirror** (CodeMirror 6 source + synchronized live preview with bidirectional scroll sync)

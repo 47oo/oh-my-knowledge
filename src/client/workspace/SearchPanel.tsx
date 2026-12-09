@@ -52,7 +52,7 @@ function renderSnippet(snippet: SearchSnippet): ReactNode {
  */
 export function SearchPanel({ api, activeKbId, t, onSelectHit }: SearchPanelProps) {
   const [query, setQuery] = useState('')
-  const [scope, setScope] = useState<'current' | 'all'>('current')
+  const [scope, setScope] = useState<'current' | 'all'>('all')
   const [filter, setFilter] = useState<FilterOption>('all')
   const [hits, setHits] = useState<readonly SearchHit[]>([])
   const [searching, setSearching] = useState(false)
@@ -106,17 +106,17 @@ export function SearchPanel({ api, activeKbId, t, onSelectHit }: SearchPanelProp
           <div className={css.scopeRow}>
             <button
               type="button"
-              className={`${css.chip} ${scope === 'current' ? css.chipActive : ''}`}
-              onClick={() => setScope('current')}
-            >
-              {t('searchScopeCurrent')}
-            </button>
-            <button
-              type="button"
               className={`${css.chip} ${scope === 'all' ? css.chipActive : ''}`}
               onClick={() => setScope('all')}
             >
               {t('searchScopeAll')}
+            </button>
+            <button
+              type="button"
+              className={`${css.chip} ${scope === 'current' ? css.chipActive : ''}`}
+              onClick={() => setScope('current')}
+            >
+              {t('searchScopeCurrent')}
             </button>
             {(['all', 'markdown', 'pdf', 'word', 'table', 'ppt'] as const).map(opt => (
               <button

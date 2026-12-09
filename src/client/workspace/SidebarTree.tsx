@@ -1,25 +1,34 @@
-import { useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent } from 'react'
+import { useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent } from 'react'
 import { Button, FileTypeIcon, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { formatKnowledgeBaseTags, parseKnowledgeBaseTags } from '../../shared/tags.ts'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, KnowledgeFileKind, TreeNode } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
 import { basenameOfLocalPath, extractDroppedLocalFolder } from '../desktop.ts'
 import type { NS } from '../locales.ts'
+import { KnowledgeGlyph } from './KnowledgeIcon.tsx'
 import css from './SidebarTree.module.css'
 
 export interface SidebarTreeProps {
   readonly api: KnowledgeClientApi
   readonly kbs: readonly KnowledgeBaseSummary[]
   readonly activeKbId: KnowledgeBaseId | null
+  readonly activeTargetKbId: KnowledgeBaseId | null
   readonly activePath: DocPath | null
-  readonly tree: readonly TreeNode[]
+  readonly treesByKb: Readonly<Record<string, readonly TreeNode[]>>
+  readonly loadingKbIds: ReadonlySet<KnowledgeBaseId>
+  readonly expandedKbs: ReadonlySet<KnowledgeBaseId>
+  readonly expandedFolders: ReadonlySet<string>
   readonly t: TranslateNS<typeof NS>
   readonly canPickDirectory?: boolean
   readonly onPickDirectory?: () => Promise<string | null>
-  readonly onSelectKb: (kbId: KnowledgeBaseId) => void
-  readonly onOpenFile: (path: DocPath, fileKind: KnowledgeFileKind) => void
+  readonly onToggleKb: (kbId: KnowledgeBaseId) => void
+  readonly onToggleFolder: (kbId: KnowledgeBaseId, folderPath: DocPath) => void
+  readonly onExpandKbPath: (kbId: KnowledgeBaseId, targetPath?: string, includeLeaf?: boolean) => void
+  readonly onOpenFile: (kbId: KnowledgeBaseId, path: DocPath, fileKind: KnowledgeFileKind) => void
   readonly onRefreshKbs: (selectKbId?: KnowledgeBaseId) => Promise<void>
-  readonly onRefreshTree: () => Promise<void>
+  readonly onRefreshKbTree: (kbId: KnowledgeBaseId) => Promise<void>
+  readonly onKbRemoved?: (kbId: KnowledgeBaseId) => void
   readonly onEntryDeleted?: (kbId: KnowledgeBaseId, path: DocPath) => void
   readonly onEntryRenamed?: (kbId: KnowledgeBaseId, fromPath: DocPath, toPath: DocPath) => void
   readonly onError: (message: string) => void
@@ -29,76 +38,90 @@ type ModalMode =
   | null
   | { readonly kind: 'create-kb' }
   | { readonly kind: 'mount-kb' }
+  | { readonly kind: 'edit-kb'; readonly kb: KnowledgeBaseSummary }
   | { readonly kind: 'remove-kb'; readonly kb: KnowledgeBaseSummary }
-  | { readonly kind: 'create-note'; readonly dirPrefix: string }
-  | { readonly kind: 'create-folder'; readonly dirPrefix: string }
-  | { readonly kind: 'rename'; readonly fromPath: DocPath }
-  | { readonly kind: 'delete'; readonly path: DocPath; readonly isFolder: boolean }
+  | { readonly kind: 'create-note'; readonly kbId: KnowledgeBaseId; readonly dirPrefix: string }
+  | { readonly kind: 'create-folder'; readonly kbId: KnowledgeBaseId; readonly dirPrefix: string }
+  | { readonly kind: 'rename'; readonly kbId: KnowledgeBaseId; readonly fromPath: DocPath }
+  | { readonly kind: 'delete'; readonly kbId: KnowledgeBaseId; readonly path: DocPath; readonly isFolder: boolean }
 
 const SOURCE_ACCEPT = '.pdf,.doc,.docx,.xls,.xlsx,.csv,.tsv,.ppt,.pptx'
+const MAX_INLINE_KB_TAGS = 2
+
+function buildKbTooltip(kb: KnowledgeBaseSummary): string {
+  const lines = [kb.name]
+  if (kb.tags.length > 0) lines.push(kb.tags.map(tag => `#${tag}`).join(' '))
+  if (kb.description !== '') lines.push(kb.description)
+  lines.push(kb.rootPath)
+  return lines.join('\n')
+}
 
 /**
- * Left pane for Knowledge Base switching, creation/mounting, and mixed Markdown + reference tree management.
+ * Left pane displaying all registered knowledge bases as top-level collapsible folders with inline tags,
+ * per-KB actions, on-demand tree expansion, and folder/file drag-and-drop.
  */
 export function SidebarTree({
   api,
   kbs,
   activeKbId,
+  activeTargetKbId,
   activePath,
-  tree,
+  treesByKb,
+  loadingKbIds,
+  expandedKbs,
+  expandedFolders,
   t,
   canPickDirectory = false,
   onPickDirectory,
-  onSelectKb,
+  onToggleKb,
+  onToggleFolder,
+  onExpandKbPath,
   onOpenFile,
   onRefreshKbs,
-  onRefreshTree,
+  onRefreshKbTree,
+  onKbRemoved,
   onEntryDeleted,
   onEntryRenamed,
   onError,
 }: SidebarTreeProps) {
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
   const [modal, setModal] = useState<ModalMode>(null)
   const [nameInput, setNameInput] = useState('')
+  const [tagsInput, setTagsInput] = useState('')
   const [descInput, setDescInput] = useState('')
   const [pathInput, setPathInput] = useState('')
   const [deleteDiskFiles, setDeleteDiskFiles] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [modalError, setModalError] = useState<string | null>(null)
-  const [dragOver, setDragOver] = useState(false)
+  const [dragOverSidebar, setDragOverSidebar] = useState(false)
+  const [dragOverKbId, setDragOverKbId] = useState<KnowledgeBaseId | null>(null)
   const uploadInputRef = useRef<HTMLInputElement | null>(null)
+  const uploadTargetKbRef = useRef<KnowledgeBaseId | null>(null)
 
-  const activeKb = kbs.find(k => k.id === activeKbId) ?? null
+  const parsedTagsPreview = useMemo(() => parseKnowledgeBaseTags(tagsInput), [tagsInput])
+  const derivedMountName = useMemo(() => basenameOfLocalPath(pathInput), [pathInput])
 
-  const toggleFolder = (path: string) => {
-    setExpanded((prev) => {
-      const next = new Set(prev)
-      if (next.has(path)) next.delete(path)
-      else next.add(path)
-      return next
-    })
-  }
-
-  const expandAncestors = (targetPath: string) => {
-    const parts = targetPath.split('/').filter(Boolean)
-    if (parts.length <= 1) return
-    setExpanded((prev) => {
-      const next = new Set(prev)
-      let current = ''
-      for (let i = 0; i < parts.length - 1; i += 1) {
-        current = current === '' ? parts[i]! : `${current}/${parts[i]!}`
-        next.add(current)
-      }
-      return next
-    })
-  }
-
-  const openModal = (next: ModalMode, prefill?: { readonly name?: string; readonly path?: string }) => {
+  const openModal = (
+    next: ModalMode,
+    prefill?: { readonly name?: string; readonly path?: string; readonly tags?: string; readonly desc?: string },
+  ) => {
     setNameInput(prefill?.name ?? '')
-    setDescInput('')
+    setTagsInput(
+      prefill?.tags
+        ?? (next?.kind === 'edit-kb' ? formatKnowledgeBaseTags(next.kb.tags) : ''),
+    )
+    setDescInput(
+      prefill?.desc
+        ?? (next?.kind === 'edit-kb' ? next.kb.description : ''),
+    )
     setPathInput(
       prefill?.path
-        ?? (next?.kind === 'rename' ? next.fromPath : next?.kind === 'create-note' ? `${next.dirPrefix}` : next?.kind === 'create-folder' ? `${next.dirPrefix}` : ''),
+        ?? (
+          next?.kind === 'rename'
+            ? next.fromPath
+            : next?.kind === 'create-note' || next?.kind === 'create-folder'
+              ? next.dirPrefix
+              : ''
+        ),
     )
     setDeleteDiskFiles(false)
     setModalError(null)
@@ -111,7 +134,6 @@ export function SidebarTree({
       const picked = await onPickDirectory()
       if (picked === null || picked.trim() === '') return
       setPathInput(picked)
-      setNameInput(prev => (prev.trim() === '' ? basenameOfLocalPath(picked) : prev))
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error)
       setModalError(msg)
@@ -119,42 +141,64 @@ export function SidebarTree({
     }
   }
 
-  const handleUploadFiles = async (files: FileList | readonly File[], dirPath = '') => {
-    if (activeKbId === null) return
+  const handleUploadFiles = async (kbId: KnowledgeBaseId, files: FileList | readonly File[], dirPath = '') => {
     const list = Array.from(files)
     if (list.length === 0) return
     try {
       let lastUploaded: { path: DocPath; fileKind: KnowledgeFileKind } | undefined
       for (const file of list) {
-        const res = await api.uploadSourceFile(activeKbId, dirPath, file)
+        const res = await api.uploadSourceFile(kbId, dirPath, file)
         lastUploaded = { path: res.path, fileKind: res.fileKind }
       }
-      await onRefreshTree()
+      onExpandKbPath(kbId, lastUploaded?.path, false)
+      await onRefreshKbTree(kbId)
       if (lastUploaded !== undefined) {
-        onOpenFile(lastUploaded.path, lastUploaded.fileKind)
+        onOpenFile(kbId, lastUploaded.path, lastUploaded.fileKind)
       }
     } catch (error: unknown) {
       onError(error instanceof Error ? error.message : String(error))
     }
   }
 
+  const triggerUploadForKb = (kbId: KnowledgeBaseId) => {
+    uploadTargetKbRef.current = kbId
+    uploadInputRef.current?.click()
+  }
+
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
-    if (event.target.files) {
-      void handleUploadFiles(event.target.files)
+    const targetKbId = uploadTargetKbRef.current ?? activeKbId
+    if (event.target.files && targetKbId !== null) {
+      void handleUploadFiles(targetKbId, event.target.files)
     }
     event.target.value = ''
   }
 
-  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+  const handleSidebarDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault()
-    setDragOver(false)
+    setDragOverSidebar(false)
+    setDragOverKbId(null)
     const droppedFolder = extractDroppedLocalFolder(event.dataTransfer)
     if (droppedFolder !== null) {
-      openModal({ kind: 'mount-kb' }, { name: droppedFolder.name, path: droppedFolder.rootPath })
+      openModal({ kind: 'mount-kb' }, { path: droppedFolder.rootPath })
       return
     }
-    if (event.dataTransfer.files.length > 0) {
-      void handleUploadFiles(event.dataTransfer.files)
+    if (event.dataTransfer.files.length > 0 && activeKbId !== null) {
+      void handleUploadFiles(activeKbId, event.dataTransfer.files)
+    }
+  }
+
+  const handleKbSectionDrop = (kb: KnowledgeBaseSummary, event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    event.stopPropagation()
+    setDragOverSidebar(false)
+    setDragOverKbId(null)
+    const droppedFolder = extractDroppedLocalFolder(event.dataTransfer)
+    if (droppedFolder !== null) {
+      openModal({ kind: 'mount-kb' }, { path: droppedFolder.rootPath })
+      return
+    }
+    if (kb.available && event.dataTransfer.files.length > 0) {
+      void handleUploadFiles(kb.id, event.dataTransfer.files)
     }
   }
 
@@ -164,22 +208,35 @@ export function SidebarTree({
     setSubmitting(true)
     try {
       if (modal.kind === 'create-kb') {
-        const created = await api.createKnowledgeBase({ name: nameInput.trim(), description: descInput.trim() })
+        const created = await api.createKnowledgeBase({
+          name: nameInput.trim(),
+          tags: tagsInput,
+          description: descInput.trim(),
+        })
         setModal(null)
         await onRefreshKbs(created.id)
       } else if (modal.kind === 'mount-kb') {
         const mounted = await api.mountKnowledgeBase({
-          name: nameInput.trim(),
           rootPath: pathInput.trim(),
+          tags: tagsInput,
           description: descInput.trim(),
         })
         setModal(null)
         await onRefreshKbs(mounted.id)
+      } else if (modal.kind === 'edit-kb') {
+        await api.updateKnowledgeBase({
+          kbId: modal.kb.id,
+          tags: tagsInput,
+          description: descInput.trim(),
+        })
+        setModal(null)
+        await onRefreshKbs(modal.kb.id)
       } else if (modal.kind === 'remove-kb') {
         await api.removeKnowledgeBase(modal.kb.id, modal.kb.kind === 'managed' && deleteDiskFiles)
+        onKbRemoved?.(modal.kb.id)
         setModal(null)
         await onRefreshKbs()
-      } else if (modal.kind === 'create-note' && activeKbId !== null) {
+      } else if (modal.kind === 'create-note') {
         const raw = pathInput.trim()
         if (raw === '' || raw.endsWith('/')) {
           setModalError(t('notePathPlaceholder'))
@@ -187,36 +244,31 @@ export function SidebarTree({
         }
         const target = raw.toLowerCase().endsWith('.md') ? raw : `${raw}.md`
         const stem = target.split('/').pop()?.replace(/\.md$/i, '') ?? 'Untitled'
-        const created = await api.createMarkdown(activeKbId, target, `# ${stem}\n\n`)
-        expandAncestors(created.path)
+        const created = await api.createMarkdown(modal.kbId, target, `# ${stem}\n\n`)
+        onExpandKbPath(modal.kbId, created.path, false)
         setModal(null)
-        await onRefreshTree()
-        onOpenFile(created.path, 'markdown')
-      } else if (modal.kind === 'create-folder' && activeKbId !== null) {
+        await onRefreshKbTree(modal.kbId)
+        onOpenFile(modal.kbId, created.path, 'markdown')
+      } else if (modal.kind === 'create-folder') {
         const folderInput = pathInput.trim().replace(/^\/+|\/+$/g, '')
         if (folderInput === '') {
           setModalError(t('folderPathPlaceholder'))
           return
         }
-        const created = await api.createFolder(activeKbId, folderInput)
-        expandAncestors(created.path)
-        setExpanded((prev) => {
-          const next = new Set(prev)
-          next.add(created.path)
-          return next
-        })
+        const created = await api.createFolder(modal.kbId, folderInput)
+        onExpandKbPath(modal.kbId, created.path, true)
         setModal(null)
-        await onRefreshTree()
-      } else if (modal.kind === 'rename' && activeKbId !== null) {
-        const moved = await api.moveEntry(activeKbId, modal.fromPath, pathInput.trim())
-        onEntryRenamed?.(activeKbId, moved.fromPath, moved.toPath)
+        await onRefreshKbTree(modal.kbId)
+      } else if (modal.kind === 'rename') {
+        const moved = await api.moveEntry(modal.kbId, modal.fromPath, pathInput.trim())
+        onEntryRenamed?.(modal.kbId, moved.fromPath, moved.toPath)
         setModal(null)
-        await onRefreshTree()
-      } else if (modal.kind === 'delete' && activeKbId !== null) {
-        const deleted = await api.deleteEntry(activeKbId, modal.path, modal.isFolder)
-        onEntryDeleted?.(activeKbId, deleted.path)
+        await onRefreshKbTree(modal.kbId)
+      } else if (modal.kind === 'delete') {
+        const deleted = await api.deleteEntry(modal.kbId, modal.path, modal.isFolder)
+        onEntryDeleted?.(modal.kbId, deleted.path)
         setModal(null)
-        await onRefreshTree()
+        await onRefreshKbTree(modal.kbId)
       }
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error)
@@ -227,18 +279,18 @@ export function SidebarTree({
     }
   }
 
-  const renderNodes = (nodes: readonly TreeNode[], depth: number) =>
+  const renderNodes = (kbId: KnowledgeBaseId, nodes: readonly TreeNode[], depth: number) =>
     nodes.map((node) => {
       if (node.kind === 'folder') {
-        const isOpen = expanded.has(node.path)
+        const isOpen = expandedFolders.has(`${kbId}:${node.path}`)
         return (
           <div key={node.path}>
             <div
               className={css.row}
               style={{ '--omk-depth-indent': `${8 + depth * 14}px` } as CSSProperties}
-              onClick={() => toggleFolder(node.path)}
+              onClick={() => onToggleFolder(kbId, node.path)}
             >
-              <span>{isOpen ? '▾' : '▸'}</span>
+              <span className={css.chevron}>{isOpen ? '▾' : '▸'}</span>
               <FileTypeIcon kind="folder" size={16} />
               <span className={css.rowLabel} title={node.path}>{node.name}</span>
               <span className={css.rowActions} onClick={e => e.stopPropagation()}>
@@ -247,7 +299,7 @@ export function SidebarTree({
                   className={css.miniBtn}
                   title={t('newNote')}
                   aria-label={t('newNote')}
-                  onClick={() => openModal({ kind: 'create-note', dirPrefix: `${node.path}/` })}
+                  onClick={() => openModal({ kind: 'create-note', kbId, dirPrefix: `${node.path}/` })}
                 >
                   +
                 </button>
@@ -256,7 +308,7 @@ export function SidebarTree({
                   className={css.miniBtn}
                   title={t('newFolder')}
                   aria-label={t('newFolder')}
-                  onClick={() => openModal({ kind: 'create-folder', dirPrefix: `${node.path}/` })}
+                  onClick={() => openModal({ kind: 'create-folder', kbId, dirPrefix: `${node.path}/` })}
                 >
                   /
                 </button>
@@ -265,7 +317,7 @@ export function SidebarTree({
                   className={css.miniBtn}
                   title={t('rename')}
                   aria-label={t('rename')}
-                  onClick={() => openModal({ kind: 'rename', fromPath: node.path })}
+                  onClick={() => openModal({ kind: 'rename', kbId, fromPath: node.path })}
                 >
                   ✎
                 </button>
@@ -274,24 +326,24 @@ export function SidebarTree({
                   className={css.miniBtn}
                   title={t('delete')}
                   aria-label={t('delete')}
-                  onClick={() => openModal({ kind: 'delete', path: node.path, isFolder: true })}
+                  onClick={() => openModal({ kind: 'delete', kbId, path: node.path, isFolder: true })}
                 >
                   ×
                 </button>
               </span>
             </div>
-            {isOpen && renderNodes(node.children, depth + 1)}
+            {isOpen && renderNodes(kbId, node.children, depth + 1)}
           </div>
         )
       }
 
-      const isActive = activePath === node.path
+      const isActive = activeTargetKbId === kbId && activePath === node.path
       return (
         <div
           key={node.path}
           className={`${css.row} ${isActive ? css.rowActive : ''}`}
           style={{ '--omk-depth-indent': `${20 + depth * 14}px` } as CSSProperties}
-          onClick={() => onOpenFile(node.path, node.fileKind)}
+          onClick={() => onOpenFile(kbId, node.path, node.fileKind)}
         >
           <FileTypeIcon path={node.name} size={16} />
           <span className={css.rowLabel} title={node.path}>{node.name}</span>
@@ -302,7 +354,7 @@ export function SidebarTree({
               className={css.miniBtn}
               title={t('rename')}
               aria-label={t('rename')}
-              onClick={() => openModal({ kind: 'rename', fromPath: node.path })}
+              onClick={() => openModal({ kind: 'rename', kbId, fromPath: node.path })}
             >
               ✎
             </button>
@@ -311,7 +363,7 @@ export function SidebarTree({
               className={css.miniBtn}
               title={t('delete')}
               aria-label={t('delete')}
-              onClick={() => openModal({ kind: 'delete', path: node.path, isFolder: false })}
+              onClick={() => openModal({ kind: 'delete', kbId, path: node.path, isFolder: false })}
             >
               ×
             </button>
@@ -322,69 +374,157 @@ export function SidebarTree({
 
   return (
     <aside
-      className={`${css.sidebar} ${dragOver ? css.dropActive : ''}`}
-      onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
+      className={`${css.sidebar} ${dragOverSidebar && dragOverKbId === null ? css.dropActive : ''}`}
+      onDragOver={(e) => { e.preventDefault(); setDragOverSidebar(true) }}
       onDragLeave={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-          setDragOver(false)
+          setDragOverSidebar(false)
+          setDragOverKbId(null)
         }
       }}
-      onDrop={handleDrop}
+      onDrop={handleSidebarDrop}
     >
       <div className={css.kbHeader}>
-        <select
-          className={css.kbSelect}
-          aria-label={t('selectKb')}
-          value={activeKbId ?? ''}
-          onChange={e => { if (e.target.value) onSelectKb(e.target.value as KnowledgeBaseId) }}
-        >
-          {kbs.length === 0 && <option value="">{t('noKbTitle')}</option>}
-          {kbs.map(item => (
-            <option key={item.id} value={item.id}>
-              {item.name}{item.available ? '' : ` (${t('kbUnavailable')})`}
-            </option>
-          ))}
-        </select>
-        <Button variant="ghost" onClick={() => openModal({ kind: 'create-kb' })} title={t('createKb')} aria-label={t('createKb')}>+</Button>
-        <Button variant="ghost" onClick={() => openModal({ kind: 'mount-kb' })} title={t('mountKb')} aria-label={t('mountKb')}>
-          <FileTypeIcon kind="folder" size={14} />
-        </Button>
-        {activeKb && (
-          <Button variant="ghost" onClick={() => openModal({ kind: 'remove-kb', kb: activeKb })} title={t('kbRemove')} aria-label={t('kbRemove')}>×</Button>
-        )}
+        <div className={css.headerTitleGroup}>
+          <span className={css.headerTitle}>{t('pageHeading')}</span>
+          {kbs.length > 0 && <span className={css.headerCount}>{kbs.length}</span>}
+        </div>
+        <div className={css.headerActions}>
+          <Button variant="ghost" onClick={() => openModal({ kind: 'create-kb' })} title={t('createKb')} aria-label={t('createKb')}>+</Button>
+          <Button variant="ghost" onClick={() => openModal({ kind: 'mount-kb' })} title={t('mountKb')} aria-label={t('mountKb')}>
+            <FileTypeIcon kind="folder" size={14} />
+          </Button>
+        </div>
       </div>
 
-      {activeKb && activeKb.available && (
-        <div className={css.toolbar}>
-          <button type="button" className={css.toolbarBtn} onClick={() => openModal({ kind: 'create-note', dirPrefix: '' })}>
-            + {t('newNote')}
-          </button>
-          <button type="button" className={css.toolbarBtn} onClick={() => openModal({ kind: 'create-folder', dirPrefix: '' })}>
-            + {t('newFolder')}
-          </button>
-          <button type="button" className={css.toolbarBtn} onClick={() => uploadInputRef.current?.click()}>
-            ↑ {t('uploadSource')}
-          </button>
-          <input
-            ref={uploadInputRef}
-            className={css.hiddenInput}
-            type="file"
-            multiple
-            accept={SOURCE_ACCEPT}
-            onChange={handleFileInputChange}
-          />
-        </div>
-      )}
+      <input
+        ref={uploadInputRef}
+        className={css.hiddenInput}
+        type="file"
+        multiple
+        accept={SOURCE_ACCEPT}
+        onChange={handleFileInputChange}
+      />
 
-      <div className={css.treeScroll}>
-        {activeKb === null ? (
+      <div className={css.treeScroll} role="tree" aria-label={t('pageHeading')}>
+        {kbs.length === 0 ? (
           <div className={css.empty}>{t('noKbDesc')}</div>
-        ) : !activeKb.available ? (
-          <div className={css.empty}>{t('kbUnavailable')}: {activeKb.rootPath}</div>
-        ) : tree.length === 0 ? (
-          <div className={css.empty}>{t('emptyTree')}</div>
         ) : (
-          renderNodes(tree, 0)
+          kbs.map((kb) => {
+            const isOpen = expandedKbs.has(kb.id)
+            const isActiveKb = activeKbId === kb.id
+            const kbTree = treesByKb[kb.id]
+            const isLoading = loadingKbIds.has(kb.id)
+            const visibleTags = kb.tags.slice(0, MAX_INLINE_KB_TAGS)
+            const extraTagCount = kb.tags.length - visibleTags.length
+            return (
+              <div
+                key={kb.id}
+                className={`${css.kbSection} ${dragOverKbId === kb.id ? css.kbDropTarget : ''}`}
+                role="treeitem"
+                aria-expanded={isOpen}
+                onDragOver={(e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setDragOverSidebar(true)
+                  setDragOverKbId(kb.id)
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDragOverKbId(prev => (prev === kb.id ? null : prev))
+                  }
+                }}
+                onDrop={e => handleKbSectionDrop(kb, e)}
+              >
+                <div
+                  className={`${css.row} ${css.kbRow} ${isActiveKb ? css.kbRowActive : ''} ${!kb.available ? css.kbRowUnavailable : ''}`}
+                  style={{ '--omk-depth-indent': '6px' } as CSSProperties}
+                  title={buildKbTooltip(kb)}
+                  onClick={() => onToggleKb(kb.id)}
+                >
+                  <span className={css.chevron}>{isOpen ? '▾' : '▸'}</span>
+                  <KnowledgeGlyph size={15} />
+                  <span className={css.kbName}>{kb.name}</span>
+                  {visibleTags.length > 0 && (
+                    <span className={css.kbTags}>
+                      {visibleTags.map(tag => (
+                        <span key={tag} className={css.kbTag}>{tag}</span>
+                      ))}
+                      {extraTagCount > 0 && (
+                        <span className={css.kbTagMore}>+{extraTagCount}</span>
+                      )}
+                    </span>
+                  )}
+                  {!kb.available && <span className={css.unavailableBadge}>!</span>}
+                  <span className={css.rowActions} onClick={e => e.stopPropagation()}>
+                    {kb.available && (
+                      <>
+                        <button
+                          type="button"
+                          className={css.miniBtn}
+                          title={t('newNote')}
+                          aria-label={t('newNote')}
+                          onClick={() => openModal({ kind: 'create-note', kbId: kb.id, dirPrefix: '' })}
+                        >
+                          +
+                        </button>
+                        <button
+                          type="button"
+                          className={css.miniBtn}
+                          title={t('newFolder')}
+                          aria-label={t('newFolder')}
+                          onClick={() => openModal({ kind: 'create-folder', kbId: kb.id, dirPrefix: '' })}
+                        >
+                          /
+                        </button>
+                        <button
+                          type="button"
+                          className={css.miniBtn}
+                          title={t('uploadSource')}
+                          aria-label={t('uploadSource')}
+                          onClick={() => triggerUploadForKb(kb.id)}
+                        >
+                          ↑
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className={css.miniBtn}
+                      title={t('editKb')}
+                      aria-label={t('editKb')}
+                      onClick={() => openModal({ kind: 'edit-kb', kb })}
+                    >
+                      ✎
+                    </button>
+                    <button
+                      type="button"
+                      className={css.miniBtn}
+                      title={t('kbRemove')}
+                      aria-label={t('kbRemove')}
+                      onClick={() => openModal({ kind: 'remove-kb', kb })}
+                    >
+                      ×
+                    </button>
+                  </span>
+                </div>
+
+                {isOpen && (
+                  <div className={css.kbChildren} role="group">
+                    {!kb.available ? (
+                      <div className={css.kbNotice}>{t('kbUnavailable')}: {kb.rootPath}</div>
+                    ) : isLoading && kbTree === undefined ? (
+                      <div className={css.kbNotice}>{t('treeLoading')}</div>
+                    ) : (kbTree ?? []).length === 0 ? (
+                      <div className={css.kbNotice}>{t('emptyTree')}</div>
+                    ) : (
+                      renderNodes(kb.id, kbTree!, 1)
+                    )}
+                  </div>
+                )}
+              </div>
+            )
+          })
         )}
       </div>
 
@@ -396,11 +536,12 @@ export function SidebarTree({
           title={
             modal.kind === 'create-kb' ? t('createKb')
               : modal.kind === 'mount-kb' ? t('mountKb')
-                : modal.kind === 'remove-kb' ? t('kbRemove')
-                  : modal.kind === 'create-note' ? t('newNote')
-                    : modal.kind === 'create-folder' ? t('newFolder')
-                      : modal.kind === 'rename' ? t('rename')
-                        : t('delete')
+                : modal.kind === 'edit-kb' ? t('editKb')
+                  : modal.kind === 'remove-kb' ? t('kbRemove')
+                    : modal.kind === 'create-note' ? t('newNote')
+                      : modal.kind === 'create-folder' ? t('newFolder')
+                        : modal.kind === 'rename' ? t('rename')
+                          : t('delete')
           }
         >
           <form
@@ -410,28 +551,124 @@ export function SidebarTree({
               void handleSubmitModal()
             }}
           >
-            {(modal.kind === 'create-kb' || modal.kind === 'mount-kb') && (
+            {modal.kind === 'create-kb' && (
               <>
                 <label className={css.field}>
                   <span>{t('kbNameLabel')}</span>
-                  <Input data-modal-autofocus="" value={nameInput} onChange={e => setNameInput(e.target.value)} placeholder={t('kbNamePlaceholder')} />
+                  <Input
+                    data-modal-autofocus=""
+                    value={nameInput}
+                    onChange={e => setNameInput(e.target.value)}
+                    placeholder={t('kbNamePlaceholder')}
+                  />
                 </label>
-                {modal.kind === 'mount-kb' && (
-                  <label className={css.field}>
-                    <span>{t('kbPathLabel')}</span>
-                    <div className={css.pathRow}>
-                      <Input value={pathInput} onChange={e => setPathInput(e.target.value)} placeholder={t('kbPathPlaceholder')} />
-                      {canPickDirectory && onPickDirectory !== undefined && (
-                        <Button variant="outline" type="button" onClick={() => void handleBrowseFolder()}>
-                          {t('browseFolder')}
-                        </Button>
-                      )}
+                <label className={css.field}>
+                  <span>{t('kbTagsLabel')}</span>
+                  <Input
+                    value={tagsInput}
+                    onChange={e => setTagsInput(e.target.value)}
+                    placeholder={t('kbTagsPlaceholder')}
+                  />
+                  <span className={css.fieldHint}>{t('kbTagsHint')}</span>
+                  {parsedTagsPreview.length > 0 && (
+                    <div className={css.tagPreviewRow}>
+                      {parsedTagsPreview.map(tag => (
+                        <span key={tag} className={css.kbTag}>{tag}</span>
+                      ))}
                     </div>
-                  </label>
-                )}
+                  )}
+                </label>
                 <label className={css.field}>
                   <span>{t('kbDescLabel')}</span>
-                  <Input value={descInput} onChange={e => setDescInput(e.target.value)} placeholder={t('kbDescPlaceholder')} />
+                  <Input
+                    value={descInput}
+                    onChange={e => setDescInput(e.target.value)}
+                    placeholder={t('kbDescPlaceholder')}
+                  />
+                </label>
+              </>
+            )}
+
+            {modal.kind === 'mount-kb' && (
+              <>
+                <label className={css.field}>
+                  <span>{t('kbPathLabel')}</span>
+                  <div className={css.pathRow}>
+                    <Input
+                      data-modal-autofocus=""
+                      value={pathInput}
+                      onChange={e => setPathInput(e.target.value)}
+                      placeholder={t('kbPathPlaceholder')}
+                    />
+                    {canPickDirectory && onPickDirectory !== undefined && (
+                      <Button variant="outline" type="button" onClick={() => void handleBrowseFolder()}>
+                        {t('browseFolder')}
+                      </Button>
+                    )}
+                  </div>
+                  {derivedMountName !== '' && (
+                    <span className={css.derivedNameHint}>
+                      {t('kbDerivedNameHint', { name: derivedMountName })}
+                    </span>
+                  )}
+                </label>
+                <label className={css.field}>
+                  <span>{t('kbTagsLabel')}</span>
+                  <Input
+                    value={tagsInput}
+                    onChange={e => setTagsInput(e.target.value)}
+                    placeholder={t('kbTagsPlaceholder')}
+                  />
+                  <span className={css.fieldHint}>{t('kbTagsHint')}</span>
+                  {parsedTagsPreview.length > 0 && (
+                    <div className={css.tagPreviewRow}>
+                      {parsedTagsPreview.map(tag => (
+                        <span key={tag} className={css.kbTag}>{tag}</span>
+                      ))}
+                    </div>
+                  )}
+                </label>
+                <label className={css.field}>
+                  <span>{t('kbDescLabel')}</span>
+                  <Input
+                    value={descInput}
+                    onChange={e => setDescInput(e.target.value)}
+                    placeholder={t('kbDescPlaceholder')}
+                  />
+                </label>
+              </>
+            )}
+
+            {modal.kind === 'edit-kb' && (
+              <>
+                <div className={css.editKbMeta}>
+                  <span className={css.editKbName}>{modal.kb.name}</span>
+                  <span className={css.editKbPath}>{modal.kb.rootPath}</span>
+                </div>
+                <label className={css.field}>
+                  <span>{t('kbTagsLabel')}</span>
+                  <Input
+                    data-modal-autofocus=""
+                    value={tagsInput}
+                    onChange={e => setTagsInput(e.target.value)}
+                    placeholder={t('kbTagsPlaceholder')}
+                  />
+                  <span className={css.fieldHint}>{t('kbTagsHint')}</span>
+                  {parsedTagsPreview.length > 0 && (
+                    <div className={css.tagPreviewRow}>
+                      {parsedTagsPreview.map(tag => (
+                        <span key={tag} className={css.kbTag}>{tag}</span>
+                      ))}
+                    </div>
+                  )}
+                </label>
+                <label className={css.field}>
+                  <span>{t('kbDescLabel')}</span>
+                  <Input
+                    value={descInput}
+                    onChange={e => setDescInput(e.target.value)}
+                    placeholder={t('kbDescPlaceholder')}
+                  />
                 </label>
               </>
             )}

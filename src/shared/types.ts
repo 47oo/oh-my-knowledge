@@ -21,6 +21,7 @@ export interface KnowledgeBaseRecord {
   readonly id: KnowledgeBaseId
   readonly name: string
   readonly description: string
+  readonly tags: readonly string[]
   readonly rootPath: string
   readonly kind: KnowledgeBaseKind
   readonly assetsDir: string

@@ -185,6 +185,7 @@ export function apply(ctx: ClientContext): void {
     setSelection: sel => nav.setSelection(sel),
     requestAiPrompt: prompt => nav.requestAiPrompt(prompt),
     clearDeletedPath: (kbId, path) => nav.clearDeletedPath(kbId, path),
+    clearRemovedKb: kbId => nav.clearRemovedKb(kbId),
     renamePath: (kbId, fromPath, toPath) => nav.renamePath(kbId, fromPath, toPath),
   }
 

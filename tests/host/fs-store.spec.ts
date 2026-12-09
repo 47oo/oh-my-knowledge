@@ -29,6 +29,7 @@ describe('fs-store (M1)', () => {
       id: 'kb_test' as KnowledgeBaseId,
       name: 'Test KB',
       description: '',
+      tags: [],
       rootPath: rootDir,
       kind: 'managed',
       assetsDir: 'assets',

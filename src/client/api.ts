@@ -116,21 +116,21 @@ export class KnowledgeClientApi {
   }
 
   createKnowledgeBase(
-    input: { name: string; description?: string; assetsDir?: string; initReadme?: boolean },
+    input: { name: string; description?: string; tags?: string | readonly string[]; assetsDir?: string; initReadme?: boolean },
     signal?: AbortSignal,
   ): Promise<KnowledgeBaseRecord> {
     return this.call(KB_RPC_METHODS.kbCreate, input, signal)
   }
 
   mountKnowledgeBase(
-    input: { name: string; rootPath: string; description?: string; assetsDir?: string },
+    input: { name?: string; rootPath: string; description?: string; tags?: string | readonly string[]; assetsDir?: string },
     signal?: AbortSignal,
   ): Promise<KnowledgeBaseRecord> {
     return this.call(KB_RPC_METHODS.kbMount, input, signal)
   }
 
   updateKnowledgeBase(
-    input: { kbId: KnowledgeBaseId; name?: string; description?: string; rootPath?: string; assetsDir?: string },
+    input: { kbId: KnowledgeBaseId; name?: string; description?: string; tags?: string | readonly string[]; rootPath?: string; assetsDir?: string },
     signal?: AbortSignal,
   ): Promise<KnowledgeBaseRecord> {
     return this.call(KB_RPC_METHODS.kbUpdate, input, signal)

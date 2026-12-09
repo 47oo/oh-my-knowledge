@@ -76,4 +76,18 @@ describe('KnowledgeNavigationStore', () => {
     expect(nav.getSnapshot().activeTarget).toBeNull()
     expect(nav.getSnapshot().history.map(item => item.path)).toEqual(['guides/a.md'])
   })
+
+  it('keeps active document open when selecting another KB in the multi-KB tree and clears state on KB removal', () => {
+    const nav = new KnowledgeNavigationStore()
+    nav.openTarget({ kbId: KB_A, path: 'notes.md' as DocPath, fileKind: 'markdown' })
+    nav.selectKb(KB_B)
+    expect(nav.getSnapshot().activeKbId).toBe(KB_B)
+    expect(nav.getSnapshot().activeTarget?.kbId).toBe(KB_A)
+    expect(nav.getSnapshot().activeTarget?.path).toBe('notes.md')
+
+    nav.clearRemovedKb(KB_A)
+    expect(nav.getSnapshot().activeTarget).toBeNull()
+    expect(nav.getSnapshot().history).toEqual([])
+    expect(nav.getSnapshot().activeKbId).toBe(KB_B)
+  })
 })

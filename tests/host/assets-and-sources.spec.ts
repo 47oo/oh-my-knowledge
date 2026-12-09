@@ -37,6 +37,7 @@ describe('assets and reference sources (M1)', () => {
       id: 'kb_assets' as KnowledgeBaseId,
       name: 'Assets KB',
       description: '',
+      tags: [],
       rootPath: rootDir,
       kind: 'managed',
       assetsDir: 'assets',
