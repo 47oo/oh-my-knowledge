@@ -1,5 +1,9 @@
-import ExcelJS from 'exceljs'
+import { createRequire } from 'node:module'
+import type ExcelJS from 'exceljs'
 import type { ExtractedSection, ExtractedSheetInfo, ExtractedSourceDocument, TablePageData } from './types.ts'
+
+// Load ExcelJS's CommonJS exports directly, avoiding host ESM interop wrappers.
+const { Workbook } = createRequire(import.meta.url)('exceljs') as typeof ExcelJS
 
 function cellToString(value: ExcelJS.CellValue): string {
   if (value === null || value === undefined) return ''
@@ -19,7 +23,7 @@ function cellToString(value: ExcelJS.CellValue): string {
 }
 
 async function loadWorkbook(bytes: Uint8Array): Promise<ExcelJS.Workbook> {
-  const workbook = new ExcelJS.Workbook()
+  const workbook = new Workbook()
   const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
   await workbook.xlsx.load(arrayBuffer)
   return workbook
