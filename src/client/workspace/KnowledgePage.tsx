@@ -6,7 +6,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, KnowledgeFileKind, TreeNode } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
-import type { SourceFileSaveResult } from '../desktop.ts'
+import type { PickDirectory, SourceFileSaveResult } from '../desktop.ts'
 import type { NS } from '../locales.ts'
 import type { ActiveEditorSelection, KnowledgeNavigationState, KnowledgeNavTarget } from '../store.ts'
 import { EditorPane } from './EditorPane.tsx'
@@ -41,7 +41,7 @@ export interface KnowledgeDesktopState {
 
 /** Desktop/Host platform actions injected into {@link KnowledgePage}. */
 export interface KnowledgeDesktopActions {
-  readonly pickDirectory: () => Promise<string | null>
+  readonly pickDirectory: PickDirectory
   readonly saveSourceFile: (options: {
     readonly url: string
     readonly filename: string

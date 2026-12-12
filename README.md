@@ -66,6 +66,8 @@ dsh plugin --profile desktop add /absolute/path/to/oh-my-knowledge-0.1.0.tgz
 
 Once enabled, a **Knowledge base** entry appears in the left navigation rail, and a **Knowledge bases** picker appears in the Main Chat composer. Both DSH Web and DSH Desktop share the same `~/.dsh/knowledge/` and `~/.dsh/storage/oh-my-knowledge/` data directories.
 
+In DSH Web, **Mount local folder → Browse...** selects a folder on the machine running DSH. The host opens either an in-page browser or its native chooser. You can also enter an absolute host path. The picker quotes names with leading or trailing whitespace to distinguish them. Enter the actual path without the display quotes. **Select this folder** fills in the path and **Confirm** mounts it.
+
 ## Configuration
 
 Optional settings can be customized in your DSH profile's `cordis.yml` under `oh-my-knowledge`:
@@ -90,7 +92,10 @@ pnpm run typecheck   # Typecheck Host and Client compiler faces
 pnpm run build       # Emit types + Host ESM bundle + Client DSH bundle
 pnpm run test        # Run source-plane unit, extractor, search, and agent tests
 pnpm run test:bundle # Run built-artifact bundle verification (after pnpm run build)
+pnpm run test:picker # Exercise the built plugin in an isolated DSH Web profile
 pnpm run clean       # Remove build outputs
 ```
+
+The picker test uses the built CLI and Web app in `../deepseek-harness` and that workspace's Playwright Chromium installation.
 
 Architecture & design specification: [docs/design.md](docs/design.md).

@@ -63,6 +63,7 @@
     "build": "pnpm run build:types && pnpm run build:bundle",
     "test": "vitest run --exclude tests/client/bundle.spec.ts",
     "test:bundle": "vitest run tests/client/bundle.spec.ts",
+    "test:picker": "node --test tests/client/folder-picker.e2e.mjs",
     "test:all": "pnpm run test && pnpm run build && pnpm run test:bundle",
     "test:watch": "vitest",
     "clean": "rm -rf lib coverage"

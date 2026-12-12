@@ -329,7 +329,7 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
         listKnowledgeBases(): Promise<unknown[]>
       }
       navActions?: unknown
-      desktop?: unknown
+      desktop?: { pickDirectory(path?: string): Promise<unknown> }
       hooks?: {
         nav?: { getSnapshot(): unknown }
         desktopState?: { getSnapshot(): { connectionGeneration: number; canPickDirectory: boolean; canSaveAs: boolean } }
@@ -370,7 +370,9 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
     themeChangeHandlers[0]!({ active: { colorScheme: 'dark' } })
     expect(injected?.hooks?.colorScheme?.getSnapshot()).toBe('dark')
 
-    optionalServices.uiWorkspace = { pickDirectory: async () => '/tmp/kb' }
+    optionalServices.uiWorkspace = {
+      listDirectory: async (path = '/home') => ({ path, entries: [], crumbs: [], truncated: false }),
+    }
     optionalServices.fileActions = { canSaveAs: true, save: async () => ({ status: 'cancelled' }) }
     optionalServices.theme = { getTheme: () => ({ active: { colorScheme: 'light' } }) }
     injectedWatchers.get('uiWorkspace')?.()
@@ -383,6 +385,9 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
       canSaveAs: true,
     })
     expect(injected?.hooks?.colorScheme?.getSnapshot()).toBe('light')
+
+    expect(await injected.desktop!.pickDirectory()).toMatchObject({ path: '/home' })
+    expect(await injected.desktop!.pickDirectory('/home/docs')).toMatchObject({ path: '/home/docs' })
 
     for (const dispose of cleanups) dispose()
     expect(appendedHeadNodes.every(node => node.removed)).toBe(true)

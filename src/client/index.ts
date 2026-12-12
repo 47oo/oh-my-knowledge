@@ -229,7 +229,7 @@ export function apply(ctx: ClientContext): void {
       colorScheme: colorSchemeStore,
     },
     desktop: {
-      pickDirectory: () => pickLocalDirectory(getUiWorkspace()),
+      pickDirectory: (path, signal) => pickLocalDirectory(getUiWorkspace(), undefined, path, signal),
       saveSourceFile: options => saveReferenceFile({ ...options, fileActions: getFileActions() }),
     },
   }

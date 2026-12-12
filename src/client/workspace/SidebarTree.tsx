@@ -4,8 +4,9 @@ import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { formatKnowledgeBaseTags, normalizeManagedFolderName, parseKnowledgeBaseTags } from '../../shared/tags.ts'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, KnowledgeFileKind, TreeNode } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
-import { basenameOfLocalPath, extractDroppedLocalFolder } from '../desktop.ts'
+import { basenameOfLocalPath, extractDroppedLocalFolder, folderLabel, type PickDirectory } from '../desktop.ts'
 import type { NS } from '../locales.ts'
+import { FolderPicker } from './FolderPicker.tsx'
 import { KnowledgeGlyph } from './KnowledgeIcon.tsx'
 import css from './SidebarTree.module.css'
 
@@ -22,7 +23,7 @@ export interface SidebarTreeProps {
   readonly expandedFolders: ReadonlySet<string>
   readonly t: TranslateNS<typeof NS>
   readonly canPickDirectory?: boolean
-  readonly onPickDirectory?: () => Promise<string | null>
+  readonly onPickDirectory?: PickDirectory
   readonly onToggleKb: (kbId: KnowledgeBaseId) => void
   readonly onToggleFolder: (kbId: KnowledgeBaseId, folderPath: DocPath) => void
   readonly onExpandKbPath: (kbId: KnowledgeBaseId, targetPath?: string, includeLeaf?: boolean) => void
@@ -148,20 +149,6 @@ export function SidebarTree({
     setModal(next)
   }
 
-  const handleBrowseFolder = async () => {
-    if (onPickDirectory === undefined) return
-    try {
-      const picked = await onPickDirectory()
-      if (picked === null || picked.trim() === '') return
-      setPathInput(picked)
-      setModalError(null)
-    } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : String(error)
-      setModalError(msg)
-      onError(msg)
-    }
-  }
-
   const handleUploadFiles = async (kbId: KnowledgeBaseId, files: FileList | readonly File[], dirPath = '') => {
     const list = Array.from(files)
     if (list.length === 0) return
@@ -251,7 +238,7 @@ export function SidebarTree({
         await onRefreshKbs(created.id)
       } else if (modal.kind === 'mount-kb') {
         const mounted = await api.mountKnowledgeBase({
-          rootPath: pathInput.trim(),
+          rootPath: pathInput,
           tags: tagsInput,
           description: descInput.trim(),
         })
@@ -530,7 +517,7 @@ export function SidebarTree({
                 >
                   <span className={css.chevron}>{isOpen ? '▾' : '▸'}</span>
                   <KnowledgeGlyph size={15} />
-                  <span className={css.kbName}>{kb.name}</span>
+                  <span className={css.kbName}>{folderLabel(kb.name)}</span>
                   {visibleTags.length > 0 && (
                     <span className={css.kbTags}>
                       {visibleTags.map(tag => (
@@ -668,10 +655,11 @@ export function SidebarTree({
 
             {modal.kind === 'mount-kb' && (
               <>
-                <label className={css.field}>
+                <div className={css.field}>
                   <span>{t('kbPathLabel')}</span>
                   <div className={css.pathRow}>
                     <Input
+                      aria-label={t('kbPathLabel')}
                       data-modal-autofocus=""
                       value={pathInput}
                       onChange={(e) => {
@@ -681,17 +669,23 @@ export function SidebarTree({
                       placeholder={t('kbPathPlaceholder')}
                     />
                     {canPickDirectory && onPickDirectory !== undefined && (
-                      <Button variant="outline" type="button" onClick={() => void handleBrowseFolder()}>
-                        {t('browseFolder')}
-                      </Button>
+                      <FolderPicker
+                        t={t}
+                        pickDirectory={onPickDirectory}
+                        disabled={submitting}
+                        onPicked={path => {
+                          setPathInput(path)
+                          setModalError(null)
+                        }}
+                      />
                     )}
                   </div>
                   {derivedMountName !== '' && (
                     <span className={css.derivedNameHint}>
-                      {t('kbDerivedNameHint', { name: derivedMountName })}
+                      {t('kbDerivedNameHint', { name: folderLabel(derivedMountName) })}
                     </span>
                   )}
-                </label>
+                </div>
                 {renderKbMetadataFields(false)}
               </>
             )}

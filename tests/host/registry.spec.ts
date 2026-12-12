@@ -5,6 +5,7 @@ import { basename, dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { resolveKnowledgeConfig } from '../../src/host/config.ts'
 import { createFileRegistryStore, KnowledgeBaseRegistry } from '../../src/host/registry.ts'
+import { kbMountRequestSchema, kbUpdateRequestSchema } from '../../src/shared/protocol.ts'
 import {
   formatKnowledgeBaseTags,
   normalizeManagedFolderName,
@@ -58,6 +59,14 @@ describe('KnowledgeBaseRegistry (M1)', () => {
     const removedManaged = await registry.remove(managed.id, { deleteFiles: true })
     expect(removedManaged.deletedFiles).toBe(true)
     expect(existsSync(managed.rootPath)).toBe(false)
+  })
+
+  it('preserves exact mount and relocation paths, rejecting whitespace-only input', () => {
+    const rootPath = mountedDir + ' '
+    expect(kbMountRequestSchema.parse({ rootPath }).rootPath).toBe(rootPath)
+    expect(kbUpdateRequestSchema.parse({ kbId: 'kb_1', rootPath }).rootPath).toBe(rootPath)
+    expect(kbMountRequestSchema.safeParse({ rootPath: '  ' }).success).toBe(false)
+    expect(kbUpdateRequestSchema.safeParse({ kbId: 'kb_1', rootPath: '  ' }).success).toBe(false)
   })
 
   it('marks unavailable mounted directories without failing list()', async () => {

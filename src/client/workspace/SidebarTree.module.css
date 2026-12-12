@@ -428,3 +428,44 @@
   outline: 2px dashed var(--dsw-alias-state-business-primary);
   outline-offset: -4px;
 }
+
+.pickerDialog {
+  max-height: 100%;
+}
+
+.pickerContent {
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.folderList {
+  height: min(32vh, 260px);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.folderList button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  text-align: start;
+  white-space: break-spaces;
+  cursor: pointer;
+}
+
+.folderList button:enabled:hover,
+.folderList button:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.folderList button:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: -2px;
+}

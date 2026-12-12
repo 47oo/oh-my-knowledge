@@ -26,6 +26,7 @@ describe('desktop client bridges', () => {
 
   it('extracts folder display names across POSIX and Windows paths', () => {
     expect(basenameOfLocalPath('/Users/alice/Documents/Vault/')).toBe('Vault')
+    expect(basenameOfLocalPath('/home/notes ')).toBe('notes ')
     expect(basenameOfLocalPath('C:\\Users\\Alice\\My Notes\\')).toBe('My Notes')
     expect(basenameOfLocalPath('C:\\')).toBe('')
     expect(basenameOfLocalPath('/')).toBe('')
@@ -54,6 +55,39 @@ describe('desktop client bridges', () => {
     expect(await pickLocalDirectory(undefined, { location: { protocol: 'http:' } })).toBeNull()
   })
 
+  it('browses Host directories on Web even when the native method is present', async () => {
+    const listing = { path: 'D:\\资料', entries: [], crumbs: [], truncated: false }
+    const listDirectory = vi.fn(async () => listing)
+    const pickDirectory = vi.fn(async () => null)
+    const signal = new AbortController().signal
+    expect(hasDirectoryPicker({ listDirectory })).toBe(true)
+    expect(await pickLocalDirectory({ listDirectory, pickDirectory }, {}, listing.path, signal)).toBe(listing)
+    expect(listDirectory).toHaveBeenCalledWith(listing.path, signal)
+    expect(pickDirectory).not.toHaveBeenCalled()
+
+    const win = { __DSH_DIRECTORY_PICKER__: { pick: pickDirectory } }
+    expect(await pickLocalDirectory({ listDirectory }, win)).toBeNull()
+    expect(listDirectory).toHaveBeenCalledTimes(1)
+  })
+
+  it('only falls back to the Host chooser for a native-only capability and respects cancellation', async () => {
+    const native = { rpcError: { code: 'directory-picker/unavailable', details: { capability: 'native' } } }
+    const pickDirectory = vi.fn(async () => '/host/docs')
+    const listDirectory = vi.fn().mockRejectedValue(native)
+    const workspace = { listDirectory, pickDirectory }
+    expect(await pickLocalDirectory(workspace)).toBe('/host/docs')
+
+    const denied = { rpcError: { code: 'directory-picker/unreadable' } }
+    listDirectory.mockRejectedValueOnce(denied)
+    await expect(pickLocalDirectory(workspace)).rejects.toBe(denied)
+
+    const controller = new AbortController()
+    const pending = pickLocalDirectory(workspace, {}, undefined, controller.signal)
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(pickDirectory).toHaveBeenCalledTimes(1)
+  })
+
   it('detects dropped local folders in Desktop via __DSH_HOST_PATHS__ and ignores regular files', () => {
     const fakeFolder = { name: 'TeamDocs' } as File
     const fakePdf = { name: 'report.pdf' } as File
@@ -73,6 +107,11 @@ describe('desktop client bridges', () => {
       files: [fakeFolder],
     }, desktopWin)
     expect(folderDrop).toEqual({ rootPath: 'D:\\Work\\TeamDocs', name: 'TeamDocs' })
+    expect(extractDroppedLocalFolder({
+      items: [{ kind: 'file', webkitGetAsEntry: () => ({ isDirectory: true }), getAsFile: () => fakeFolder }],
+    }, { __DSH_HOST_PATHS__: { pathFor: () => '/home/notes ' } })).toEqual({
+      rootPath: '/home/notes ', name: 'notes ',
+    })
 
     // Regular file drop returns null so upload flow runs normally
     const fileDrop = extractDroppedLocalFolder({

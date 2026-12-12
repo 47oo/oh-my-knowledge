@@ -562,7 +562,7 @@ appendPluginRecord(session, 'plugin:oh-my-knowledge/bindings', {
 - **运行时 UI 字典**：注册 `ohMyKnowledge` 命名空间到 `ctx.locale`，所有按钮、菜单、占位符、错误提示均走 `t(...)`，杜绝硬编码中文或英文。
 - **视觉规范**：完全消费 DSH 现有 `--dsw-*` CSS 变量与字体/字号/圆角令牌，复用 `dsh-client-ui-primitives/client` 控件，同时在明暗主题与窄屏抽屉下表现一致。
 - **DSH Desktop（Electron）适配与原生桥接**：
-  - 复用 `dsh.client.platform: "web"` 并在 `dsh-app://app/` 下自动启用桌面桥接（`src/client/desktop.ts`）：挂载本地知识库优先调用 `window.__DSH_DIRECTORY_PICKER__.pick()`（Web 回退 `ctx.uiWorkspace?.pickDirectory()`），侧边栏拖入本地文件夹通过 `window.__DSH_HOST_PATHS__.pathFor()` 预填挂载弹窗，资料文件保存对接 `ctx.fileActions` / `window.dshDesktop.fileActions.save`（`mode: 'saveAs'`，通过受控 `blob:` URL 传递认证字节）。
+  - 复用 `dsh.client.platform: "web"` 并在 `dsh-app://app/` 下自动启用桌面桥接（`src/client/desktop.ts`）：挂载本地知识库优先调用 `window.__DSH_DIRECTORY_PICKER__.pick()`。Web 通过 `ctx.uiWorkspace.listDirectory()` 逐级浏览宿主目录，仅在宿主使用原生选择器或旧版服务没有列表接口时调用 `pickDirectory()`。侧边栏拖入本地文件夹通过 `window.__DSH_HOST_PATHS__.pathFor()` 预填挂载弹窗，资料文件保存对接 `ctx.fileActions` / `window.dshDesktop.fileActions.save`（`mode: 'saveAs'`，通过受控 `blob:` URL 传递认证字节）。
   - 在 `dsh-app:` 协议下，Markdown 本地图片与 PDF / Office 转 PDF 预览统一通过 `fetch()` 拉取并转为生命周期受控的 `blob:` URL，失败自动降级展示结构化提取文本；监听 `connection/reset` 在桌面休眠唤醒或 Host 重连后自动重建 SSE 订阅与状态刷新。
   - 窗口标题栏与跨平台文件系统兼容：Windows（`html[data-windows-titlebar]`）与 macOS 全屏（`html[data-platform='darwin'][data-fullscreen]`）消除重复顶部留白，macOS 窗口态顶条启用 `-webkit-app-region: drag` 与折叠侧栏安全区避让；Host 侧加固大小写不敏感重命名（两段式安全改名）、Windows `rename` 瞬时锁重试与盘符大小写一致性。
 

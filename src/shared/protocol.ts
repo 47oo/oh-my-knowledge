@@ -97,9 +97,12 @@ export const kbCreateRequestSchema = z.object({
   initReadme: z.boolean().optional(),
 })
 
+// Whitespace can distinguish two directories on the Host.
+const rootPathSchema = z.string().refine(path => path.trim() !== '')
+
 export const kbMountRequestSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
-  rootPath: z.string().trim().min(1),
+  rootPath: rootPathSchema,
   description: z.string().trim().max(500).optional(),
   tags: tagsInputSchema.optional(),
   assetsDir: z.string().trim().min(1).max(120).optional(),
@@ -110,7 +113,7 @@ export const kbUpdateRequestSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   description: z.string().trim().max(500).optional(),
   tags: tagsInputSchema.optional(),
-  rootPath: z.string().trim().min(1).optional(),
+  rootPath: rootPathSchema.optional(),
   assetsDir: z.string().trim().min(1).max(120).optional(),
 })
 

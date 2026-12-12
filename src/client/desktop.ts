@@ -42,9 +42,20 @@ export interface DshDesktopWindowLike {
   }
 }
 
+/** Paths and ancestry come from the Host, whose OS may differ from the browser's. */
+export interface HostDirectoryListing {
+  readonly path: string
+  readonly crumbs: readonly { readonly path: string }[]
+  readonly entries: readonly { readonly path: string; readonly name: string; readonly hidden: boolean }[]
+  readonly truncated: boolean
+}
+
+export type PickDirectory = (path?: string, signal?: AbortSignal) => Promise<HostDirectoryListing | string | null>
+
 /** Subset of `ctx.get('uiWorkspace')` used for Web Host directory picking. */
 export interface UiWorkspaceDirectoryPickerLike {
   pickDirectory?(): Promise<string | null>
+  listDirectory?(path?: string, signal?: AbortSignal): Promise<HostDirectoryListing>
 }
 
 /** Subset of browser `DataTransfer` used for Desktop folder drag-and-drop detection. */
@@ -88,13 +99,23 @@ export function isDesktopApp(win: DshDesktopWindowLike | undefined = defaultWind
 /**
  * Return the final folder/file name of a POSIX or Windows absolute path.
  * @param localPath - host OS directory path.
- * @returns trimmed display basename, or empty string for root paths.
+ * @returns display basename with whitespace preserved, or empty string for root paths.
  */
 export function basenameOfLocalPath(localPath: string): string {
-  const normalized = localPath.trim().replaceAll('\\', '/').replace(/\/+$/, '')
+  const normalized = localPath.replaceAll('\\', '/').replace(/\/+$/, '')
   if (normalized === '' || /^[A-Za-z]:$/.test(normalized)) return ''
   const idx = normalized.lastIndexOf('/')
   return idx < 0 ? normalized : normalized.slice(idx + 1)
+}
+
+/** Quote names with invisible edges for display only. */
+export function folderLabel(name: string): string {
+  return name.trim() === name ? name : JSON.stringify(name)
+}
+
+/** DSH errors cross bundle boundaries, so use the wire code instead of class identity. */
+export function directoryFailure(reason: unknown) {
+  return (reason as { rpcError?: { code?: string; details?: { capability?: string } } } | null)?.rpcError
 }
 
 /**
@@ -108,21 +129,34 @@ export function hasDirectoryPicker(
   win: DshDesktopWindowLike | undefined = defaultWindow(),
 ): boolean {
   return typeof win?.__DSH_DIRECTORY_PICKER__?.pick === 'function'
+    || typeof uiWorkspace?.listDirectory === 'function'
     || typeof uiWorkspace?.pickDirectory === 'function'
 }
 
 /**
- * Open the native OS directory picker (Desktop preload first, then Web Host `uiWorkspace` fallback).
- * @param uiWorkspace - optional DSH `uiWorkspace` service.
- * @param win - optional window override for tests.
- * @returns selected absolute directory path, or null when cancelled or unavailable.
+ * Desktop owns its dialog. On Web, uiWorkspace can expose both methods even
+ * though the Host serves only one. Only listDirectory preserves structured
+ * capability errors, so try it first and never retry access errors as picks.
  */
 export async function pickLocalDirectory(
   uiWorkspace?: UiWorkspaceDirectoryPickerLike,
   win: DshDesktopWindowLike | undefined = defaultWindow(),
-): Promise<string | null> {
+  path?: string,
+  signal?: AbortSignal,
+): Promise<HostDirectoryListing | string | null> {
+  signal?.throwIfAborted()
   if (typeof win?.__DSH_DIRECTORY_PICKER__?.pick === 'function') {
     return await win.__DSH_DIRECTORY_PICKER__.pick()
+  }
+  if (typeof uiWorkspace?.listDirectory === 'function') {
+    try {
+      return await uiWorkspace.listDirectory(path, signal)
+    } catch (error) {
+      signal?.throwIfAborted()
+      const failure = directoryFailure(error)
+      if (failure?.code !== 'directory-picker/unavailable' || failure.details?.capability !== 'native'
+        || typeof uiWorkspace.pickDirectory !== 'function') throw error
+    }
   }
   if (typeof uiWorkspace?.pickDirectory === 'function') {
     return await uiWorkspace.pickDirectory()
@@ -162,10 +196,9 @@ export function extractDroppedLocalFolder(
       // Non-native or virtual File instances have no local host path.
       continue
     }
-    const trimmed = hostPath.trim()
-    if (trimmed === '') continue
-    const suggestedName = basenameOfLocalPath(trimmed) || entry.name || ''
-    return { rootPath: trimmed, name: suggestedName }
+    if (hostPath.trim() === '') continue
+    const suggestedName = basenameOfLocalPath(hostPath) || entry.name || ''
+    return { rootPath: hostPath, name: suggestedName }
   }
 
   return null
