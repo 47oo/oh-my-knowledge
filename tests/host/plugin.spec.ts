@@ -1,6 +1,8 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
 import * as plugin from '../../src/index.ts'
@@ -27,8 +29,11 @@ describe('oh-my-knowledge Host plugin (M0)', () => {
     expect(() => resolveKnowledgeConfig({ maxImageBytes: 10 })).toThrow(/maxImageBytes/)
   })
 
-  it('registers /oh-my-knowledge RPC channel, enforces owner principal, and cleans up on dispose', async () => {
+  it('registers /oh-my-knowledge RPC channel, enforces owner principal, and cleans up on dispose', async (t) => {
     const ctx = new Context()
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    t.onTestFinished(() => ctx.fiber.dispose())
     const handlers = new Map<string, RpcHandler>()
 
     const connectionStub = {
@@ -190,6 +195,8 @@ describe('oh-my-knowledge Host plugin (M0)', () => {
     }
 
     const ctx = new Context()
+    await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     const origFetch = globalThis.fetch
     try {
       ctx.provide('credentials' as never, {} as never)
@@ -241,6 +248,7 @@ describe('oh-my-knowledge Host plugin (M0)', () => {
       await connFiber.dispose()
       await webFiber.dispose()
     } finally {
+      await ctx.fiber.dispose()
       globalThis.fetch = origFetch
       if (prevDshHome === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = prevDshHome

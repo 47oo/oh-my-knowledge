@@ -18,6 +18,36 @@ interface RegisteredClientModule {
 }
 
 describe('oh-my-knowledge package & client bundle (M0)', () => {
+  it('activates the built host entry with the installed DSH runtime in native Node ESM', () => {
+    execFileSync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict'
+      import { mkdtemp, rm } from 'node:fs/promises'
+      import { tmpdir } from 'node:os'
+      import { join } from 'node:path'
+      import { Context } from '@deepseek-ai/cordis'
+      import { MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+      import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+      import * as plugin from 'oh-my-knowledge'
+      assert.equal(plugin.name, 'oh-my-knowledge')
+      assert.ok(plugin.inject.includes('sessionProjections'))
+      const host = new Context()
+      const home = await mkdtemp(join(tmpdir(), 'omk-entry-'))
+      process.env.DSH_HOME = home
+      try {
+        await host.plugin(MemorySessionDataService)
+        await host.plugin(SessionProjectionRegistry)
+        let registered = false
+        host.provide('webServer', {})
+        host.provide('connection', { rpc: { handle() { registered = true; return () => {} } } })
+        await host.plugin(plugin)
+        assert.ok(registered)
+      } finally {
+        await host.fiber.dispose()
+        await rm(home, { recursive: true, force: true })
+      }
+    `], { cwd: ROOT, stdio: 'pipe' })
+  })
+
   it('declares valid DSH bundle, client entry, and bilingual plugin metadata', () => {
     const manifest = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')) as {
       name: string
@@ -51,6 +81,7 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
       '@deepseek-ai/dsh-error': expect.any(String),
       '@deepseek-ai/dsh-tools': expect.any(String),
       '@deepseek-ai/dsh-session': expect.any(String),
+      '@deepseek-ai/dsh-session-store': expect.any(String),
     })
 
     if (existsSync(resolve(ROOT, '.git'))) {

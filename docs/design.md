@@ -506,12 +506,12 @@ appendPluginRecord(session, 'plugin:oh-my-knowledge/bindings', {
 | `kb_write` | 整篇覆写指定 `.md` 文件 | 仅限 `.md`；记录修改前完整内容快照，支持一键回滚 |
 | `kb_create` | 新建 `.md` 文件（自动创建中间目录，若目标已存在则拒绝覆写） | 仅限 `.md`；记录 `editId`（撤销时安全删除该新建文件） |
 | `kb_move` | 重命名或移动 `.md` 文件（可选更新库内相对引用） | 仅限 `.md`；记录旧路径与新路径快照，支持一键还原 |
-| `kb_delete` | 删除指定 `.md` 文件 | 仅限 `.md`；**强制二次确认**（接入 DSH 审批/确认机制，明确展示将删除的文件路径与摘要）；确认删除后仍将原内容归档至 `UndoLog` 以便误操作恢复 |
+| `kb_delete` | 删除整理权限允许的文件 | 默认仅限 `.md`。必须获得 DSH 单次审批，审批不可用、预览后路径或版本变化、文件超过 `maxSourceFileBytes` 时拒绝删除。 |
 
 ### 7.5 即时生效、Diff 展示与一键撤销
 
-- 每次 `kb_edit` / `kb_write` / `kb_create` / `kb_move` / `kb_delete` 执行成功后：
-  1. Host 将 `{ editId, kbId, op, path, beforeContent, afterContent, createdAt }` 存入 `UndoLog`（按会话/知识库保留最近 N 条，支持持久化至插件缓存目录以便刷新后仍可撤销）。
+- `kb_edit`、`kb_write`、`kb_create`、`kb_move` 和 `kb_delete` 共用以下流程。
+  1. Host 在插件缓存的 `undo-pending/` 中保存恢复记录，二进制备份存入 `undo-blobs/`。备份成功后才执行文件操作，成功后将记录写入 `UndoLog`，跨库保留最近 200 条。若文件已更改但日志写入失败，保留恢复记录并报告位置。
   2. Host 通过 SSE 推送 `doc/changed` 事件，若该文件正是用户当前打开的文档且无未保存手动冲突，编辑器立即平滑更新内容并短暂高亮变更区域。
   3. 工具结果携带精简的结构化 Diff 摘要与 `editId`；客户端注册专属 `KbToolCard` 复用 DSH `DiffBlock` 展示增删行，并提供 **「撤销此次修改」** 按钮（调用 RPC `edits/revert({ editId })`；撤销前校验当前文件是否已被后续修改，若有后续修改提示用户确认覆盖）。
 

@@ -29,6 +29,13 @@ export type KbToolErrorCode =
   | 'KB_INVALID_EXTENSION'
   | 'KB_EDIT_MATCH_FAILED'
   | 'KB_DELETE_UNCONFIRMED'
+  | 'KB_BACKUP_TOO_LARGE'
+  | 'KB_UNDO_FAILED'
+  | 'KB_UNDO_COMMIT_FAILED'
+  | 'KB_FILE_TOO_LARGE'
+  | 'KB_IO_FAILED'
+  | 'KB_INVALID_REQUEST'
+  | 'KB_OPERATION_FAILED'
   | 'KB_EXTRACT_FAILED'
 
 /**
@@ -70,12 +77,18 @@ function mapKbCodeToToolCode(code: KbErrorCode): KbToolErrorCode {
       return 'KB_INVALID_EXTENSION'
     case 'asset/too-large':
     case 'source/too-large':
+      return 'KB_FILE_TOO_LARGE'
+    case 'edit/backup-failed':
+      return 'KB_UNDO_FAILED'
+    case 'edit/commit-failed':
+      return 'KB_UNDO_COMMIT_FAILED'
     case 'source/extract-failed':
     case 'source/preview-unavailable':
     case 'source/render-unavailable':
+      return 'KB_EXTRACT_FAILED'
     case 'kb/bad-request':
     case 'kb/unknown-method':
-      return 'KB_EXTRACT_FAILED'
+      return 'KB_INVALID_REQUEST'
   }
 }
 
@@ -99,10 +112,10 @@ export function toKbToolError(error: unknown, signal?: AbortSignal): unknown {
   if (error instanceof KbError) {
     return new KbToolError(mapKbCodeToToolCode(error.code), error.message, { cause: error })
   }
-  if (error instanceof Error) {
-    return new KbToolError('KB_EXTRACT_FAILED', error.message, { cause: error })
+  if (error instanceof Error && 'syscall' in error && 'code' in error) {
+    return new KbToolError('KB_IO_FAILED', error.message, { cause: error })
   }
-  return new KbToolError('KB_EXTRACT_FAILED', String(error))
+  return new KbToolError('KB_OPERATION_FAILED', error instanceof Error ? error.message : String(error), { cause: error })
 }
 
 /**
@@ -136,6 +149,9 @@ export function httpStatusForKbError(code: KbErrorCode): number {
     case 'source/preview-unavailable':
     case 'source/render-unavailable':
       return 503
+    case 'edit/backup-failed':
+    case 'edit/commit-failed':
+      return 500
     case 'kb/bad-request':
     case 'kb/unknown-method':
     case 'source/extract-failed':

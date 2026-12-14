@@ -5,6 +5,7 @@ import type { InferValue } from '@deepseek-ai/dsh-tools'
 import { KbToolError, toKbToolError } from '../host/errors.ts'
 import type { KnowledgeEventBus } from '../host/events-stream.ts'
 import {
+  computeDocVersion,
   createTextDoc,
   deleteEntry,
   moveEntry,
@@ -119,7 +120,7 @@ export interface EditorWriteToolDeps {
   readonly onDocumentChanged?: (kbId: KnowledgeBaseId, path?: DocPath) => void
   /**
    * Optional confirmation callback for `kb_delete` (wired to DSH `ctx.approval` when available).
-   * Return `'approved'` to proceed, `'declined'` to reject, or `'unavailable'` to fall back to `confirmed=true`.
+   * Only an explicit one-shot approval permits deletion.
    */
   readonly confirmDelete?: (input: {
     kbId: KnowledgeBaseId
@@ -207,18 +208,19 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
         }
 
         const nextContent = args.replaceAll === true
-          ? current.content.replaceAll(args.oldText, args.newText)
-          : current.content.replace(args.oldText, args.newText)
+          ? current.content.replaceAll(args.oldText, () => args.newText)
+          : current.content.replace(args.oldText, () => args.newText)
 
-        watcher.markInternalWrite(kb.id, current.path)
-        const saved = await saveTextDoc(kb, current.path, nextContent, current.version, { allowAnyText: true })
-        const entry = await undoLog.record({
+        const { entry, result: saved } = await undoLog.commit({
           kbId: kb.id,
           op: 'edit',
-          path: saved.path,
+          path: current.path,
           beforeContent: current.content,
-          afterContent: saved.content,
-          afterVersion: saved.version,
+          afterContent: nextContent,
+        }, () => {
+          exec.signal.throwIfAborted()
+          watcher.markInternalWrite(kb.id, current.path)
+          return saveTextDoc(kb, current.path, nextContent, current.version, { allowAnyText: true })
         })
 
         events.emit({ type: 'doc/changed', kbId: kb.id, path: saved.path, origin: 'ai', version: saved.version })
@@ -267,15 +269,16 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
         }
         assertCanEditText(resolved.canonicalRelPath, policy)
         const current = await readTextDoc(kb, resolved.relPath, { allowAnyText: true })
-        watcher.markInternalWrite(kb.id, current.path)
-        const saved = await saveTextDoc(kb, current.path, args.content, current.version, { allowAnyText: true })
-        const entry = await undoLog.record({
+        const { entry, result: saved } = await undoLog.commit({
           kbId: kb.id,
           op: 'write',
-          path: saved.path,
+          path: current.path,
           beforeContent: current.content,
-          afterContent: saved.content,
-          afterVersion: saved.version,
+          afterContent: args.content,
+        }, () => {
+          exec.signal.throwIfAborted()
+          watcher.markInternalWrite(kb.id, current.path)
+          return saveTextDoc(kb, current.path, args.content, current.version, { allowAnyText: true })
         })
 
         events.emit({ type: 'doc/changed', kbId: kb.id, path: saved.path, origin: 'ai', version: saved.version })
@@ -323,15 +326,16 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
           throw new KbToolError('KB_PATH_OUTSIDE_ROOT', `Cannot create files inside reserved assets directory "${kb.assetsDir}".`)
         }
         assertCanEditText(resolved.canonicalRelPath, policy)
-        watcher.markInternalWrite(kb.id, resolved.relPath)
-        const created = await createTextDoc(kb, resolved.relPath, args.content, { allowAnyText: true })
-        const entry = await undoLog.record({
+        const { entry, result: created } = await undoLog.commit({
           kbId: kb.id,
           op: 'create',
-          path: created.path,
+          path: resolved.relPath,
           beforeContent: null,
-          afterContent: created.content,
-          afterVersion: created.version,
+          afterContent: args.content,
+        }, () => {
+          exec.signal.throwIfAborted()
+          watcher.markInternalWrite(kb.id, resolved.relPath)
+          return createTextDoc(kb, resolved.relPath, args.content, { allowAnyText: true })
         })
 
         events.emit({ type: 'tree/changed', kbId: kb.id, path: created.path })
@@ -383,18 +387,20 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
           )
         }
         const kb = await registry.get(kbId)
-        watcher.markInternalWrite(kb.id, args.fromPath)
-        watcher.markInternalWrite(kb.id, args.toPath)
-        const moved = await moveEntry(kb, args.fromPath, args.toPath, {
-          allowedExtensions: policy.aiOrganizeExtensions,
-        })
-        const entry = await undoLog.record({
+        const from = await resolveKbPath(kb, args.fromPath, { mustExist: true })
+        const to = await resolveKbPath(kb, args.toPath)
+        const { entry, result: moved } = await undoLog.commit({
           kbId: kb.id,
           op: 'move',
-          path: moved.toPath,
-          fromPath: moved.fromPath,
+          path: to.relPath,
+          fromPath: from.relPath,
           beforeContent: null,
           afterContent: null,
+        }, () => {
+          exec.signal.throwIfAborted()
+          watcher.markInternalWrite(kb.id, args.fromPath)
+          watcher.markInternalWrite(kb.id, args.toPath)
+          return moveEntry(kb, from.relPath, to.relPath, { allowedExtensions: policy.aiOrganizeExtensions })
         })
 
         events.emit({ type: 'tree/changed', kbId: kb.id, path: moved.toPath })
@@ -430,7 +436,6 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
     description: 'Delete a file with an allowed extension (default .md; configurable in plugin settings) in the current knowledge base. Always requires explicit user confirmation and records a recoverable undo snapshot.',
     parameters: {
       path: { type: 'string', required: true, description: 'Relative path of the file to delete.' },
-      confirmed: { type: 'boolean', description: 'Set to true only after explicit user confirmation when interactive approval is unavailable.' },
     },
     output: editOutput,
     async execute(args, exec) {
@@ -448,56 +453,52 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
           throw new KbToolError('KB_SOURCE_READ_ONLY', `AI tools may only delete regular files, not directories: "${resolved.relPath}"`)
         }
 
-        const canBackupBytes = info.size <= maxDeleteBackupBytes
-        const rawBytes = canBackupBytes ? await readFile(resolved.absPath) : undefined
-        const treatAsText = rawBytes !== undefined
-          && !isKnownBinaryExtension(resolved.relPath)
+        if (info.size > maxDeleteBackupBytes) {
+          throw new KbToolError('KB_BACKUP_TOO_LARGE', 'File exceeds the undo backup limit of ' + formatByteSize(maxDeleteBackupBytes) + '. Deletion refused.')
+        }
+        const rawBytes = await readFile(resolved.absPath, { signal: exec.signal })
+        if (rawBytes.length !== info.size) {
+          throw new KbToolError('KB_DOC_CONFLICT', 'File changed while reading the deletion preview.')
+        }
+        const version = computeDocVersion(info.mtimeMs, info.size, rawBytes)
+        const treatAsText = !isKnownBinaryExtension(resolved.relPath)
           && !isKnownBinaryExtension(resolved.canonicalRelPath)
           && info.size <= MAX_INLINE_TEXT_UNDO_BYTES
           && !hasBinaryNulByte(rawBytes)
-
-        const textContent = treatAsText && rawBytes !== undefined ? new TextDecoder('utf-8').decode(rawBytes) : null
+        const decoded = treatAsText ? rawBytes.toString('utf8') : null
+        const textContent = decoded !== null && rawBytes.equals(Buffer.from(decoded)) ? decoded : null
         const binarySummary = `[Binary file: ${resolved.relPath} (${formatByteSize(info.size)})]`
-        const preview = textContent !== null
-          ? textContent.slice(0, 300)
-          : canBackupBytes
-            ? binarySummary
-            : `${binarySummary} — exceeds undo backup cap (${formatByteSize(maxDeleteBackupBytes)})`
-
-        if (deps.confirmDelete !== undefined) {
-          const outcome = await deps.confirmDelete({
-            kbId: kb.id,
-            path: resolved.relPath,
-            preview,
-            signal: exec.signal,
-            agent: exec.agent,
-            callId: exec.callId,
-          })
-          if (outcome === 'declined') {
-            throw new KbToolError('KB_DELETE_UNCONFIRMED', `Deletion of "${resolved.relPath}" was declined by the user.`)
-          }
-          if (outcome === 'unavailable' && args.confirmed !== true) {
-            throw new KbToolError(
-              'KB_DELETE_UNCONFIRMED',
-              `Deleting "${resolved.relPath}" requires explicit user confirmation. Ask the user to confirm before retrying with confirmed=true.`,
-            )
-          }
-        } else if (args.confirmed !== true) {
-          throw new KbToolError(
-            'KB_DELETE_UNCONFIRMED',
-            `Deleting "${resolved.relPath}" requires explicit user confirmation. Ask the user to confirm before retrying with confirmed=true.`,
-          )
+        const outcome = await deps.confirmDelete?.({
+          kbId: kb.id,
+          path: resolved.relPath,
+          preview: textContent?.slice(0, 300) ?? binarySummary,
+          signal: exec.signal,
+          agent: exec.agent,
+          callId: exec.callId,
+        })
+        exec.signal.throwIfAborted()
+        if (outcome !== 'approved') {
+          throw new KbToolError('KB_DELETE_UNCONFIRMED', `Deletion of "${resolved.relPath}" requires one-time approval from the host.`)
         }
 
-        watcher.markInternalWrite(kb.id, resolved.relPath)
-        await deleteEntry(kb, resolved.relPath, { allowedExtensions: policy.aiOrganizeExtensions })
-        const entry = await undoLog.record({
+        const { entry } = await undoLog.commit({
           kbId: kb.id,
           op: 'delete',
           path: resolved.relPath,
           beforeContent: textContent,
-          ...(textContent === null && rawBytes !== undefined ? { beforeBytes: rawBytes } : {}),
+          ...(textContent === null ? { beforeBytes: rawBytes } : {}),
           afterContent: null,
+        }, async () => {
+          const liveKb = await registry.get(kbId)
+          const currentPolicy = await readPolicy()
+          assertCanOrganize(resolved.relPath, currentPolicy)
+          assertCanOrganize(resolved.canonicalRelPath, currentPolicy)
+          exec.signal.throwIfAborted()
+          watcher.markInternalWrite(kb.id, resolved.relPath)
+          return deleteEntry(liveKb, resolved.relPath, {
+            allowedExtensions: currentPolicy.aiOrganizeExtensions,
+            approved: { absPath: resolved.absPath, version, size: info.size, signal: exec.signal },
+          })
         })
 
         events.emit({ type: 'tree/changed', kbId: kb.id, path: resolved.relPath })
@@ -512,9 +513,7 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
           afterContent: '',
         })
         return {
-          content: canBackupBytes
-            ? `Deleted "${resolved.relPath}" (recoverable via editId: ${entry.editId}).`
-            : `Deleted "${resolved.relPath}" (file exceeded undo backup limit; editId: ${entry.editId}).`,
+          content: `Deleted "${resolved.relPath}" (recoverable via editId: ${entry.editId}).`,
           meta,
         }
       } catch (error: unknown) {

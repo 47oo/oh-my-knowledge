@@ -15,7 +15,7 @@ export interface KnowledgePluginConfig {
   readonly defaultAssetsDir: string
   /** Maximum accepted Markdown image upload size in bytes. */
   readonly maxImageBytes: number
-  /** Maximum accepted reference document (PDF/Office/CSV) upload size in bytes. */
+  /** Maximum size in bytes for a reference upload or an AI deletion backup. */
   readonly maxSourceFileBytes: number
   /** Maximum number of rows indexed per CSV/TSV or Excel sheet to protect memory. */
   readonly maxIndexedTableRows: number
@@ -57,7 +57,7 @@ export const Config: Schema<Partial<KnowledgePluginConfig>, KnowledgePluginConfi
   maxSourceFileBytes: Schema.natural()
     .min(1024)
     .default(DEFAULT_MAX_SOURCE_FILE_BYTES)
-    .description('Maximum reference file (PDF/Office/CSV) upload size in bytes.'),
+    .description('Maximum size in bytes for a reference upload or an AI deletion backup.'),
   maxIndexedTableRows: Schema.natural()
     .min(100)
     .default(DEFAULT_MAX_INDEXED_TABLE_ROWS)

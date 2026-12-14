@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -144,6 +144,17 @@ describe('assets and reference sources (M1)', () => {
     await expect(
       serveMarkdownAsset(kb, 'README.md', './assets/leak.png', new Request('http://localhost/a')),
     ).rejects.toMatchObject({ code: 'kb/path-outside-root' })
+  })
+
+  it('keeps both files when two uploads choose the same name concurrently', async () => {
+    const contents = ['header\none', 'header\ntwo']
+    const uploads = await Promise.all(contents.map(text => saveSourceFile(kb, config, {
+      filename: 'same.csv', bytes: Buffer.from(text),
+    })))
+    expect(uploads.map(item => item.path).sort()).toEqual(['same (1).csv', 'same.csv'])
+    for (const [i, file] of uploads.entries()) {
+      expect(await readFile(join(kb.rootPath, file.path), 'utf8')).toBe(contents[i])
+    }
   })
 
   it('uploads PDF and CSV reference files cleanly, deduplicates collisions, and rejects spoofed PDFs', async () => {

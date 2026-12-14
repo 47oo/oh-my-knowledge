@@ -2,12 +2,18 @@ import { readFile, stat } from 'node:fs/promises'
 import type { ExtractedSection } from '../extract/types.ts'
 import type { SourceExtractorService } from '../extract/service.ts'
 import { extractHeadings, parseFrontmatter } from '../shared/markdown-utils.ts'
-import { classifyFileKind } from '../shared/path.ts'
+import { classifyFileKind, isInsideAssetsDir } from '../shared/path.ts'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseRecord, KnowledgeFileKind, SourceFileKind, TreeNode } from '../shared/types.ts'
 import { listKnowledgeTree, resolveKbPath } from '../host/fs-store.ts'
 import type { KnowledgeBaseRegistry } from '../host/registry.ts'
 import type { KnowledgeRetriever, SearchHit, SearchQuery, SearchSnippet, SnippetHighlight } from './seam.ts'
 import { parseSearchQuery, tokenizeText } from './tokenizer.ts'
+
+interface IndexScope {
+  readonly kb: KnowledgeBaseRecord
+  synced: boolean
+  pending?: Promise<void>
+}
 
 interface IndexedSectionEntry {
   readonly heading?: string
@@ -92,8 +98,7 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
 
   private readonly docs = new Map<string, IndexedDocumentRecord>()
   private readonly inverted = new Map<string, Set<string>>()
-  private readonly syncedKbs = new Set<KnowledgeBaseId>()
-  private readonly syncInflight = new Map<KnowledgeBaseId, Promise<void>>()
+  private readonly scopes = new Map<KnowledgeBaseId, IndexScope>()
 
   constructor(
     private readonly registry: KnowledgeBaseRegistry,
@@ -279,7 +284,11 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
   }
 
   async removeKnowledgeBase(kbId: KnowledgeBaseId): Promise<void> {
-    this.syncedKbs.delete(kbId)
+    this.invalidate(kbId)
+  }
+
+  private invalidate(kbId: KnowledgeBaseId): void {
+    this.scopes.delete(kbId)
     for (const [key, doc] of [...this.docs.entries()]) {
       if (doc.kbId === kbId) {
         this.removeTokens(key, doc.tokens)
@@ -288,18 +297,40 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
     }
   }
 
+  private scopeFor(kb: KnowledgeBaseRecord, force = false): IndexScope | undefined {
+    if (!this.registry.matchesIndexScope(kb)) return
+    const current = this.scopes.get(kb.id)
+    if (!force && current && this.registry.matchesIndexScope(current.kb)) return current
+    this.invalidate(kb.id)
+    const scope = { kb, synced: false }
+    this.scopes.set(kb.id, scope)
+    return scope
+  }
+
+  private isCurrent(scope: IndexScope): boolean {
+    return this.scopes.get(scope.kb.id) === scope && this.registry.matchesIndexScope(scope.kb)
+  }
+
   /**
    * Incrementally index or remove one changed file inside a knowledge base.
    * @param kb - target knowledge base.
    * @param path - normalized relative file path.
    */
   async syncFile(kb: KnowledgeBaseRecord, path: DocPath, force = false): Promise<void> {
+    const scope = this.scopeFor(kb)
+    if (!scope) return
+    return this.syncScopedFile(scope, path, force)
+  }
+
+  private async syncScopedFile(scope: IndexScope, path: DocPath, force: boolean): Promise<void> {
+    const { kb } = scope
     const fileKind = classifyFileKind(path)
     if (fileKind === undefined) return
     try {
       const target = await resolveKbPath(kb, path, { mustExist: true })
       const info = await stat(target.absPath)
-      if (!info.isFile()) {
+      if (!this.isCurrent(scope)) return
+      if (!info.isFile() || isInsideAssetsDir(path, kb.assetsDir) || isInsideAssetsDir(target.canonicalRelPath, kb.assetsDir)) {
         await this.removeDocument(kb.id, path)
         return
       }
@@ -309,13 +340,15 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
       }
       if (fileKind === 'markdown') {
         const content = await readFile(target.absPath, 'utf8')
+        if (!this.isCurrent(scope)) return
         await this.indexMarkdown(kb.id, kb.name, path, content, info.mtimeMs)
       } else {
         const extracted = await this.extractor.extract(kb, path)
+        if (!this.isCurrent(scope)) return
         await this.indexExtractedSource(kb.id, kb.name, path, fileKind, extracted.sections, info.mtimeMs)
       }
     } catch {
-      await this.removeDocument(kb.id, path)
+      if (this.isCurrent(scope)) await this.removeDocument(kb.id, path)
     }
   }
 
@@ -325,9 +358,15 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
    * @param force - when true, reindexes every file regardless of cached mtime.
    */
   async syncKnowledgeBase(kb: KnowledgeBaseRecord, force = false): Promise<void> {
-    if (force) {
-      await this.removeKnowledgeBase(kb.id)
-    }
+    const scope = this.scopeFor(kb, force)
+    if (!scope) return
+    if (scope.pending) return scope.pending
+    scope.pending = this.scan(scope, force).finally(() => { scope.pending = undefined })
+    return scope.pending
+  }
+
+  private async scan(scope: IndexScope, force: boolean): Promise<void> {
+    const { kb } = scope
     let tree: TreeNode[]
     try {
       tree = await listKnowledgeTree(kb)
@@ -338,15 +377,17 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
     const liveKeys = new Set<string>()
 
     for (const file of files) {
+      if (!this.isCurrent(scope)) return
       const key = makeDocKey(kb.id, file.path)
       liveKeys.add(key)
       const existing = this.docs.get(key)
       if (!force && existing !== undefined && Math.trunc(existing.mtimeMs) === Math.trunc(file.mtimeMs) && existing.size === file.size && existing.kbName === kb.name) {
         continue
       }
-      await this.syncFile(kb, file.path, force)
+      await this.syncScopedFile(scope, file.path, force)
     }
 
+    if (!this.isCurrent(scope)) return
     // Prune deleted files
     for (const [key, doc] of [...this.docs.entries()]) {
       if (doc.kbId === kb.id && !liveKeys.has(key)) {
@@ -354,7 +395,7 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
         this.docs.delete(key)
       }
     }
-    this.syncedKbs.add(kb.id)
+    scope.synced = true
   }
 
   private async ensureSynced(kbIds?: readonly KnowledgeBaseId[]): Promise<void> {
@@ -363,15 +404,9 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
       ? all.filter(kb => kbIds.includes(kb.id))
       : all
     for (const kb of targetKbs) {
-      if (!kb.available || this.syncedKbs.has(kb.id)) continue
-      let task = this.syncInflight.get(kb.id)
-      if (task === undefined) {
-        task = this.syncKnowledgeBase(kb).finally(() => {
-          this.syncInflight.delete(kb.id)
-        })
-        this.syncInflight.set(kb.id, task)
-      }
-      await task
+      const scope = this.scopeFor(kb)
+      if (!kb.available || !scope || scope.synced) continue
+      await this.syncKnowledgeBase(kb)
     }
   }
 
@@ -409,6 +444,8 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
     for (const key of candidateKeys) {
       const doc = this.docs.get(key)
       if (doc === undefined) continue
+      const scope = this.scopes.get(doc.kbId)
+      if (scope && !this.isCurrent(scope)) continue
       if (allowedKbs !== null && !allowedKbs.has(doc.kbId)) continue
       if (allowedKinds !== null && !allowedKinds.has(doc.fileKind)) continue
 

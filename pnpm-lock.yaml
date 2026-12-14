@@ -54,6 +54,9 @@ importers:
       '@deepseek-ai/dsh-agent':
         specifier: link:../deepseek-harness/packages/core/agent
         version: link:../deepseek-harness/packages/core/agent
+      '@deepseek-ai/dsh-agent-loop-testkit':
+        specifier: link:../deepseek-harness/packages/test-support/agent-loop-testkit
+        version: link:../deepseek-harness/packages/test-support/agent-loop-testkit
       '@deepseek-ai/dsh-api-session-controller':
         specifier: link:../deepseek-harness/packages/api/session-controller
         version: link:../deepseek-harness/packages/api/session-controller
@@ -105,6 +108,9 @@ importers:
       '@deepseek-ai/dsh-session-projection':
         specifier: link:../deepseek-harness/packages/session/session-projection
         version: link:../deepseek-harness/packages/session/session-projection
+      '@deepseek-ai/dsh-session-store':
+        specifier: link:../deepseek-harness/packages/core/session-store
+        version: link:../deepseek-harness/packages/core/session-store
       '@deepseek-ai/dsh-system-prompt':
         specifier: link:../deepseek-harness/packages/core/system-prompt
         version: link:../deepseek-harness/packages/core/system-prompt

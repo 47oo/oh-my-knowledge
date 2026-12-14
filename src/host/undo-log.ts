@@ -1,10 +1,10 @@
 import { randomBytes } from 'node:crypto'
-import { lstat, mkdir, readFile, rm } from 'node:fs/promises'
+import { mkdir, readFile, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { DocPath, DocVersion, KnowledgeBaseId, KnowledgeBaseRecord } from '../shared/types.ts'
 import { isInsideAssetsDir } from '../shared/path.ts'
 import { KbError } from './errors.ts'
-import { atomicWriteFile, createTextDoc, moveEntry, readTextDoc, resolveKbPath, saveTextDoc } from './fs-store.ts'
+import { atomicWriteFile, createExclusive, createTextDoc, moveEntry, readTextDoc, resolveKbPath, saveTextDoc, withFileLock } from './fs-store.ts'
 
 export type KbEditOp = 'edit' | 'write' | 'create' | 'move' | 'delete'
 
@@ -42,7 +42,6 @@ function validateBlobFilename(name: string): string | null {
  */
 export class KbUndoLog {
   private entries = new Map<string, KbUndoEntry>()
-  private loaded = false
   private writeQueue: Promise<unknown> = Promise.resolve()
   private readonly filePath: string
   private readonly blobsDir: string
@@ -52,40 +51,51 @@ export class KbUndoLog {
     this.blobsDir = join(cacheDir, 'undo-blobs')
   }
 
+  // Profiles can share the same DSH_HOME. Refresh under the journal lock before
+  // every mutation so one host cannot replace another host's committed entries.
   private enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.writeQueue.then(fn, fn)
+    const transaction = async () => {
+      let started = false
+      try {
+        await mkdir(dirname(this.filePath), { recursive: true })
+        return await withFileLock(this.filePath, async () => {
+          this.entries = await this.readEntries()
+          started = true
+          return fn()
+        })
+      } catch (cause) {
+        if (started) throw cause
+        throw new KbError('edit/backup-failed', 'Cannot open the undo history. No document was changed.', {}, { cause })
+      }
+    }
+    const next = this.writeQueue.then(transaction, transaction)
     this.writeQueue = next.then(() => undefined, () => undefined)
     return next
   }
 
-  private async ensureLoaded(): Promise<void> {
-    if (this.loaded) return
+  private async readEntries(): Promise<Map<string, KbUndoEntry>> {
     let raw: string
     try {
       raw = await readFile(this.filePath, 'utf8')
     } catch (error: unknown) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        this.loaded = true
-        return
+        return new Map()
       }
       throw error
     }
-    const parsed = JSON.parse(raw) as { entries?: KbUndoEntry[] }
-    if (Array.isArray(parsed.entries)) {
-      for (const entry of parsed.entries) {
-        this.entries.set(entry.editId, entry)
-      }
+    const parsed = JSON.parse(raw) as { version?: number; entries?: KbUndoEntry[] }
+    if (parsed.version !== 1 || !Array.isArray(parsed.entries)) {
+      throw new KbError('edit/backup-failed', 'Unsupported or damaged undo history.')
     }
-    this.loaded = true
+    return new Map(parsed.entries.map(entry => [entry.editId, entry]))
   }
 
   private async persist(): Promise<void> {
     const sorted = [...this.entries.values()].sort((a, b) => b.createdAt - a.createdAt)
     const kept = sorted.slice(0, MAX_UNDO_ENTRIES)
     const evicted = sorted.slice(MAX_UNDO_ENTRIES)
-    this.entries = new Map(kept.map(e => [e.editId, e]))
-    await mkdir(dirname(this.filePath), { recursive: true })
     await atomicWriteFile(this.filePath, JSON.stringify({ version: 1, entries: kept }, null, 2) + '\n')
+    this.entries = new Map(kept.map(e => [e.editId, e]))
     for (const stale of evicted) {
       if (stale.beforeBlobFile !== undefined) {
         const validBlob = validateBlobFilename(stale.beforeBlobFile)
@@ -96,33 +106,65 @@ export class KbUndoLog {
     }
   }
 
-  record(input: RecordUndoInput): Promise<KbUndoEntry> {
+  /** Keep the backup on disk and out of the published history until the file operation succeeds. */
+  commit<T>(input: RecordUndoInput, mutate: () => Promise<T>): Promise<{ entry: KbUndoEntry; result: T }> {
     return this.enqueue(async () => {
-      await this.ensureLoaded()
-      const editId = `edit_${randomBytes(6).toString('hex')}`
+      const editId = 'edit_' + randomBytes(6).toString('hex')
       const { beforeBytes, ...rest } = input
-      let beforeBlobFile: string | undefined
-      if (beforeBytes !== undefined) {
-        beforeBlobFile = `${editId}.bin`
-        await mkdir(this.blobsDir, { recursive: true })
-        await atomicWriteFile(join(this.blobsDir, beforeBlobFile), beforeBytes)
+      const blob = beforeBytes === undefined ? undefined : editId + '.bin'
+      const pending: KbUndoEntry = {
+        ...rest, editId, beforeBlobFile: blob, createdAt: Date.now(), reverted: false,
       }
-      const entry: KbUndoEntry = {
-        ...rest,
-        editId,
-        ...(beforeBlobFile !== undefined ? { beforeBlobFile } : {}),
-        createdAt: Date.now(),
-        reverted: false,
+      const backup = join(dirname(this.filePath), 'undo-pending', editId + '.json')
+      const removeBlob = async () => {
+        if (blob !== undefined) await rm(join(this.blobsDir, blob), { force: true })
       }
-      this.entries.set(entry.editId, entry)
-      await this.persist()
-      return entry
+      try {
+        if (blob !== undefined && beforeBytes !== undefined) {
+          await atomicWriteFile(join(this.blobsDir, blob), beforeBytes)
+        }
+        await atomicWriteFile(backup, JSON.stringify(pending))
+      } catch (cause) {
+        await removeBlob().catch(() => undefined)
+        throw new KbError('edit/backup-failed', 'Cannot save the undo backup. No document was changed.', { editId }, { cause })
+      }
+      let result: T
+      try {
+        result = await mutate()
+      } catch (error) {
+        await rm(backup, { force: true }).then(removeBlob).catch(cleanup => {
+          console.warn('[oh-my-knowledge] Could not discard the unused undo backup', cleanup)
+        })
+        throw error
+      }
+      const entry = result && typeof result === 'object' && 'version' in result && typeof result.version === 'string'
+        ? { ...pending, afterVersion: result.version as DocVersion }
+        : pending
+      this.entries.set(editId, entry)
+      try {
+        await this.persist()
+      } catch (cause) {
+        this.entries.delete(editId)
+        throw new KbError('edit/commit-failed', `The file changed but undo history could not be finalized. Backup retained in undo-pending/${editId}.json. Do not repeat the operation.`, { editId }, { cause })
+      }
+      await rm(backup, { force: true }).catch(error => {
+        console.warn('[oh-my-knowledge] Could not remove the committed undo backup', error)
+      })
+      return { entry, result }
     })
   }
 
+  async record(input: RecordUndoInput): Promise<KbUndoEntry> {
+    return (await this.commit(input, async () => undefined)).entry
+  }
+
   async get(editId: string): Promise<KbUndoEntry> {
-    await this.ensureLoaded()
-    const entry = this.entries.get(editId)
+    await this.writeQueue
+    return this.lookup(await this.readEntries(), editId)
+  }
+
+  private lookup(entries: Map<string, KbUndoEntry>, editId: string): KbUndoEntry {
+    const entry = entries.get(editId)
     if (entry === undefined) {
       throw new KbError('edit/not-found', `Undo record not found: "${editId}"`, { editId })
     }
@@ -142,7 +184,7 @@ export class KbUndoLog {
     options: { readonly force?: boolean } = {},
   ): Promise<{ readonly entry: KbUndoEntry; readonly restoredPath: DocPath }> {
     return this.enqueue(async () => {
-      const entry = await this.get(editId)
+      const entry = this.lookup(this.entries, editId)
       if (entry.kbId !== kb.id) {
         throw new KbError('edit/not-found', `Undo record "${editId}" does not belong to knowledge base "${kb.id}"`)
       }
@@ -154,28 +196,23 @@ export class KbUndoLog {
         if (entry.beforeContent === null) {
           throw new KbError('edit/revert-conflict', 'Snapshot is missing prior document content')
         }
-        if (options.force !== true && entry.afterVersion !== undefined) {
-          const current = await readTextDoc(kb, entry.path, { allowAnyText: true })
-          if (current.version !== entry.afterVersion) {
-            throw new KbError('edit/revert-conflict', `Document "${entry.path}" has been modified since this AI edit`, {
-              editId,
-              path: entry.path,
-            })
-          }
+        try {
+          await saveTextDoc(kb, entry.path, entry.beforeContent, options.force ? undefined : entry.afterVersion, { allowAnyText: true })
+        } catch (error) {
+          if (!(error instanceof KbError) || error.code !== 'doc/version-conflict') throw error
+          throw new KbError('edit/revert-conflict', 'The document was modified after this edit.', { editId, path: entry.path })
         }
-        await saveTextDoc(kb, entry.path, entry.beforeContent, undefined, { allowAnyText: true })
       } else if (entry.op === 'create') {
         const target = await resolveKbPath(kb, entry.path, { mustExist: true })
-        if (options.force !== true && entry.afterVersion !== undefined) {
-          const current = await readTextDoc(kb, entry.path, { allowAnyText: true })
-          if (current.version !== entry.afterVersion) {
-            throw new KbError('edit/revert-conflict', `Created document "${entry.path}" has been edited since creation`, {
-              editId,
-              path: entry.path,
-            })
+        await withFileLock(target.absPath, async () => {
+          if (options.force !== true && entry.afterVersion !== undefined) {
+            const current = await readTextDoc(kb, target.canonicalRelPath, { allowAnyText: true })
+            if (current.version !== entry.afterVersion) {
+              throw new KbError('edit/revert-conflict', 'The document was modified after creation.', { editId, path: entry.path })
+            }
           }
-        }
-        await rm(target.absPath)
+          await rm(target.absPath)
+        })
       } else if (entry.op === 'move') {
         if (entry.fromPath === undefined) {
           throw new KbError('edit/revert-conflict', 'Move record missing original path')
@@ -197,18 +234,6 @@ export class KbUndoLog {
               path: entry.path,
             })
           }
-          if (options.force !== true) {
-            try {
-              await lstat(target.absPath)
-              throw new KbError('edit/revert-conflict', `File "${entry.path}" already exists; use force revert to overwrite`, {
-                editId,
-                path: entry.path,
-              })
-            } catch (error: unknown) {
-              if (error instanceof KbError) throw error
-              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-            }
-          }
           let bytes: Uint8Array
           try {
             bytes = await readFile(join(this.blobsDir, validBlob))
@@ -218,7 +243,17 @@ export class KbUndoLog {
               path: entry.path,
             }, { cause: error })
           }
-          await atomicWriteFile(target.absPath, bytes)
+          if (options.force) {
+            await mkdir(dirname(target.absPath), { recursive: true })
+            await withFileLock(target.absPath, () => atomicWriteFile(target.absPath, bytes))
+          } else {
+            try {
+              await createExclusive(target.absPath, bytes)
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+              throw new KbError('edit/revert-conflict', 'The deleted file has been replaced.', { editId, path: entry.path })
+            }
+          }
         } else {
           if (entry.beforeContent === null) {
             throw new KbError('edit/revert-conflict', 'Deleted file snapshot is missing content')
@@ -231,7 +266,9 @@ export class KbUndoLog {
                 path: entry.path,
               })
             }
-            await atomicWriteFile(target.absPath, entry.beforeContent)
+            const content = entry.beforeContent
+            await mkdir(dirname(target.absPath), { recursive: true })
+            await withFileLock(target.absPath, () => atomicWriteFile(target.absPath, content))
           } else {
             await createTextDoc(kb, entry.path, entry.beforeContent, { allowAnyText: true })
           }
@@ -240,7 +277,11 @@ export class KbUndoLog {
 
       const updated: KbUndoEntry = { ...entry, reverted: true }
       this.entries.set(editId, updated)
-      await this.persist()
+      try {
+        await this.persist()
+      } catch (cause) {
+        throw new KbError('edit/commit-failed', 'The document was restored but the undo history could not be updated.', { editId }, { cause })
+      }
       return { entry: updated, restoredPath: entry.fromPath ?? entry.path }
     })
   }

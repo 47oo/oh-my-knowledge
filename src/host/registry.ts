@@ -86,6 +86,7 @@ export class KnowledgeBaseRegistry {
   private async ensureLoaded(): Promise<void> {
     if (this.loaded) return
     const items = await this.store.load()
+    if (this.loaded) return
     this.records = new Map(items.map(item => [item.id, item]))
     this.loaded = true
   }
@@ -144,6 +145,13 @@ export class KnowledgeBaseRegistry {
     }
     this.cachedSummaries = new Map(summaries.map(item => [item.id, item]))
     return summaries
+  }
+
+  /** Check the scope before publishing a scan that may have outlived a mount or settings change. */
+  matchesIndexScope(kb: KnowledgeBaseRecord): boolean {
+    const current = this.records.get(kb.id)
+    return current !== undefined && current.rootPath === kb.rootPath
+      && current.assetsDir === kb.assetsDir && current.name === kb.name
   }
 
   /**
@@ -336,8 +344,10 @@ export class KnowledgeBaseRegistry {
         assetsDir: patch.assetsDir !== undefined ? normalizeAssetsDir(patch.assetsDir, current.assetsDir) : current.assetsDir,
         updatedAt: Date.now(),
       }
-      this.records.set(updated.id, updated)
-      await this.persist()
+      const next = new Map(this.records).set(updated.id, updated)
+      await this.store.save([...next.values()])
+      this.records = next
+      this.cachedSummaries.delete(updated.id)
       return updated
     })
   }

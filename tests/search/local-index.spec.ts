@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { strToU8, zipSync } from 'fflate'
@@ -87,5 +87,35 @@ describe('LocalKnowledgeIndex (M4)', () => {
     const hits = await index.search({ query: 'unique_needle_xyz', kbIds: [kb.id] })
     expect(hits).toHaveLength(1)
     expect(hits[0]!.matchedHeading).toBe('Real Heading')
+  })
+
+  it('ignores an old scan completing after a mount moves, including files now under assetsDir', async () => {
+    const a = await mkdtemp(join(baseDir, 'old-'))
+    const b = await mkdtemp(join(baseDir, 'new-'))
+    await writeFile(join(a, 'old.csv'), 'oldterm')
+    await mkdir(join(b, 'assets-next'))
+    await writeFile(join(b, 'assets-next', 'current.md'), 'newterm')
+    const kb = await registry.mountLocal({ rootPath: a })
+    const started = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const extract = extractor.extract.bind(extractor)
+    extractor.extract = async (...args) => {
+      started.resolve()
+      await resume.promise
+      return extract(...args)
+    }
+    const oldScan = index.syncKnowledgeBase(kb)
+    await started.promise
+    try {
+      await registry.update(kb.id, { rootPath: b })
+      expect(await index.search({ query: 'newterm' })).toHaveLength(1)
+    } finally {
+      resume.resolve()
+      await oldScan
+    }
+    expect(await index.search({ query: 'oldterm' })).toHaveLength(0)
+    expect(await index.search({ query: 'newterm' })).toHaveLength(1)
+    await registry.update(kb.id, { assetsDir: 'assets-next' })
+    expect(await index.search({ query: 'newterm' })).toHaveLength(0)
   })
 })

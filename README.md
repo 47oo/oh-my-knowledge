@@ -61,7 +61,7 @@ pnpm run build && pnpm pack
 Install the generated `oh-my-knowledge-<version>.tgz` either from DSH Desktop's **Plugins → Add plugin** panel or via CLI:
 
 ```sh
-dsh plugin --profile desktop add /absolute/path/to/oh-my-knowledge-0.1.0.tgz
+dsh plugin --profile desktop add /absolute/path/to/oh-my-knowledge-0.1.2.tgz
 ```
 
 Once enabled, a **Knowledge base** entry appears in the left navigation rail, and a **Knowledge bases** picker appears in the Main Chat composer. Both DSH Web and DSH Desktop share the same `~/.dsh/knowledge/` and `~/.dsh/storage/oh-my-knowledge/` data directories.
@@ -77,13 +77,21 @@ Optional settings can be customized in your DSH profile's `cordis.yml` under `oh
 | `defaultRoot` | `<DSH_HOME>/knowledge` | Base directory for newly created managed knowledge bases. |
 | `defaultAssetsDir` | `assets` | Relative folder inside each KB for uploaded Markdown images. |
 | `maxImageBytes` | `15728640` (15 MiB) | Maximum accepted Markdown image upload size in bytes. |
-| `maxSourceFileBytes` | `52428800` (50 MiB) | Maximum accepted reference file upload size in bytes. |
+| `maxSourceFileBytes` | `52428800` (50 MiB) | Maximum size of a reference upload or an AI deletion backup in bytes. |
 | `maxIndexedTableRows` | `10000` | Maximum rows indexed per Excel sheet or CSV/TSV file. |
 | `watchDebounceMs` | `300` | Debounce window (ms) for filesystem watcher updates. |
 | `aiOrganizeExtensions` | `[".md"]` | Default file suffixes (or `["*"]`) that AI `kb_move` and `kb_delete` tools may operate on. Overridable live from **Plugins → oh-my-knowledge**. |
 | `aiEditExtensions` | `[".md"]` | Default UTF-8 text file suffixes (or `["*"]`, always excluding known binary formats) that AI `kb_create`, `kb_write`, and `kb_edit` tools may edit. Overridable live from **Plugins → oh-my-knowledge**. |
 
-All persisted plugin state (registry, live `settings.json` overrides, extracted text cache, KB editor session map, undo log, and binary delete backups under `undo-blobs/`) lives exclusively outside your knowledge base directories under `$DSH_HOME/storage/oh-my-knowledge/` and `$DSH_HOME/cache/oh-my-knowledge/` (the full-text inverted index is rebuilt incrementally in memory from cached extractions and Markdown files).
+### File safety and recovery
+
+AI deletion requires one-time approval from DSH. If approval is unavailable, the file exceeds `maxSourceFileBytes`, or the path or version changes after the preview, the plugin refuses the deletion.
+
+The plugin stores settings, session mappings and caches under `$DSH_HOME/storage/oh-my-knowledge/` and `$DSH_HOME/cache/oh-my-knowledge/`. It keeps up to 20 editor sessions per knowledge base and the latest 200 AI undo records across knowledge bases.
+
+Before an AI change, the plugin saves a recovery record in the cache under `undo-pending/`. Binary snapshots live in `undo-blobs/`. If the file changes but history cannot be saved, check the file before retrying. The error identifies the recovery record. Compare its `beforeContent` or referenced blob with the file before manually restoring it.
+
+Web and Desktop instances sharing a system temporary directory coordinate writes through temporary `.omk-lock-*` directories there. Other editors do not participate. If a crash leaves a busy lock, stop both hosts and remove only the empty lock directory identified in the error details.
 
 ## Development
 

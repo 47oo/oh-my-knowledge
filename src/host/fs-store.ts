@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { constants, copyFile, link, lstat, mkdir, readdir, readFile, realpath, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join, posix, relative, resolve, win32 } from 'node:path'
 import {
   classifyFileKind,
@@ -209,8 +210,62 @@ export async function resolveKbPath(
       realRoot,
       relPath,
       canonicalRelPath: canonicalRelativePath(realRoot, canonicalAbs),
-      absPath: candidate,
+      absPath: canonicalAbs,
     }
+  }
+}
+
+// Keep coordination outside portable folders. Web and Desktop sharing a temp
+// directory serialize the version check and publication. Never steal a busy lock.
+export async function withFileLock<T>(absPath: string, run: () => Promise<T>): Promise<T> {
+  const key = process.platform === 'linux' ? absPath : absPath.normalize().toLowerCase()
+  const lock = join(tmpdir(), '.omk-lock-' + createHash('sha256').update(key).digest('hex').slice(0, 24))
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await mkdir(lock)
+      break
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      if (attempt >= 100) throw new KbError('kb/path-unavailable', 'Document is busy. Retry after the other write completes.', { lock })
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+  }
+  try {
+    return await run()
+  } finally {
+    await rmdir(lock).catch(error => {
+      console.warn('[oh-my-knowledge] Could not release file lock', error)
+    })
+  }
+}
+
+type WrittenFile = { readonly size: number; readonly mtimeMs: number }
+
+/** Publish a fully written file without replacing an existing destination. */
+export async function createExclusive(absPath: string, data: string | Uint8Array): Promise<WrittenFile> {
+  await mkdir(dirname(absPath), { recursive: true })
+  const temp = join(dirname(absPath), '.omk-tmp-' + randomBytes(12).toString('hex'))
+  await writeFile(temp, data, { flag: 'wx' }).catch(async error => {
+    if (error.code !== 'EEXIST') await rm(temp, { force: true })
+    throw error
+  })
+  try {
+    const info = await stat(temp)
+    return await withFileLock(absPath, async () => {
+      try {
+        await link(temp, absPath)
+        return info
+      } catch (error) {
+        // FAT volumes and some network shares cannot create hard links.
+        if (!['EPERM', 'ENOTSUP', 'ENOSYS'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+        await copyFile(temp, absPath, constants.COPYFILE_EXCL)
+        return stat(absPath)
+      }
+    })
+  } finally {
+    await unlink(temp).catch(error => {
+      console.warn('[oh-my-knowledge] Could not remove temporary file', error)
+    })
   }
 }
 
@@ -219,12 +274,14 @@ export async function resolveKbPath(
  * @param absPath - verified destination path.
  * @param data - content to write.
  */
-export async function atomicWriteFile(absPath: string, data: string | Uint8Array): Promise<void> {
+export async function atomicWriteFile(absPath: string, data: string | Uint8Array): Promise<WrittenFile> {
   await mkdir(dirname(absPath), { recursive: true })
   const tempPath = join(dirname(absPath), `.omk-tmp-${process.pid}-${randomBytes(6).toString('hex')}`)
   try {
     await writeFile(tempPath, data)
+    const info = await stat(tempPath)
     await renameWithRetry(tempPath, absPath)
+    return info
   } catch (error: unknown) {
     await rm(tempPath, { force: true }).catch(() => undefined)
     throw error
@@ -509,27 +566,28 @@ export async function saveTextDoc(
   } else if (!isMarkdownPath(relPath) || !isMarkdownPath(canonicalRelPath)) {
     throw new KbError('doc/invalid-extension', `Only .md files can be edited: "${relPath}"`, { path: relPath })
   }
-  const current = await readTextDoc(kb, relPath, options)
-  if (expectedVersion !== undefined && current.version !== expectedVersion) {
-    throw new KbError('doc/version-conflict', `Document "${relPath}" was modified on disk`, {
+  return withFileLock(absPath, async () => {
+    const current = await readTextDoc(kb, canonicalRelPath, options)
+    if (expectedVersion !== undefined && current.version !== expectedVersion) {
+      throw new KbError('doc/version-conflict', `Document "${relPath}" was modified on disk`, {
+        kbId: kb.id,
+        path: relPath,
+        expectedVersion,
+        currentVersion: current.version,
+        currentContent: current.content,
+      })
+    }
+    const info = await atomicWriteFile(absPath, content)
+    const version = computeDocVersion(info.mtimeMs, info.size, content)
+    return {
       kbId: kb.id,
       path: relPath,
-      expectedVersion,
-      currentVersion: current.version,
-      currentContent: current.content,
-    })
-  }
-  await atomicWriteFile(absPath, content)
-  const info = await stat(absPath)
-  const version = computeDocVersion(info.mtimeMs, info.size, content)
-  return {
-    kbId: kb.id,
-    path: relPath,
-    content,
-    version,
-    mtimeMs: info.mtimeMs,
-    size: info.size,
-  }
+      content,
+      version,
+      mtimeMs: info.mtimeMs,
+      size: info.size,
+    }
+  })
 }
 
 /**
@@ -575,14 +633,13 @@ export async function createTextDoc(
   if (isInsideAssetsDir(relPath, kb.assetsDir) || isInsideAssetsDir(canonicalRelPath, kb.assetsDir)) {
     throw new KbError('kb/path-outside-root', `Cannot create text files inside assets directory "${kb.assetsDir}"`, { path: relPath })
   }
+  let info: WrittenFile
   try {
-    await lstat(absPath)
+    info = await createExclusive(absPath, content)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
     throw new KbError('doc/already-exists', `Document already exists: "${relPath}"`, { kbId: kb.id, path: relPath })
-  } catch (error: unknown) {
-    if (error instanceof KbError) throw error
   }
-  await atomicWriteFile(absPath, content)
-  const info = await stat(absPath)
   const version = computeDocVersion(info.mtimeMs, info.size, content)
   return {
     kbId: kb.id,
@@ -658,6 +715,17 @@ export async function moveEntry(
     })
   }
 
+  return withFileLock(from.absPath, () => moveResolved(kb, from, to, options))
+}
+
+type ResolvedKbPath = Awaited<ReturnType<typeof resolveKbPath>>
+
+async function moveResolved(
+  kb: KnowledgeBaseRecord,
+  from: ResolvedKbPath,
+  to: ResolvedKbPath,
+  options: NonNullable<Parameters<typeof moveEntry>[3]>,
+): Promise<{ readonly fromPath: DocPath; readonly toPath: DocPath }> {
   const fromStat = await lstat(from.absPath)
   if (fromStat.isFile()) {
     const fromExt = lowerExtension(from.relPath)
@@ -736,7 +804,7 @@ export async function moveEntry(
       throw new KbError('doc/already-exists', `Target already exists: "${to.relPath}"`, { path: to.relPath })
     }
   } catch (error: unknown) {
-    if (error instanceof KbError) throw error
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
 
   if (caseOnlyRename) {
@@ -754,7 +822,15 @@ export async function moveEntry(
     }
   } else {
     await mkdir(dirname(to.absPath), { recursive: true })
-    await renameWithRetry(from.absPath, to.absPath)
+    await withFileLock(to.absPath, async () => {
+      try {
+        await lstat(to.absPath)
+        throw new KbError('doc/already-exists', 'Move destination already exists', { path: to.relPath })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+      await renameWithRetry(from.absPath, to.absPath)
+    })
   }
   return { fromPath: from.relPath, toPath: to.relPath }
 }
@@ -774,6 +850,12 @@ export async function deleteEntry(
     readonly allowSource?: boolean
     readonly recursive?: boolean
     readonly allowedExtensions?: readonly string[]
+    readonly approved?: {
+      readonly absPath: string
+      readonly version: DocVersion
+      readonly size: number
+      readonly signal: AbortSignal
+    }
   } = {},
 ): Promise<{ readonly path: DocPath; readonly isDirectory: boolean }> {
   const target = await resolveKbPath(kb, rawPath, { mustExist: true })
@@ -801,7 +883,18 @@ export async function deleteEntry(
         throw new KbError('kb/source-read-only', `Reference file "${target.relPath}" is read-only for AI tools`, { path: target.relPath })
       }
     }
-    await rm(target.absPath)
+    await withFileLock(target.absPath, async () => {
+      const approved = options.approved
+      if (approved !== undefined) {
+        const current = await stat(target.absPath)
+        if (approved.absPath !== target.absPath || current.size !== approved.size
+          || computeDocVersion(current.mtimeMs, current.size, await readFile(target.absPath)) !== approved.version) {
+          throw new KbError('doc/version-conflict', 'The file changed after the deletion preview. Request approval again.')
+        }
+        approved.signal.throwIfAborted()
+      }
+      await unlink(target.absPath)
+    })
     return { path: target.relPath, isDirectory: false }
   }
   if (info.isDirectory()) {

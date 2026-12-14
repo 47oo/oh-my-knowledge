@@ -1,5 +1,5 @@
-import { lstat, mkdir, readFile, stat } from 'node:fs/promises'
-import { dirname, posix } from 'node:path'
+import { lstat, readFile, stat } from 'node:fs/promises'
+import { posix } from 'node:path'
 import {
   classifySourceKind,
   isInsideAssetsDir,
@@ -7,10 +7,10 @@ import {
   sanitizeSegment,
   sourceMimeTypeForPath,
 } from '../shared/path.ts'
-import type { DocPath, KnowledgeBaseRecord, SourceUploadResult } from '../shared/types.ts'
+import type { KnowledgeBaseRecord, SourceUploadResult } from '../shared/types.ts'
 import type { ResolvedKnowledgeConfig } from './config.ts'
 import { KbError } from './errors.ts'
-import { atomicWriteFile, resolveKbPath } from './fs-store.ts'
+import { atomicWriteFile, createExclusive, resolveKbPath, withFileLock } from './fs-store.ts'
 
 /**
  * Validate uploaded reference-document bytes against their expected container signature.
@@ -96,35 +96,30 @@ export async function saveSourceFile(
 
   const rawStem = input.filename.slice(0, Math.max(0, input.filename.length - ext.length))
   const safeStem = sanitizeSegment(rawStem, 'document')
-  let candidateRel = (dir.relPath === '' ? `${safeStem}${ext}` : `${dir.relPath}/${safeStem}${ext}`) as DocPath
-
-  if (input.overwrite !== true) {
-    let counter = 1
-    while (true) {
-      const check = await resolveKbPath(kb, candidateRel)
+  for (let counter = 0; ; counter++) {
+    const filename = counter === 0 ? safeStem + ext : `${safeStem} (${counter})${ext}`
+    const target = await resolveKbPath(kb, posix.join(dir.relPath, filename))
+    if (isInsideAssetsDir(target.canonicalRelPath, kb.assetsDir)) {
+      throw new KbError('kb/path-outside-root', 'Cannot upload into the reserved assets directory')
+    }
+    // Skip occupied names before staging a large upload. Exclusive publication
+    // still handles another writer winning the race after this check.
+    if (input.overwrite !== true) {
       try {
-        await lstat(check.absPath)
-        candidateRel = (dir.relPath === ''
-          ? `${safeStem} (${counter})${ext}`
-          : `${dir.relPath}/${safeStem} (${counter})${ext}`) as DocPath
-        counter += 1
-      } catch {
-        break
+        await lstat(target.absPath)
+        continue
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       }
     }
-  }
-
-  const target = await resolveKbPath(kb, candidateRel)
-  await mkdir(dirname(target.absPath), { recursive: true })
-  await atomicWriteFile(target.absPath, input.bytes)
-  const info = await stat(target.absPath)
-
-  return {
-    kbId: kb.id,
-    path: target.relPath,
-    fileKind,
-    size: info.size,
-    mtimeMs: info.mtimeMs,
+    try {
+      const info = input.overwrite === true
+        ? await withFileLock(target.absPath, () => atomicWriteFile(target.absPath, input.bytes))
+        : await createExclusive(target.absPath, input.bytes)
+      return { kbId: kb.id, path: target.relPath, fileKind, size: info.size, mtimeMs: info.mtimeMs }
+    } catch (error) {
+      if (input.overwrite === true || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
   }
 }
 

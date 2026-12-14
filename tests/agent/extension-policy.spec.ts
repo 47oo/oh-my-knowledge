@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createKbEditorWriteTools } from '../../src/agent/editor-tools.ts'
-import { KbSessionStateService } from '../../src/agent/projection.ts'
+import { createTestSessionState } from '../session.ts'
 import { createReadOnlyKbTools } from '../../src/agent/tools.ts'
 import { SourceExtractorService } from '../../src/extract/service.ts'
 import { resolveKnowledgeConfig } from '../../src/host/config.ts'
@@ -124,7 +124,9 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
     await writeFile(join(kb.rootPath, 'report.pdf'), pdfBytes)
     await writeFile(join(kb.rootPath, 'notes.txt'), 'line one\nline two\n')
 
+    let approved = false
     const tools = createKbEditorWriteTools({
+      confirmDelete: async () => approved ? 'approved' : 'declined',
       kbId: kb.id,
       registry,
       undoLog,
@@ -139,7 +141,7 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
       registry,
       extractor,
       searchIndex,
-      sessionState: new KbSessionStateService(),
+      sessionState: createTestSessionState(),
       fixedKbId: kb.id,
       getAiPolicy: () => settings.getSnapshot(),
     })
@@ -150,7 +152,7 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
       byName.get('kb_move')!.execute({ fromPath: 'report.pdf', toPath: 'archive/report.pdf' }, exec),
     ).rejects.toMatchObject({ code: 'KB_SOURCE_READ_ONLY' })
     await expect(
-      byName.get('kb_delete')!.execute({ path: 'report.pdf', confirmed: true }, exec),
+      byName.get('kb_delete')!.execute({ path: 'report.pdf' }, exec),
     ).rejects.toMatchObject({ code: 'KB_SOURCE_READ_ONLY' })
     await expect(
       byName.get('kb_edit')!.execute({ path: 'notes.txt', oldText: 'line one', newText: 'LINE 1' }, exec),
@@ -182,12 +184,12 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
     // Re-enable .pdf and test kb_delete + lossless binary restore
     await settings.update({ aiOrganizeExtensions: ['md', 'pdf'] })
     await expect(
-      byName.get('kb_delete')!.execute({ path: 'report.pdf', confirmed: false }, exec),
+      byName.get('kb_delete')!.execute({ path: 'report.pdf' }, exec),
     ).rejects.toMatchObject({ code: 'KB_DELETE_UNCONFIRMED' })
 
+    approved = true
     const delRes = await byName.get('kb_delete')!.execute({
       path: 'report.pdf',
-      confirmed: true,
     }, exec) as { meta: { editId: string; beforeContent: string } }
     expect(delRes.meta.beforeContent).toContain('[Binary file: report.pdf')
     await expect(readFile(join(kb.rootPath, 'report.pdf'))).rejects.toThrow()
@@ -220,7 +222,7 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
     await mkdir(join(kb.rootPath, 'assets'), { recursive: true })
     await writeFile(join(kb.rootPath, 'assets', 'pic.png'), new Uint8Array([0x89, 0x50, 0x4e, 0x47]))
     await expect(
-      byName.get('kb_delete')!.execute({ path: 'assets/pic.png', confirmed: true }, exec),
+      byName.get('kb_delete')!.execute({ path: 'assets/pic.png' }, exec),
     ).rejects.toMatchObject({ code: 'KB_PATH_OUTSIDE_ROOT' })
   })
 
@@ -252,7 +254,7 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
       registry,
       extractor,
       searchIndex,
-      sessionState: new KbSessionStateService(),
+      sessionState: createTestSessionState(),
       fixedKbId: kb.id,
       getAiPolicy: () => settings.load(),
     })
@@ -271,7 +273,7 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
       byName.get('kb_move')!.execute({ fromPath: 'link.txt', toPath: 'renamed.txt' }, exec),
     ).rejects.toMatchObject({ code: 'KB_SOURCE_READ_ONLY' })
     await expect(
-      byName.get('kb_delete')!.execute({ path: 'link.txt', confirmed: true }, exec),
+      byName.get('kb_delete')!.execute({ path: 'link.txt' }, exec),
     ).rejects.toMatchObject({ code: 'KB_SOURCE_READ_ONLY' })
 
     // Even under wildcard policy, link.txt -> report.pdf cannot be text-edited or moved with mismatched extension
@@ -288,7 +290,7 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
       byName.get('kb_write')!.execute({ path: 'link.md', content: 'overwrite' }, exec),
     ).rejects.toMatchObject({ code: 'KB_PATH_OUTSIDE_ROOT' })
     await expect(
-      byName.get('kb_delete')!.execute({ path: 'link.md', confirmed: true }, exec),
+      byName.get('kb_delete')!.execute({ path: 'link.md' }, exec),
     ).rejects.toMatchObject({ code: 'KB_PATH_OUTSIDE_ROOT' })
     await expect(
       byName.get('kb_create')!.execute({ path: 'assets-alias/new.md', content: '# escape' }, exec),
@@ -315,7 +317,7 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
       registry,
       extractor,
       searchIndex,
-      sessionState: new KbSessionStateService(),
+      sessionState: createTestSessionState(),
       fixedKbId: kb.id,
       getAiPolicy: () => settings.load(),
     })

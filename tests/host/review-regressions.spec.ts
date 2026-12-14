@@ -2,8 +2,12 @@ import { mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { createTestSession, createTestSessionState } from '../session.ts'
 import { KbEditorSessionService } from '../../src/agent/kb-session.ts'
 import { KbSessionStateService } from '../../src/agent/projection.ts'
 import { saveMarkdownImage, serveMarkdownAsset } from '../../src/host/assets.ts'
@@ -76,33 +80,27 @@ describe('Code review security & lifecycle regressions', () => {
     ).rejects.toMatchObject({ code: 'kb/path-outside-root' })
   })
 
-  it('disposes ProjectionHandle cleanly even if register() resolves after Cordis fiber unload', async () => {
-    let resolveRegister: ((handle: { stateOf: () => never; dispose: () => Promise<void> }) => void) | undefined
-    let disposedCount = 0
-
+  it('waits for a late projection handle on unload and rejects failed registration', async () => {
+    const pending = Promise.withResolvers<{ dispose(): Promise<void> }>()
+    const started = Promise.withResolvers<void>()
+    let disposed = 0
     const root = new Context()
-    root.provide('sessionProjections' as never, {
-      register: () => new Promise((resolve) => {
-        resolveRegister = resolve as typeof resolveRegister
-      }),
-    } as never)
+    root.provide('sessionProjections', { register() {
+      started.resolve()
+      return pending.promise
+    } } as never)
+    const registration = KbSessionStateService.register(root)
+    await started.promise
+    const unloading = root.fiber.dispose()
+    pending.resolve({ dispose: async () => { disposed++ } })
+    await expect(registration).rejects.toMatchObject({ name: 'AbortError' })
+    await unloading
+    expect(disposed).toBe(1)
 
-    const svc = new KbSessionStateService()
-    const fork = await root.plugin((ctx) => {
-      svc.register(ctx)
-    })
-
-    // Unload BEFORE register() settles
-    await fork.dispose()
-    expect(resolveRegister).toBeTypeOf('function')
-
-    resolveRegister!({
-      stateOf: () => { throw new Error('unused') },
-      dispose: async () => { disposedCount += 1 },
-    })
-
-    await new Promise(resolve => setTimeout(resolve, 20))
-    expect(disposedCount).toBe(1)
+    const broken = new Context()
+    broken.provide('sessionProjections', { register: async () => { throw new Error('invalid projection') } } as never)
+    await expect(KbSessionStateService.register(broken)).rejects.toThrow('invalid projection')
+    await broken.fiber.dispose()
   })
 
   it('deduplicates concurrent KbEditorSessionService.getOrCreate calls and serializes KbUndoLog writes', async () => {
@@ -115,8 +113,7 @@ describe('Code review security & lifecycle regressions', () => {
       get: (id: SessionId) => liveAgents.get(id),
       create: async (opts: { sessionId: SessionId; setup?: (agentCtx: Context, agent: { session: Session; ctx: Context }) => void }) => {
         createdCount += 1
-        await new Promise(resolve => setTimeout(resolve, 25))
-        const session = Session.create(opts.sessionId)
+        const session = await createTestSession(opts.sessionId)
         const agentCtx = new Context()
         const agent = { session, ctx: agentCtx }
         opts.setup?.(agentCtx, agent)
@@ -132,12 +129,13 @@ describe('Code review security & lifecycle regressions', () => {
     const undoLog = new KbUndoLog(join(tmpRoot, 'cache'))
     const events = new KnowledgeEventBus()
     const watcher = new KnowledgeWatcher(events, 50)
-    const sessionState = new KbSessionStateService()
+    const sessionState = createTestSessionState()
 
+    let editor!: KbEditorSessionService
     let r1!: { sessionId: SessionId }
     let r2!: { sessionId: SessionId }
     const fork = await root.plugin(async (ctx) => {
-      sessionState.register(ctx)
+      sessionState.listen(ctx)
       const svc = new KbEditorSessionService(ctx, join(tmpRoot, 'storage'), {
         registry,
         undoLog,
@@ -146,11 +144,17 @@ describe('Code review security & lifecycle regressions', () => {
         sessionState,
       })
       ctx.effect(() => () => svc.disposeAll())
+      editor = svc
       ;[r1, r2] = await Promise.all([svc.getOrCreate(kb.id), svc.getOrCreate(kb.id)])
     })
 
     expect(createdCount).toBe(1)
     expect(r1.sessionId).toBe(r2.sessionId)
+
+    for (let i = 0; i < 20; i++) await editor.createNew(kb.id)
+    expect(liveAgents.size).toBeLessThanOrEqual(20)
+    await editor.disposeForKnowledgeBase(kb.id)
+    expect(liveAgents.size).toBe(0)
 
     // Verify concurrent undoLog.record calls persist every entry without losing writes
     const entries = await Promise.all(
@@ -182,22 +186,34 @@ describe('Code review security & lifecycle regressions', () => {
     ).rejects.toMatchObject({ code: 'kb/bad-request' })
   })
 
-  it('queues pending bindings for draft sessions and persists them when session/created fires', async () => {
+  it('persists draft bindings after the store completes its read-only creation announcement', async (t) => {
     const root = new Context()
-    const svc = new KbSessionStateService()
-    const fork = await root.plugin((ctx) => {
-      svc.register(ctx)
-    })
+    t.onTestFinished(() => root.fiber.dispose())
+    await root.plugin(MemorySessionDataService)
+    await root.plugin(SessionStore)
+    await root.plugin(SessionProjectionRegistry)
+    const svc = await KbSessionStateService.register(root)
 
     const draftId = 'sess_draft_1' as SessionId
     const queued = svc.setPendingBindings(draftId, ['kb_a' as KnowledgeBaseId, 'kb_b' as KnowledgeBaseId])
     expect(queued.kbIds).toEqual(['kb_a', 'kb_b'])
 
-    const session = Session.create(draftId)
-    root.emit('session/created', session)
+    const session = await createLiveSession(root, { id: draftId })
+    expect(session.snapshotEvents()).toHaveLength(0)
+    await root.serial('agent/created', { agent: { session }, source: 'startup' } as never)
+    expect(session.snapshotEvents()).toMatchObject([{
+      type: 'plugin:oh-my-knowledge/bindings',
+      data: { kbIds: ['kb_a', 'kb_b'] },
+    }])
     expect(svc.stateOf(session).kbIds).toEqual(['kb_a', 'kb_b'])
-
-    await fork.dispose()
+    for (const ids of [[], ['kb_b' as KnowledgeBaseId]]) {
+      const id = ('draft_' + ids.length) as SessionId
+      svc.setPendingBindings(id, ['kb_a' as KnowledgeBaseId])
+      const live = await createLiveSession(root, { id })
+      svc.setBindings(live, ids)
+      await root.serial('agent/created', { agent: { session: live }, source: 'startup' } as never)
+      expect(svc.stateOf(live).kbIds).toEqual(ids)
+    }
   })
 
   it('isolates KB editor agent tools via tools.restrict and wires kb_delete to ctx.approval', async () => {
@@ -218,7 +234,7 @@ describe('Code review security & lifecycle regressions', () => {
     root.provide('agents', {
       get: (id: SessionId) => liveAgents.get(id),
       create: async (opts: { sessionId: SessionId; setup?: (agentCtx: Context, agent: { session: Session; ctx: Context }) => void }) => {
-        const session = Session.create(opts.sessionId)
+        const session = await createTestSession(opts.sessionId)
         const agentCtx = new Context()
         agentCtx.provide('tools' as never, {
           restrict: (filter: unknown) => {
@@ -244,10 +260,10 @@ describe('Code review security & lifecycle regressions', () => {
     const undoLog = new KbUndoLog(join(tmpRoot, 'cache'))
     const events = new KnowledgeEventBus()
     const watcher = new KnowledgeWatcher(events, 50)
-    const sessionState = new KbSessionStateService()
+    const sessionState = createTestSessionState()
 
     const fork = await root.plugin(async (ctx) => {
-      sessionState.register(ctx)
+      sessionState.listen(ctx)
       const svc = new KbEditorSessionService(ctx, join(tmpRoot, 'storage'), {
         registry,
         undoLog,
@@ -277,11 +293,10 @@ describe('Code review security & lifecycle regressions', () => {
   })
 
   it('writes non-null object payloads for cleared editor-context records so DSH conversation indexers never crash', async () => {
-    const { Session } = await import('@deepseek-ai/dsh-session')
     const { createKbProjection, KbSessionStateService } = await import('../../src/agent/projection.ts')
-    const session = Session.create('session-ctx-null-test' as never)
-    const svc = new KbSessionStateService()
-    const def = createKbProjection()
+    const session = await createTestSession('session-ctx-null-test' as SessionId)
+    const svc = createTestSessionState()
+    const def = createKbProjection(svc.records)
 
     svc.setEditorContext(session, { path: 'notes/a.md', fileKind: 'markdown' })
     svc.setEditorContext(session, null)
@@ -325,13 +340,7 @@ describe('Code review security & lifecycle regressions', () => {
         if (opts.meta?.origin !== undefined && opts.meta.origin !== 'subagent') {
           throw new Error('session header origin must be "subagent"')
         }
-        const session = Session.create(opts.sessionId, [], {
-          version: 4,
-          id: opts.sessionId,
-          createdAt: Date.now(),
-          isSeeded: false,
-          ...(opts.meta ?? {}),
-        } as never)
+        const session = await createTestSession(opts.sessionId, opts.meta)
         const agentCtx = new Context()
         const agent = { session, ctx: agentCtx }
         opts.setup?.(agentCtx, agent)
@@ -344,10 +353,10 @@ describe('Code review security & lifecycle regressions', () => {
     const events = new KnowledgeEventBus()
     const watcher = new KnowledgeWatcher(events, 50)
     const undoLog = new KbUndoLog(join(tmpRoot, 'cache-legacy'))
-    const sessionState = new KbSessionStateService()
+    const sessionState = createTestSessionState()
 
     const legacyFork = await legacyRoot.plugin(async (ctx) => {
-      sessionState.register(ctx)
+      sessionState.listen(ctx)
       const svc = new KbEditorSessionService(ctx, join(tmpRoot, 'storage-legacy'), {
         registry,
         undoLog,
@@ -384,13 +393,7 @@ describe('Code review security & lifecycle regressions', () => {
         setup?: (agentCtx: Context, agent: { session: Session; ctx: Context }) => void
       }) => {
         modernCreateMetas.push(opts.meta)
-        const session = Session.create(opts.sessionId, [], {
-          version: 4,
-          id: opts.sessionId,
-          createdAt: Date.now(),
-          isSeeded: false,
-          ...(opts.meta ?? {}),
-        } as never)
+        const session = await createTestSession(opts.sessionId, opts.meta)
         const agentCtx = new Context()
         const agent = { session, ctx: agentCtx }
         opts.setup?.(agentCtx, agent)
@@ -400,9 +403,9 @@ describe('Code review security & lifecycle regressions', () => {
       resume: async () => { throw new Error('not persisted') },
     } as never)
 
-    const modernSessionState = new KbSessionStateService()
+    const modernSessionState = createTestSessionState()
     const modernFork = await modernRoot.plugin(async (ctx) => {
-      modernSessionState.register(ctx)
+      modernSessionState.listen(ctx)
       const svc = new KbEditorSessionService(ctx, join(tmpRoot, 'storage-modern'), {
         registry,
         undoLog,
@@ -456,7 +459,7 @@ describe('Code review security & lifecycle regressions', () => {
         setup?: (agentCtx: Context, agent: { session: Session; ctx: Context }) => void
       }) => {
         createOptionsSeen.push(opts.agentOptions)
-        const session = Session.create(opts.sessionId)
+        const session = await createTestSession(opts.sessionId)
         const agentCtx = new Context()
         const origOn = agentCtx.on.bind(agentCtx)
         agentCtx.on = ((name: string, ...rest: unknown[]) => {
@@ -472,9 +475,9 @@ describe('Code review security & lifecycle regressions', () => {
     } as never)
 
     let createdSessionId: SessionId | undefined
-    const sessionState1 = new KbSessionStateService()
+    const sessionState1 = createTestSessionState()
     const fork1 = await root1.plugin(async (ctx) => {
-      sessionState1.register(ctx)
+      sessionState1.listen(ctx)
       const svc = new KbEditorSessionService(ctx, storageDir, {
         registry,
         undoLog,
@@ -515,7 +518,7 @@ describe('Code review security & lifecycle regressions', () => {
         setup?: (agentCtx: Context, agent: { session: Session; ctx: Context }) => void
       }) => {
         resumeOptionsSeen.push(opts.agentOptions)
-        const session = Session.create(opts.resumeSessionId)
+        const session = await createTestSession(opts.resumeSessionId)
         const agentCtx = new Context()
         const origOn = agentCtx.on.bind(agentCtx)
         agentCtx.on = ((name: string, ...rest: unknown[]) => {
@@ -529,9 +532,9 @@ describe('Code review security & lifecycle regressions', () => {
       },
     } as never)
 
-    const sessionState2 = new KbSessionStateService()
+    const sessionState2 = createTestSessionState()
     const fork2 = await root2.plugin(async (ctx) => {
-      sessionState2.register(ctx)
+      sessionState2.listen(ctx)
       const svc = new KbEditorSessionService(ctx, storageDir, {
         registry,
         undoLog,

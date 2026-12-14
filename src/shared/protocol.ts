@@ -71,6 +71,8 @@ export type KbErrorCode =
   | 'source/extract-failed'
   | 'source/preview-unavailable'
   | 'source/render-unavailable'
+  | 'edit/backup-failed'
+  | 'edit/commit-failed'
   | 'edit/not-found'
   | 'edit/revert-conflict'
 

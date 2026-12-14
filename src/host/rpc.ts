@@ -186,7 +186,9 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
         }
         case KB_RPC_METHODS.kbUpdate: {
           const req = kbUpdateRequestSchema.parse(payload)
+          const previous = await registry.get(req.kbId)
           const updated = await registry.update(req.kbId, req)
+          if (!registry.matchesIndexScope(previous)) await deps.searchIndex.removeKnowledgeBase(updated.id)
           await syncWatchers()
           events.emit({ type: 'kb/changed', reason: 'updated', kbId: updated.id })
           return { ok: true, value: updated }

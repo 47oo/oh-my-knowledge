@@ -1,8 +1,9 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Session, type SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { createTestSession, createTestSessionState } from '../session.ts'
 import { foldKbRecord, KB_RECORD_TYPES, KbSessionStateService } from '../../src/agent/projection.ts'
 import { createReadOnlyKbTools } from '../../src/agent/tools.ts'
 import { SourceExtractorService } from '../../src/extract/service.ts'
@@ -24,7 +25,7 @@ describe('M5 multi-KB Q&A projection, citations & read-only tools', () => {
     registry = new KnowledgeBaseRegistry(config, createFileRegistryStore(join(baseDir, 'reg.json')))
     extractor = new SourceExtractorService(join(baseDir, 'cache'), config)
     searchIndex = new LocalKnowledgeIndex(registry, extractor)
-    sessionState = new KbSessionStateService()
+    sessionState = createTestSessionState()
   })
 
   afterEach(async () => {
@@ -80,7 +81,7 @@ describe('M5 multi-KB Q&A projection, citations & read-only tools', () => {
     await writeFile(join(allowedKb.rootPath, 'metrics.csv'), 'k,v\nlatency,12ms\n')
     await writeFile(join(secretKb.rootPath, 'secret.md'), '# Secret\n\nAnswer is 999.\n')
 
-    const session = Session.create('sess_1' as SessionId)
+    const session = await createTestSession('sess_1' as SessionId)
     sessionState.setBindings(session, [allowedKb.id])
 
     const [kbList, kbSearch, kbRead] = createReadOnlyKbTools({

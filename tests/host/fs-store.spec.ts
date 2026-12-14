@@ -168,4 +168,14 @@ describe('fs-store (M1)', () => {
     const doc = await readMarkdownDoc(kb, 'notes/README.md')
     expect(doc.content).toBe('# Hello\n')
   })
+
+  it('allows only one concurrent create or save from the same version', async () => {
+    const creates = await Promise.allSettled(['A', 'B'].map(body => createMarkdownDoc(kb, 'race.md', body)))
+    expect(creates.filter(r => r.status === 'rejected')).toMatchObject([{ reason: { code: 'doc/already-exists' } }])
+    const original = await readMarkdownDoc(kb, 'race.md')
+    const saves = await Promise.allSettled(['C', 'D'].map(body => saveMarkdownDoc(kb, 'race.md', body, original.version)))
+    expect(saves.filter(r => r.status === 'rejected')).toMatchObject([{ reason: { code: 'doc/version-conflict' } }])
+    const saved = await readMarkdownDoc(kb, 'race.md')
+    expect(saves.filter(r => r.status === 'fulfilled')).toMatchObject([{ value: saved }])
+  })
 })

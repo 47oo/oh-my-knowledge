@@ -24,9 +24,9 @@ export type { KnowledgePluginConfig, ResolvedKnowledgeConfig }
 export const name = 'oh-my-knowledge'
 
 /** Services required before activating Host plugin logic. */
-export const inject: string[] = []
+export const inject = ['sessionProjections']
 
-const PLUGIN_VERSION = '0.1.0'
+const PLUGIN_VERSION = '0.1.2'
 
 function resolveDshHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.DSH_HOME && env.DSH_HOME.trim() !== ''
@@ -41,7 +41,7 @@ function resolveDshHome(env: NodeJS.ProcessEnv = process.env): string {
  * @param ctx - Cordis plugin context.
  * @param input - Validated plugin configuration.
  */
-export function apply(ctx: Context, input: Partial<KnowledgePluginConfig> = {}): void {
+export async function apply(ctx: Context, input: Partial<KnowledgePluginConfig> = {}): Promise<void> {
   const config = resolveKnowledgeConfig(input)
   const readyAt = Date.now()
   const dshHome = resolveDshHome()
@@ -56,8 +56,7 @@ export function apply(ctx: Context, input: Partial<KnowledgePluginConfig> = {}):
   const extractor = new SourceExtractorService(cacheDir, config, () => resolveOptionalOfficeKit(ctx))
   const searchIndex = new LocalKnowledgeIndex(registry, extractor)
   const undoLog = new KbUndoLog(cacheDir)
-  const sessionState = new KbSessionStateService()
-  sessionState.register(ctx)
+  const sessionState = await KbSessionStateService.register(ctx)
 
   const events = new KnowledgeEventBus()
   let disposed = false

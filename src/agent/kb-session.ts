@@ -48,7 +48,7 @@ interface AgentDefaultModelLike {
 export class KbEditorSessionService {
   private activeByKb = new Map<KnowledgeBaseId, SessionId>()
   private historyByKb = new Map<KnowledgeBaseId, SessionId[]>()
-  private readonly ownedHandles = new Map<SessionId, AgentHandle>()
+  private readonly ownedHandles = new Map<SessionId, { kbId: KnowledgeBaseId; handle: AgentHandle }>()
   private readonly inflightByKb = new Map<KnowledgeBaseId, Promise<KbSessionResult>>()
   private readonly attachedContexts = new WeakSet<Context>()
   private supportsSideOrigin = true
@@ -98,29 +98,32 @@ export class KbEditorSessionService {
   /** Stop admitting new editor sessions and await disposal of every owned AgentHandle. */
   async disposeAll(): Promise<void> {
     this.disposed = true
-    const handles = [...this.ownedHandles.values()]
-    this.ownedHandles.clear()
-    await Promise.allSettled(handles.map(handle => handle.dispose()))
+    await this.writeQueue
+    await this.releaseHandles(() => true)
   }
 
-  /** Dispose and forget any active editor session handles bound to a removed knowledge base. */
-  async disposeForKnowledgeBase(kbId: KnowledgeBaseId): Promise<void> {
-    await this.ensureLoaded()
-    const history = this.historyByKb.get(kbId) ?? []
-    const active = this.activeByKb.get(kbId)
-    const ids = new Set<SessionId>(active !== undefined ? [active, ...history] : history)
-    this.activeByKb.delete(kbId)
-    this.historyByKb.delete(kbId)
-    const handles: AgentHandle[] = []
-    for (const id of ids) {
-      const handle = this.ownedHandles.get(id)
-      if (handle !== undefined) {
-        this.ownedHandles.delete(id)
-        handles.push(handle)
-      }
+  private async releaseHandles(matches: (id: SessionId, kbId: KnowledgeBaseId) => boolean): Promise<void> {
+    const disposals: Promise<void>[] = []
+    for (const [id, { kbId, handle }] of this.ownedHandles) {
+      if (!matches(id, kbId)) continue
+      this.ownedHandles.delete(id)
+      disposals.push(handle.dispose())
     }
-    await Promise.allSettled(handles.map(handle => handle.dispose()))
-    await this.persist()
+    const results = await Promise.allSettled(disposals)
+    for (const result of results) {
+      if (result.status === 'rejected') this.ctx.logger.warn('Could not dispose knowledge base agent', result.reason)
+    }
+  }
+
+  /** Removal is serialized with create/resume so an in-flight agent cannot outlive its KB. */
+  disposeForKnowledgeBase(kbId: KnowledgeBaseId): Promise<void> {
+    return this.enqueue(async () => {
+      await this.ensureLoaded()
+      this.activeByKb.delete(kbId)
+      this.historyByKb.delete(kbId)
+      await this.releaseHandles((_id, owner) => owner === kbId)
+      await this.persist()
+    })
   }
 
   private resolveDefaultAgentOptions(): AgentOptions | undefined {
@@ -247,8 +250,7 @@ export class KbEditorSessionService {
     const existingInflight = this.inflightByKb.get(kbId)
     if (existingInflight !== undefined) return existingInflight
 
-    const task = (async (): Promise<KbSessionResult> => {
-      await this.deps.sessionState.ready()
+    const task = this.enqueue(async (): Promise<KbSessionResult> => {
       await this.deps.getAiPolicy?.()
       await this.ensureLoaded()
       await this.deps.registry.get(kbId)
@@ -277,7 +279,7 @@ export class KbEditorSessionService {
               await resumed.dispose()
               throw new KbError('kb/path-unavailable', 'Knowledge Base editor session service is disposed')
             }
-            this.ownedHandles.set(resumed.agent.session.id, resumed)
+            this.ownedHandles.set(resumed.agent.session.id, { kbId, handle: resumed })
             return { sessionId: existingId, history: this.historyByKb.get(kbId) ?? [existingId] }
           } catch (error: unknown) {
             if (error instanceof KbError) throw error
@@ -286,7 +288,7 @@ export class KbEditorSessionService {
         }
       }
       return await this.createNewInternal(kbId)
-    })().finally(() => {
+    }).finally(() => {
       this.inflightByKb.delete(kbId)
     })
 
@@ -303,70 +305,77 @@ export class KbEditorSessionService {
     if (this.disposed) {
       throw new KbError('kb/path-unavailable', 'Knowledge Base editor session service is disposed')
     }
-    await this.deps.sessionState.ready()
-    await this.deps.getAiPolicy?.()
-    await this.ensureLoaded()
-    return await this.createNewInternal(kbId)
+    return this.enqueue(async () => {
+      await this.deps.getAiPolicy?.()
+      await this.ensureLoaded()
+      return this.createNewInternal(kbId)
+    })
   }
 
-  private createNewInternal(kbId: KnowledgeBaseId): Promise<KbSessionResult> {
-    return this.enqueue(async () => {
-      if (this.disposed) {
-        throw new KbError('kb/path-unavailable', 'Knowledge Base editor session service is disposed')
-      }
-      const kb = await this.deps.registry.get(kbId)
-      const agents = this.ctx.get('agents')
-      if (agents === undefined) {
-        throw new KbError('kb/path-unavailable', 'DSH agents service is not available in this Host composition')
-      }
+  private async createNewInternal(kbId: KnowledgeBaseId): Promise<KbSessionResult> {
+    if (this.disposed) {
+      throw new KbError('kb/path-unavailable', 'Knowledge Base editor session service is disposed')
+    }
+    const kb = await this.deps.registry.get(kbId)
+    const agents = this.ctx.get('agents')
+    if (agents === undefined) {
+      throw new KbError('kb/path-unavailable', 'DSH agents service is not available in this Host composition')
+    }
 
-      const sessionId = `session-${randomUUID()}` as SessionId
-      const agentOptions = this.resolveDefaultAgentOptions()
-      const createWithOrigin = (useSideOrigin: boolean) => agents.create({
-        sessionId,
-        ...(agentOptions !== undefined ? { agentOptions } : {}),
-        meta: {
-          // DSH >=0.2.3 accepts 'side' to hide KB editor sessions from the main sidebar;
-          // cast bridges older prebuilt @deepseek-ai/dsh-agent declarations that narrowed origin to 'subagent'.
-          ...(useSideOrigin ? { origin: 'side' as never } : {}),
-          agentPreset: 'minimal',
-          cwd: kb.rootPath,
-        },
-        setup: (agentCtx, agent) => {
-          this.installEditorModelSelection(agentCtx)
-          this.deps.sessionState.markEditorSession(agent.session, kbId)
-          this.attachEditorTools(agentCtx, agent.session.id, kbId)
-        },
-      })
+    const sessionId = `session-${randomUUID()}` as SessionId
+    const agentOptions = this.resolveDefaultAgentOptions()
+    const createWithOrigin = (useSideOrigin: boolean) => agents.create({
+      sessionId,
+      ...(agentOptions !== undefined ? { agentOptions } : {}),
+      meta: {
+        // DSH >=0.2.3 accepts 'side' to hide KB editor sessions from the main sidebar;
+        // cast bridges older prebuilt @deepseek-ai/dsh-agent declarations that narrowed origin to 'subagent'.
+        ...(useSideOrigin ? { origin: 'side' as never } : {}),
+        agentPreset: 'minimal',
+        cwd: kb.rootPath,
+      },
+      setup: (agentCtx, agent) => {
+        this.installEditorModelSelection(agentCtx)
+        this.deps.sessionState.markEditorSession(agent.session, kbId)
+        this.attachEditorTools(agentCtx, agent.session.id, kbId)
+      },
+    })
 
-      let handle: AgentHandle
-      if (this.supportsSideOrigin) {
-        try {
-          handle = await createWithOrigin(true)
-        } catch (error: unknown) {
-          if (!isUnsupportedSideOriginError(error)) throw error
-          // DSH <=0.2.2 only accepts undefined or 'subagent' as session header origin, and 'subagent'
-          // is fenced from interactive user prompts by session-controller; omit origin on those hosts.
-          this.supportsSideOrigin = false
-          handle = await createWithOrigin(false)
-        }
-      } else {
+    let handle: AgentHandle
+    if (this.supportsSideOrigin) {
+      try {
+        handle = await createWithOrigin(true)
+      } catch (error: unknown) {
+        if (!isUnsupportedSideOriginError(error)) throw error
+        // DSH <=0.2.2 only accepts undefined or 'subagent' as session header origin, and 'subagent'
+        // is fenced from interactive user prompts by session-controller; omit origin on those hosts.
+        this.supportsSideOrigin = false
         handle = await createWithOrigin(false)
       }
-      if (this.disposed) {
-        await handle.dispose()
-        throw new KbError('kb/path-unavailable', 'Knowledge Base editor session service is disposed')
-      }
-      this.ownedHandles.set(handle.agent.session.id, handle)
-
-      this.activeByKb.set(kbId, sessionId)
-      const prevHistory = this.historyByKb.get(kbId) ?? []
-      const nextHistory = [sessionId, ...prevHistory.filter(id => id !== sessionId)].slice(0, 20)
-      this.historyByKb.set(kbId, nextHistory)
+    } else {
+      handle = await createWithOrigin(false)
+    }
+    if (this.disposed) {
+      await handle.dispose()
+      throw new KbError('kb/path-unavailable', 'Knowledge Base editor session service is disposed')
+    }
+    const previous = this.activeByKb.get(kbId)
+    const prevHistory = this.historyByKb.get(kbId) ?? []
+    const nextHistory = [sessionId, ...prevHistory.filter(id => id !== sessionId)].slice(0, 20)
+    this.activeByKb.set(kbId, sessionId)
+    this.historyByKb.set(kbId, nextHistory)
+    try {
       await this.persist()
-
-      return { sessionId, history: nextHistory }
-    })
+    } catch (error) {
+      if (previous === undefined) this.activeByKb.delete(kbId)
+      else this.activeByKb.set(kbId, previous)
+      this.historyByKb.set(kbId, prevHistory)
+      await handle.dispose()
+      throw error
+    }
+    this.ownedHandles.set(handle.agent.session.id, { kbId, handle })
+    await this.releaseHandles((id, owner) => owner === kbId && !nextHistory.includes(id))
+    return { sessionId, history: nextHistory }
   }
 
   /**
