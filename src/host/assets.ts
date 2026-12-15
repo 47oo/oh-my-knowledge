@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, realpath, stat } from 'node:fs/promises'
+import { readFile, realpath, stat } from 'node:fs/promises'
 import { dirname, posix, resolve } from 'node:path'
 import {
   imageMimeTypeForPath,
@@ -12,7 +12,7 @@ import { KB_FETCH_ROUTES } from '../shared/protocol.ts'
 import type { ImageUploadResult, KnowledgeBaseRecord } from '../shared/types.ts'
 import type { ResolvedKnowledgeConfig } from './config.ts'
 import { KbError } from './errors.ts'
-import { atomicWriteFile, isWithinRoot, resolveKbPath } from './fs-store.ts'
+import { atomicWriteFile, ensureDirectory, isWithinRoot, resolveKbPath } from './fs-store.ts'
 
 /**
  * Sniff the canonical file extension of a supported image from its leading magic bytes.
@@ -170,7 +170,7 @@ export async function saveMarkdownImage(
     throw new KbError('kb/path-outside-root', 'Computed asset path escapes knowledge base root')
   }
 
-  await mkdir(dirname(absAssetPath), { recursive: true })
+  await ensureDirectory(dirname(absAssetPath), realRoot)
   const realAssetsDir = await realpath(dirname(absAssetPath))
   if (!isWithinRoot(realRoot, realAssetsDir)) {
     throw new KbError('kb/path-outside-root', 'Assets directory symlink escapes knowledge base root')
@@ -178,7 +178,7 @@ export async function saveMarkdownImage(
   try {
     await stat(absAssetPath)
   } catch (_missingAsset) {
-    await atomicWriteFile(absAssetPath, input.bytes)
+    await atomicWriteFile(absAssetPath, input.bytes, { existingBaseAbs: realRoot })
   }
 
   const relativePath = relativeAssetReference(docPath, assetRelPath)

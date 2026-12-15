@@ -29,6 +29,23 @@ import { KbError } from './errors.ts'
 
 const IGNORED_DIRS = new Set(['node_modules', '.git', '.obsidian', '.svn', '.hg'])
 const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+const HARDLINK_FALLBACK_CODES = new Set([
+  'EPERM',
+  'ENOTSUP',
+  'EOPNOTSUPP',
+  'ENOSYS',
+  'EXDEV',
+  'EISDIR',
+  'EINVAL',
+  'EACCES',
+])
+const COPYFILE_FALLBACK_CODES = new Set([
+  'ENOTSUP',
+  'EOPNOTSUPP',
+  'ENOSYS',
+  'EISDIR',
+  'EINVAL',
+])
 
 /**
  * Rename a file with brief retry on transient Windows file-lock errors (`EPERM` / `EACCES` / `EBUSY`).
@@ -189,6 +206,13 @@ export async function resolveKbPath(
     if (options.mustExist === true) {
       throw new KbError('doc/not-found', `File or directory not found: "${relPath}"`, { kbId: kb.id, path: relPath }, { cause: error })
     }
+    const candidateLink = await lstat(candidate).catch((lstatErr: NodeJS.ErrnoException) => {
+      if (lstatErr.code === 'ENOENT' || lstatErr.code === 'ENOTDIR') return null
+      throw lstatErr
+    })
+    if (candidateLink?.isSymbolicLink()) {
+      throw new KbError('kb/path-outside-root', `Symlink target is unavailable or escapes knowledge base root: "${rawRelPath}"`, { path: rawRelPath }, { cause: error })
+    }
     // Walk up to the nearest existing ancestor and verify its realpath stays inside realRoot.
     let probe = dirname(candidate)
     let canonicalAbs = candidate
@@ -203,6 +227,13 @@ export async function resolveKbPath(
         break
       } catch (ancestorError: unknown) {
         if (ancestorError instanceof KbError) throw ancestorError
+        const probeLink = await lstat(probe).catch((lstatErr: NodeJS.ErrnoException) => {
+          if (lstatErr.code === 'ENOENT' || lstatErr.code === 'ENOTDIR') return null
+          throw lstatErr
+        })
+        if (probeLink?.isSymbolicLink()) {
+          throw new KbError('kb/path-outside-root', `Parent symlink target is unavailable or escapes knowledge base root: "${rawRelPath}"`, { path: rawRelPath }, { cause: ancestorError })
+        }
         probe = dirname(probe)
       }
     }
@@ -241,12 +272,136 @@ export async function withFileLock<T>(absPath: string, run: () => Promise<T>): P
 
 type WrittenFile = { readonly size: number; readonly mtimeMs: number }
 
-/** Publish a fully written file without replacing an existing destination. */
-export async function createExclusive(absPath: string, data: string | Uint8Array): Promise<WrittenFile> {
-  await mkdir(dirname(absPath), { recursive: true })
+function isSamePath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (platform === 'win32') {
+    return win32.resolve(a).toLowerCase() === win32.resolve(b).toLowerCase()
+  }
+  return resolve(a) === resolve(b)
+}
+
+async function inspectDirectoryStep(dirPath: string, stopBase: string | undefined): Promise<'directory' | 'missing'> {
+  let linkInfo
+  try {
+    linkInfo = await lstat(dirPath)
+  } catch (error: unknown) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') return 'missing'
+    if (code === 'ENOTDIR') {
+      throw new KbError('doc/already-exists', 'A file blocks a parent directory segment', { conflict: 'parent-not-directory' }, { cause: error })
+    }
+    throw error
+  }
+  if (linkInfo.isSymbolicLink()) {
+    let resolvedTarget: string
+    try {
+      resolvedTarget = await realpath(dirPath)
+    } catch (error: unknown) {
+      throw new KbError('kb/path-outside-root', 'Directory symlink target cannot be resolved inside knowledge base root', {}, { cause: error })
+    }
+    if (stopBase !== undefined && !isWithinRoot(stopBase, resolvedTarget)) {
+      throw new KbError('kb/path-outside-root', 'Directory symlink escapes knowledge base root')
+    }
+    const targetInfo = await stat(resolvedTarget)
+    if (!targetInfo.isDirectory()) {
+      throw new KbError('doc/already-exists', 'A file already exists on the directory path', { conflict: 'parent-not-directory' })
+    }
+    return 'directory'
+  }
+  if (!linkInfo.isDirectory()) {
+    throw new KbError('doc/already-exists', 'A file already exists on the directory path', { conflict: 'parent-not-directory' })
+  }
+  return 'directory'
+}
+
+/**
+ * Create missing directory segments one level at a time while verifying symlinks and non-directory collisions.
+ * Avoids recursive `mkdir` root-traversal `EISDIR` failures on Windows virtual/cloud drives (such as Google Drive `G:\`).
+ * Throws `KbError('doc/already-exists')` (`details.conflict = 'parent-not-directory'`) when a non-directory file blocks any segment,
+ * and `KbError('kb/path-outside-root')` when a directory symlink is dangling or escapes `existingBaseAbs`.
+ * @param targetDirAbs - target directory path to ensure; idempotent when `targetDirAbs` already exists as a directory.
+ * @param existingBaseAbs - when provided, normalizes as an upper containment bound where upward probing stops and symlink targets must remain; when omitted, walks upward until the nearest existing ancestor directory or filesystem root.
+ */
+export async function ensureDirectory(targetDirAbs: string, existingBaseAbs?: string): Promise<void> {
+  const resolvedTarget = resolve(targetDirAbs)
+  let stopBase: string | undefined
+  if (existingBaseAbs !== undefined) {
+    stopBase = resolve(existingBaseAbs)
+    if (!isWithinRoot(stopBase, resolvedTarget)) {
+      throw new KbError('kb/path-outside-root', 'Target directory escapes expected base root')
+    }
+  }
+
+  if ((await inspectDirectoryStep(resolvedTarget, stopBase)) === 'directory') {
+    return
+  }
+
+  const missing: string[] = [resolvedTarget]
+  let current = dirname(resolvedTarget)
+
+  while (current !== dirname(current)) {
+    if (stopBase !== undefined) {
+      if (isSamePath(current, stopBase) || !isWithinRoot(stopBase, current)) break
+    }
+    const state = await inspectDirectoryStep(current, stopBase)
+    if (state === 'directory') break
+    missing.push(current)
+    current = dirname(current)
+  }
+
+  for (let i = missing.length - 1; i >= 0; i -= 1) {
+    const dir = missing[i]!
+    try {
+      await mkdir(dir)
+    } catch (error: unknown) {
+      if (error instanceof KbError) throw error
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'EEXIST' || code === 'EISDIR' || code === 'EPERM') {
+        const afterState = await inspectDirectoryStep(dir, stopBase)
+        if (afterState === 'directory') continue
+      }
+      throw error
+    }
+  }
+}
+
+async function removeTempQuietly(tempPath: string): Promise<void> {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      await unlink(tempPath)
+      return
+    } catch (error: unknown) {
+      const code = (error as NodeJS.ErrnoException).code ?? ''
+      if (code === 'ENOENT') return
+      if (!TRANSIENT_RENAME_CODES.has(code) || attempt === 3) {
+        console.warn('[oh-my-knowledge] Could not remove temporary file', error)
+        return
+      }
+      await new Promise(resolveTimer => setTimeout(resolveTimer, 20 * attempt))
+    }
+  }
+}
+
+/**
+ * Stage `data` in a sibling `.omk-tmp-*` file and publish it to `absPath` without overwriting an existing entry.
+ * Falls back from `link` to `copyFile(..., COPYFILE_EXCL)` and exclusive `writeFile(..., { flag: 'wx' })` when a
+ * virtual or FAT volume rejects hard links (including Windows `ERROR_INVALID_FUNCTION -> EISDIR`), removing any partial
+ * destination file if a fallback write fails mid-stream.
+ * Throws `KbError('doc/already-exists')` with `details.conflict = 'target'` when `absPath` already exists, or with
+ * `details.conflict = 'parent-not-directory'` when an ancestor segment is a regular file.
+ * @param absPath - verified destination file path.
+ * @param data - file contents to write.
+ * @param options - optional containment bound (`existingBaseAbs`) forwarded to {@link ensureDirectory}; when omitted, parent creation walks up to the nearest existing ancestor directory.
+ * @returns written byte size and modification timestamp.
+ */
+export async function createExclusive(
+  absPath: string,
+  data: string | Uint8Array,
+  options: { readonly existingBaseAbs?: string } = {},
+): Promise<WrittenFile> {
+  await ensureDirectory(dirname(absPath), options.existingBaseAbs)
   const temp = join(dirname(absPath), '.omk-tmp-' + randomBytes(12).toString('hex'))
   await writeFile(temp, data, { flag: 'wx' }).catch(async error => {
-    if (error.code !== 'EEXIST') await rm(temp, { force: true })
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') await rm(temp, { force: true }).catch(() => undefined)
     throw error
   })
   try {
@@ -255,17 +410,59 @@ export async function createExclusive(absPath: string, data: string | Uint8Array
       try {
         await link(temp, absPath)
         return info
-      } catch (error) {
-        // FAT volumes and some network shares cannot create hard links.
-        if (!['EPERM', 'ENOTSUP', 'ENOSYS'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
-        await copyFile(temp, absPath, constants.COPYFILE_EXCL)
-        return stat(absPath)
+      } catch (linkError: unknown) {
+        const linkCode = (linkError as NodeJS.ErrnoException).code ?? ''
+        if (linkCode === 'EEXIST') {
+          throw new KbError('doc/already-exists', 'Destination path already exists', { conflict: 'target' }, { cause: linkError })
+        }
+        const existing = await lstat(absPath).catch((lstatErr: NodeJS.ErrnoException) => {
+          if (lstatErr.code === 'ENOENT') return null
+          throw lstatErr
+        })
+        if (existing !== null) {
+          throw new KbError('doc/already-exists', 'Destination path already exists', { conflict: 'target' }, { cause: linkError })
+        }
+        if (!HARDLINK_FALLBACK_CODES.has(linkCode)) throw linkError
+        try {
+          await copyFile(temp, absPath, constants.COPYFILE_EXCL)
+          return await stat(absPath)
+        } catch (copyError: unknown) {
+          const copyCode = (copyError as NodeJS.ErrnoException).code ?? ''
+          if (copyCode === 'EEXIST') {
+            throw new KbError('doc/already-exists', 'Destination path already exists', { conflict: 'target' }, { cause: copyError })
+          }
+          const afterCopyExisting = await lstat(absPath).catch((lstatErr: NodeJS.ErrnoException) => {
+            if (lstatErr.code === 'ENOENT') return null
+            throw lstatErr
+          })
+          if (afterCopyExisting !== null && afterCopyExisting.isDirectory()) {
+            throw new KbError('doc/already-exists', 'Destination path already exists', { conflict: 'target' }, { cause: copyError })
+          }
+          if (!COPYFILE_FALLBACK_CODES.has(copyCode)) {
+            if (afterCopyExisting !== null) {
+              await unlink(absPath).catch(() => undefined)
+            }
+            throw copyError
+          }
+          if (afterCopyExisting !== null) {
+            throw new KbError('doc/already-exists', 'Destination path already exists', { conflict: 'target' }, { cause: copyError })
+          }
+          try {
+            await writeFile(absPath, data, { flag: 'wx' })
+          } catch (writeError: unknown) {
+            const writeCode = (writeError as NodeJS.ErrnoException).code ?? ''
+            if (writeCode === 'EEXIST') {
+              throw new KbError('doc/already-exists', 'Destination path already exists', { conflict: 'target' }, { cause: writeError })
+            }
+            await unlink(absPath).catch(() => undefined)
+            throw writeError
+          }
+          return await stat(absPath)
+        }
       }
     })
   } finally {
-    await unlink(temp).catch(error => {
-      console.warn('[oh-my-knowledge] Could not remove temporary file', error)
-    })
+    await removeTempQuietly(temp)
   }
 }
 
@@ -273,9 +470,15 @@ export async function createExclusive(absPath: string, data: string | Uint8Array
  * Atomically write bytes to a target file via sibling temp file + rename.
  * @param absPath - verified destination path.
  * @param data - content to write.
+ * @param options - optional containment bound (`existingBaseAbs`) forwarded to {@link ensureDirectory}; when omitted, parent creation walks up to the nearest existing ancestor directory.
+ * @returns written byte size and modification timestamp.
  */
-export async function atomicWriteFile(absPath: string, data: string | Uint8Array): Promise<WrittenFile> {
-  await mkdir(dirname(absPath), { recursive: true })
+export async function atomicWriteFile(
+  absPath: string,
+  data: string | Uint8Array,
+  options: { readonly existingBaseAbs?: string } = {},
+): Promise<WrittenFile> {
+  await ensureDirectory(dirname(absPath), options.existingBaseAbs)
   const tempPath = join(dirname(absPath), `.omk-tmp-${process.pid}-${randomBytes(6).toString('hex')}`)
   try {
     await writeFile(tempPath, data)
@@ -501,7 +704,7 @@ export async function readTextDoc(
   rawPath: string,
   options: { readonly allowAnyText?: boolean } = {},
 ): Promise<MarkdownDocument> {
-  const { relPath, canonicalRelPath, absPath } = await resolveKbPath(kb, rawPath, { mustExist: true })
+  const { realRoot, relPath, canonicalRelPath, absPath } = await resolveKbPath(kb, rawPath, { mustExist: true })
   if (isInsideAssetsDir(relPath, kb.assetsDir) || isInsideAssetsDir(canonicalRelPath, kb.assetsDir)) {
     throw new KbError('kb/path-outside-root', `Cannot read text files inside assets directory "${kb.assetsDir}"`, { path: relPath })
   }
@@ -555,7 +758,7 @@ export async function saveTextDoc(
   expectedVersion?: string,
   options: { readonly allowAnyText?: boolean } = {},
 ): Promise<MarkdownDocument> {
-  const { relPath, canonicalRelPath, absPath } = await resolveKbPath(kb, rawPath, { mustExist: true })
+  const { realRoot, relPath, canonicalRelPath, absPath } = await resolveKbPath(kb, rawPath, { mustExist: true })
   if (isInsideAssetsDir(relPath, kb.assetsDir) || isInsideAssetsDir(canonicalRelPath, kb.assetsDir)) {
     throw new KbError('kb/path-outside-root', `Cannot edit text files inside assets directory "${kb.assetsDir}"`, { path: relPath })
   }
@@ -577,7 +780,7 @@ export async function saveTextDoc(
         currentContent: current.content,
       })
     }
-    const info = await atomicWriteFile(absPath, content)
+    const info = await atomicWriteFile(absPath, content, { existingBaseAbs: realRoot })
     const version = computeDocVersion(info.mtimeMs, info.size, content)
     return {
       kbId: kb.id,
@@ -622,7 +825,7 @@ export async function createTextDoc(
   content = '',
   options: { readonly allowAnyText?: boolean } = {},
 ): Promise<MarkdownDocument> {
-  const { relPath, canonicalRelPath, absPath } = await resolveKbPath(kb, rawPath)
+  const { realRoot, relPath, canonicalRelPath, absPath } = await resolveKbPath(kb, rawPath)
   if (options.allowAnyText === true) {
     if (isKnownBinaryExtension(relPath) || isKnownBinaryExtension(canonicalRelPath)) {
       throw new KbError('doc/invalid-extension', `Binary file cannot be created as UTF-8 text: "${relPath}"`, { path: relPath })
@@ -635,10 +838,16 @@ export async function createTextDoc(
   }
   let info: WrittenFile
   try {
-    info = await createExclusive(absPath, content)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-    throw new KbError('doc/already-exists', `Document already exists: "${relPath}"`, { kbId: kb.id, path: relPath })
+    info = await createExclusive(absPath, content, { existingBaseAbs: realRoot })
+  } catch (error: unknown) {
+    if (error instanceof KbError && error.code === 'doc/already-exists') {
+      let msg = `Document already exists: "${relPath}"`
+      if (error.details.conflict === 'parent-not-directory') {
+        msg = `Parent path is an existing file, not a directory: "${relPath}"`
+      }
+      throw new KbError('doc/already-exists', msg, { kbId: kb.id, path: relPath, conflict: error.details.conflict }, { cause: error })
+    }
+    throw error
   }
   const version = computeDocVersion(info.mtimeMs, info.size, content)
   return {
@@ -668,16 +877,25 @@ export async function createMarkdownDoc(
 
 /**
  * Create a subdirectory inside a knowledge base.
+ * Idempotent when `rawPath` already exists as a directory; throws `KbError('doc/already-exists')` when a non-directory
+ * file occupies `rawPath` or any ancestor segment, and `KbError('kb/path-outside-root')` on reserved `assetsDir` or root escape.
  * @param kb - target knowledge base.
  * @param rawPath - relative folder path.
- * @returns normalized relative path of the created directory.
+ * @returns normalized relative path of the ensured directory.
  */
 export async function createFolder(kb: KnowledgeBaseRecord, rawPath: string): Promise<DocPath> {
-  const { relPath, canonicalRelPath, absPath } = await resolveKbPath(kb, rawPath)
+  const { realRoot, relPath, canonicalRelPath, absPath } = await resolveKbPath(kb, rawPath)
   if (isInsideAssetsDir(relPath, kb.assetsDir) || isInsideAssetsDir(canonicalRelPath, kb.assetsDir)) {
     throw new KbError('kb/path-outside-root', `Cannot manage reserved assets directory "${kb.assetsDir}"`, { path: relPath })
   }
-  await mkdir(absPath, { recursive: true })
+  try {
+    await ensureDirectory(absPath, realRoot)
+  } catch (error: unknown) {
+    if (error instanceof KbError && error.code === 'doc/already-exists') {
+      throw new KbError('doc/already-exists', `File already exists at folder path: "${relPath}"`, { kbId: kb.id, path: relPath }, { cause: error })
+    }
+    throw error
+  }
   return relPath
 }
 
@@ -821,7 +1039,7 @@ async function moveResolved(
       throw error
     }
   } else {
-    await mkdir(dirname(to.absPath), { recursive: true })
+    await ensureDirectory(dirname(to.absPath), to.realRoot)
     await withFileLock(to.absPath, async () => {
       try {
         await lstat(to.absPath)

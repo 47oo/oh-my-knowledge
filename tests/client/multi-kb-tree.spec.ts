@@ -12,7 +12,11 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives/client', () => ({
 
 import type { KnowledgeClientApi } from '../../src/client/api.ts'
 import { zh, type KnowledgeLocaleKey } from '../../src/client/locales.ts'
-import { SidebarTree } from '../../src/client/workspace/SidebarTree.tsx'
+import {
+  resolveCreateFolderInput,
+  resolveCreateNoteInput,
+  SidebarTree,
+} from '../../src/client/workspace/SidebarTree.tsx'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, TreeNode } from '../../src/shared/types.ts'
 
 function bindZh(key: KnowledgeLocaleKey, params?: Record<string, string | number>): string {
@@ -185,5 +189,27 @@ describe('SidebarTree multi-KB top-level tree & review regressions', () => {
     // Both KB roots + only KB_2's README.md have aria-selected="true" (KB_1 root + KB_2 file = 2)
     const selectedMatches = html.match(/aria-selected="true"/g) ?? []
     expect(selectedMatches).toHaveLength(2)
+  })
+
+  it('normalizes Windows backslashes and rejects empty, hidden, or unchanged dirPrefix in create-note / create-folder inputs', () => {
+    expect(resolveCreateNoteInput('')).toBeNull()
+    expect(resolveCreateNoteInput('第一阶段 架构设计/')).toBeNull()
+    expect(resolveCreateNoteInput('第一阶段 架构设计\\')).toBeNull()
+    expect(resolveCreateNoteInput('第一阶段 架构设计/.md')).toBeNull()
+    expect(resolveCreateNoteInput('第一阶段 架构设计/.hidden.md')).toBeNull()
+    expect(resolveCreateNoteInput('.hidden/概述')).toBeNull()
+    expect(resolveCreateNoteInput('第一阶段 架构设计\\第一章 概述')).toEqual({
+      targetPath: '第一阶段 架构设计/第一章 概述.md',
+      titleStem: '第一章 概述',
+    })
+
+    expect(resolveCreateFolderInput('', '')).toBeNull()
+    expect(resolveCreateFolderInput('   /  ', '')).toBeNull()
+    expect(resolveCreateFolderInput('.drafts', '')).toBeNull()
+    expect(resolveCreateFolderInput('第一阶段 架构设计/.drafts', '第一阶段 架构设计/')).toBeNull()
+    expect(resolveCreateFolderInput('第一阶段 架构设计/', '第一阶段 架构设计/')).toBeNull()
+    expect(resolveCreateFolderInput('第一阶段 架构设计\\', '第一阶段 架构设计/')).toBeNull()
+    expect(resolveCreateFolderInput('第一阶段 架构设计/', '')).toBe('第一阶段 架构设计')
+    expect(resolveCreateFolderInput('第一阶段 架构设计\\子目录\\', '第一阶段 架构设计/')).toBe('第一阶段 架构设计/子目录')
   })
 })

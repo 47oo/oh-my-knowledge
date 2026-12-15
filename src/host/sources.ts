@@ -108,17 +108,40 @@ export async function saveSourceFile(
       try {
         await lstat(target.absPath)
         continue
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      } catch (error: unknown) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code === 'ENOTDIR') {
+          throw new KbError('doc/already-exists', `Parent path is an existing file, not a directory: "${target.relPath}"`, {
+            kbId: kb.id,
+            path: target.relPath,
+            conflict: 'parent-not-directory',
+          }, { cause: error })
+        }
+        if (code !== 'ENOENT') throw error
       }
     }
     try {
-      const info = input.overwrite === true
-        ? await withFileLock(target.absPath, () => atomicWriteFile(target.absPath, input.bytes))
-        : await createExclusive(target.absPath, input.bytes)
+      let info
+      if (input.overwrite === true) {
+        info = await withFileLock(target.absPath, () => atomicWriteFile(target.absPath, input.bytes, { existingBaseAbs: target.realRoot }))
+      } else {
+        info = await createExclusive(target.absPath, input.bytes, { existingBaseAbs: target.realRoot })
+      }
       return { kbId: kb.id, path: target.relPath, fileKind, size: info.size, mtimeMs: info.mtimeMs }
-    } catch (error) {
-      if (input.overwrite === true || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    } catch (error: unknown) {
+      const isTargetOccupied = error instanceof KbError
+        && error.code === 'doc/already-exists'
+        && error.details.conflict === 'target'
+      if (input.overwrite === true || !isTargetOccupied) {
+        if (error instanceof KbError && error.code === 'doc/already-exists') {
+          throw new KbError('doc/already-exists', `Parent path is an existing file, not a directory: "${target.relPath}"`, {
+            kbId: kb.id,
+            path: target.relPath,
+            conflict: error.details.conflict,
+          }, { cause: error })
+        }
+        throw error
+      }
     }
   }
 }

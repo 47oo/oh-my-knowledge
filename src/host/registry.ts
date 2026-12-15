@@ -1,12 +1,12 @@
 import { randomBytes } from 'node:crypto'
-import { lstat, mkdir, readFile, realpath, rm, stat } from 'node:fs/promises'
+import { lstat, readFile, realpath, rm, stat } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { normalizeManagedFolderName, parseKnowledgeBaseTags } from '../shared/tags.ts'
 import type { KnowledgeBaseId, KnowledgeBaseRecord, KnowledgeBaseSummary } from '../shared/types.ts'
 import type { ResolvedKnowledgeConfig } from './config.ts'
 import { KbError } from './errors.ts'
-import { atomicWriteFile, countTreeFiles, createMarkdownDoc, isWithinRoot, listKnowledgeTree } from './fs-store.ts'
+import { atomicWriteFile, countTreeFiles, createMarkdownDoc, ensureDirectory, isWithinRoot, listKnowledgeTree } from './fs-store.ts'
 
 const recordSchema = z.object({
   id: z.string().min(1),
@@ -54,7 +54,7 @@ export function createFileRegistryStore(filePath: string): RegistryStoreAdapter 
       }
     },
     async save(records: readonly KnowledgeBaseRecord[]): Promise<void> {
-      await mkdir(dirname(filePath), { recursive: true })
+      await ensureDirectory(dirname(filePath))
       const payload = JSON.stringify({ version: 1, records }, null, 2) + '\n'
       await atomicWriteFile(filePath, payload)
     },
@@ -188,7 +188,7 @@ export class KnowledgeBaseRegistry {
         throw new KbError('kb/bad-request', `Invalid knowledge base folder name: "${input.name}"`, { name: input.name })
       }
       const assetsDir = normalizeAssetsDir(input.assetsDir, this.config.defaultAssetsDir)
-      await mkdir(this.config.defaultRoot, { recursive: true })
+      await ensureDirectory(this.config.defaultRoot)
       let targetDir = join(this.config.defaultRoot, baseFolder)
       let suffix = 1
       while (true) {
@@ -200,7 +200,7 @@ export class KnowledgeBaseRegistry {
           break
         }
       }
-      await mkdir(targetDir, { recursive: true })
+      await ensureDirectory(targetDir, this.config.defaultRoot)
       const realRoot = await realpath(targetDir)
       const folderName = basename(realRoot) || baseFolder
       const now = Date.now()

@@ -50,6 +50,39 @@ type ModalMode =
 const SOURCE_ACCEPT = '.pdf,.doc,.docx,.xls,.xlsx,.csv,.tsv,.ppt,.pptx'
 const MAX_INLINE_KB_TAGS = 2
 
+/**
+ * Normalize and validate user input from the "New note" modal, supporting both `/` and Windows `\` separators.
+ * Rejects blank paths, trailing directory separators, and dot-prefixed segments hidden from the sidebar tree.
+ * @param rawInput - raw text entered in the note path input.
+ * @returns normalized `.md` relative target path and heading stem, or `null` when missing a visible filename.
+ */
+export function resolveCreateNoteInput(rawInput: string): { readonly targetPath: string; readonly titleStem: string } | null {
+  const raw = rawInput.trim().replaceAll('\\', '/')
+  if (raw === '' || raw.endsWith('/')) return null
+  const targetPath = raw.toLowerCase().endsWith('.md') ? raw : `${raw}.md`
+  const segments = targetPath.split('/').map(seg => seg.trim())
+  if (segments.some(seg => seg === '' || seg.startsWith('.'))) return null
+  const leaf = segments[segments.length - 1]?.replace(/\.md$/i, '').trim() ?? ''
+  if (leaf === '') return null
+  return { targetPath: segments.join('/'), titleStem: leaf }
+}
+
+/**
+ * Normalize and validate user input from the "New folder" modal, supporting both `/` and Windows `\` separators.
+ * Rejects blank paths, unchanged prefilled parent prefixes (`dirPrefix`), and dot-prefixed hidden segments.
+ * @param rawInput - raw text entered in the folder path input.
+ * @param dirPrefix - prefilled parent directory prefix (e.g. `""` at KB root or `"vol1/"` on a subfolder).
+ * @returns normalized POSIX relative folder path, or `null` when no new visible folder segment was supplied.
+ */
+export function resolveCreateFolderInput(rawInput: string, dirPrefix: string): string | null {
+  const normalizedPrefix = dirPrefix.trim().replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
+  const folderPath = rawInput.trim().replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
+  if (folderPath === '' || folderPath === normalizedPrefix) return null
+  const segments = folderPath.split('/').map(seg => seg.trim())
+  if (segments.some(seg => seg === '' || seg.startsWith('.'))) return null
+  return segments.join('/')
+}
+
 function buildKbTooltip(kb: KnowledgeBaseSummary): string {
   const lines = [kb.name]
   if (kb.tags.length > 0) lines.push(kb.tags.map(tag => `#${tag}`).join(' '))
@@ -258,21 +291,19 @@ export function SidebarTree({
         setModal(null)
         await onRefreshKbs()
       } else if (modal.kind === 'create-note') {
-        const raw = pathInput.trim()
-        if (raw === '' || raw.endsWith('/')) {
+        const resolved = resolveCreateNoteInput(pathInput)
+        if (resolved === null) {
           setModalError(t('notePathPlaceholder'))
           return
         }
-        const target = raw.toLowerCase().endsWith('.md') ? raw : `${raw}.md`
-        const stem = target.split('/').pop()?.replace(/\.md$/i, '') ?? 'Untitled'
-        const created = await api.createMarkdown(modal.kbId, target, `# ${stem}\n\n`)
+        const created = await api.createMarkdown(modal.kbId, resolved.targetPath, `# ${resolved.titleStem}\n\n`)
         onExpandKbPath(modal.kbId, created.path, false)
         setModal(null)
         await onRefreshKbTree(modal.kbId)
         onOpenFile(modal.kbId, created.path, 'markdown')
       } else if (modal.kind === 'create-folder') {
-        const folderInput = pathInput.trim().replace(/^\/+|\/+$/g, '')
-        if (folderInput === '') {
+        const folderInput = resolveCreateFolderInput(pathInput, modal.dirPrefix)
+        if (folderInput === null) {
           setModalError(t('folderPathPlaceholder'))
           return
         }
@@ -705,7 +736,10 @@ export function SidebarTree({
                 <Input
                   data-modal-autofocus=""
                   value={pathInput}
-                  onChange={e => setPathInput(e.target.value)}
+                  onChange={(e) => {
+                    setPathInput(e.target.value)
+                    setModalError(null)
+                  }}
                   placeholder={
                     modal.kind === 'create-note' ? t('notePathPlaceholder')
                       : modal.kind === 'create-folder' ? t('folderPathPlaceholder')

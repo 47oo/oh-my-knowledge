@@ -1,10 +1,10 @@
 import { randomBytes } from 'node:crypto'
-import { mkdir, readFile, rm } from 'node:fs/promises'
+import { readFile, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { DocPath, DocVersion, KnowledgeBaseId, KnowledgeBaseRecord } from '../shared/types.ts'
 import { isInsideAssetsDir } from '../shared/path.ts'
 import { KbError } from './errors.ts'
-import { atomicWriteFile, createExclusive, createTextDoc, moveEntry, readTextDoc, resolveKbPath, saveTextDoc, withFileLock } from './fs-store.ts'
+import { atomicWriteFile, createExclusive, createTextDoc, ensureDirectory, moveEntry, readTextDoc, resolveKbPath, saveTextDoc, withFileLock } from './fs-store.ts'
 
 export type KbEditOp = 'edit' | 'write' | 'create' | 'move' | 'delete'
 
@@ -57,7 +57,7 @@ export class KbUndoLog {
     const transaction = async () => {
       let started = false
       try {
-        await mkdir(dirname(this.filePath), { recursive: true })
+        await ensureDirectory(dirname(this.filePath))
         return await withFileLock(this.filePath, async () => {
           this.entries = await this.readEntries()
           started = true
@@ -244,14 +244,23 @@ export class KbUndoLog {
             }, { cause: error })
           }
           if (options.force) {
-            await mkdir(dirname(target.absPath), { recursive: true })
-            await withFileLock(target.absPath, () => atomicWriteFile(target.absPath, bytes))
+            try {
+              await ensureDirectory(dirname(target.absPath), target.realRoot)
+              await withFileLock(target.absPath, () => atomicWriteFile(target.absPath, bytes, { existingBaseAbs: target.realRoot }))
+            } catch (error: unknown) {
+              if (error instanceof KbError && error.code === 'doc/already-exists') {
+                throw new KbError('edit/revert-conflict', 'The deleted file path is now occupied.', { editId, path: entry.path }, { cause: error })
+              }
+              throw error
+            }
           } else {
             try {
-              await createExclusive(target.absPath, bytes)
-            } catch (error) {
-              if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-              throw new KbError('edit/revert-conflict', 'The deleted file has been replaced.', { editId, path: entry.path })
+              await createExclusive(target.absPath, bytes, { existingBaseAbs: target.realRoot })
+            } catch (error: unknown) {
+              if (error instanceof KbError && error.code === 'doc/already-exists') {
+                throw new KbError('edit/revert-conflict', 'The deleted file has been replaced.', { editId, path: entry.path }, { cause: error })
+              }
+              throw error
             }
           }
         } else {
@@ -267,8 +276,15 @@ export class KbUndoLog {
               })
             }
             const content = entry.beforeContent
-            await mkdir(dirname(target.absPath), { recursive: true })
-            await withFileLock(target.absPath, () => atomicWriteFile(target.absPath, content))
+            try {
+              await ensureDirectory(dirname(target.absPath), target.realRoot)
+              await withFileLock(target.absPath, () => atomicWriteFile(target.absPath, content, { existingBaseAbs: target.realRoot }))
+            } catch (error: unknown) {
+              if (error instanceof KbError && error.code === 'doc/already-exists') {
+                throw new KbError('edit/revert-conflict', 'The deleted file path is now occupied.', { editId, path: entry.path }, { cause: error })
+              }
+              throw error
+            }
           } else {
             await createTextDoc(kb, entry.path, entry.beforeContent, { allowAnyText: true })
           }
