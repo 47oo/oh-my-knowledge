@@ -128,6 +128,8 @@ export const en = {
   chatKbPickerEmpty: 'No knowledge bases available. Create or mount one first.',
   chatKbManage: 'Manage knowledge bases',
   chatKbRemoveTooltip: 'Detach {name}',
+  kbMentionSection: 'Knowledge base · {name}',
+  kbMentionRoot: 'Knowledge base',
   // KB AI editor panel
   kbAiTitle: 'AI note assistant',
   kbAiNewSession: 'New chat',
@@ -320,6 +322,8 @@ export const zh: Record<KnowledgeLocaleKey, string> = {
   chatKbPickerEmpty: '暂无可用知识库，请先创建或挂载知识库。',
   chatKbManage: '管理知识库',
   chatKbRemoveTooltip: '移除 {name}',
+  kbMentionSection: '知识库 · {name}',
+  kbMentionRoot: '知识库',
   // KB AI editor panel
   kbAiTitle: 'AI 文档编辑助手',
   kbAiNewSession: '新对话',

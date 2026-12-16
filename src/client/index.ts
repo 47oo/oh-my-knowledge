@@ -14,10 +14,21 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { parseKbCitationUrl } from '../shared/citation.ts'
 import { classifyFileKind } from '../shared/path.ts'
 import { KB_PANEL_ID } from '../shared/protocol.ts'
-import type { DocPath, KnowledgeBaseId } from '../shared/types.ts'
+import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, TreeNode } from '../shared/types.ts'
+import { KB_PROJECTION_KEY, type KbProjectionView } from '../shared/projection.ts'
 import { KnowledgeClientApi } from './api.ts'
 import { ComposerKbChips } from './chat/ComposerKbChips.tsx'
 import { ComposerKbPicker, type ChatKbInjected } from './chat/ComposerKbPicker.tsx'
+import {
+  createKbMentionSource,
+  type InputTriggerServiceLike,
+  type KbMentionTriggerSource,
+} from './chat/kb-mention-source.ts'
+import {
+  KbMentionChip,
+  kbMentionUserTextRule,
+  type KbMentionChipInjected,
+} from './chat/KbMentionChip.tsx'
 import { KbToolCard, type KbToolCardInjected } from './chat/KbToolCard.tsx'
 import {
   canNativeSaveAs,
@@ -57,6 +68,24 @@ declare const __omkStyles: Record<string, { readonly text: () => string }> | und
 
 interface ThemeServiceLike {
   getTheme?(): { readonly active?: { readonly colorScheme?: 'light' | 'dark' } }
+}
+
+interface UiConversationServiceLike {
+  readonly userText?: {
+    register(rule: typeof kbMentionUserTextRule): () => void
+  }
+}
+
+function readSessionKbProjection(sessions: ISessions | undefined, sessionId: SessionId): KbProjectionView | undefined {
+  if (sessions === undefined) return undefined
+  const binding = sessions.binding(sessionId)
+  if (binding !== undefined) {
+    return binding.session.projections.faceOf(KB_PROJECTION_KEY).getSnapshot() as KbProjectionView | undefined
+  }
+  const listSnap = sessions.list.getSnapshot() as {
+    readonly projectionsBySession?: Readonly<Record<string, { readonly values?: Readonly<Record<string, unknown>> }>>
+  }
+  return listSnap.projectionsBySession?.[sessionId]?.values?.[KB_PROJECTION_KEY] as KbProjectionView | undefined
 }
 
 function readColorScheme(theme: ThemeServiceLike | undefined): 'light' | 'dark' {
@@ -144,8 +173,122 @@ export function apply(ctx: ClientContext): void {
     }
   }
 
+  // Plugin-lifetime disposal guard and abort signal prevent late async completions from opening orphaned SSE streams.
+  let disposed = false
+  const pluginAbort = typeof AbortController === 'function' ? new AbortController() : undefined
+  let activeMentionSource: KbMentionTriggerSource | undefined
+
+  // Short-lived binding override for draft sessions or while awaiting projection refresh; auto-clears once
+  // the authoritative Session projection diverges from the baseline captured at selection time.
+  const sessionBindingsOverride = new Map<SessionId, {
+    readonly kbIds: readonly KnowledgeBaseId[]
+    readonly baselineKey: string | null
+  }>()
+  const setSessionBindingsOverride = (sessionId: SessionId, kbIds: readonly KnowledgeBaseId[]) => {
+    if (disposed) return
+    const currentProjection = readSessionKbProjection(getSessions(), sessionId)
+    const baselineKey = currentProjection !== undefined ? currentProjection.kbIds.join(',') : null
+    if (sessionBindingsOverride.size >= 200 && !sessionBindingsOverride.has(sessionId)) {
+      const oldest = sessionBindingsOverride.keys().next().value
+      if (oldest !== undefined) sessionBindingsOverride.delete(oldest)
+    }
+    sessionBindingsOverride.set(sessionId, { kbIds: [...kbIds], baselineKey })
+    cachedKbList = undefined
+  }
+
+  let cachedKbList: Promise<readonly KnowledgeBaseSummary[]> | undefined
+  const cachedTrees = new Map<KnowledgeBaseId, Promise<readonly TreeNode[]>>()
+  let mentionEventsOff: (() => void) | undefined
+
+  const invalidateMentionCaches = (kbId?: KnowledgeBaseId) => {
+    cachedKbList = undefined
+    if (kbId !== undefined) {
+      cachedTrees.delete(kbId)
+    } else {
+      cachedTrees.clear()
+    }
+  }
+
+  const closeMentionEventSync = () => {
+    mentionEventsOff?.()
+    mentionEventsOff = undefined
+  }
+
+  const ensureMentionEventSync = () => {
+    if (disposed || mentionEventsOff !== undefined) return
+    mentionEventsOff = api.subscribeEvents((event) => {
+      if (event.type === 'kb/changed') {
+        invalidateMentionCaches()
+      } else if (event.type === 'tree/changed') {
+        cachedTrees.delete(event.kbId)
+      }
+    })
+  }
+
+  ctx.effect(() => () => {
+    disposed = true
+    pluginAbort?.abort()
+    closeMentionEventSync()
+    invalidateMentionCaches()
+    sessionBindingsOverride.clear()
+    activeMentionSource?.reset()
+  }, 'oh-my-knowledge: mention cache teardown')
+
+  const loadCachedKnowledgeBases = (signal?: AbortSignal): Promise<readonly KnowledgeBaseSummary[]> => {
+    if (disposed || signal?.aborted === true) return Promise.resolve([])
+    ensureMentionEventSync()
+    if (cachedKbList === undefined) {
+      const pending = api.listKnowledgeBases(pluginAbort?.signal)
+      cachedKbList = pending
+      void pending.catch(() => {
+        if (cachedKbList === pending) cachedKbList = undefined
+      })
+    }
+    return cachedKbList
+  }
+
+  const loadCachedTree = (kbId: KnowledgeBaseId, signal?: AbortSignal): Promise<readonly TreeNode[]> => {
+    if (disposed || signal?.aborted === true) return Promise.resolve([])
+    ensureMentionEventSync()
+    let pending = cachedTrees.get(kbId)
+    if (pending === undefined) {
+      pending = api.getTree(kbId, pluginAbort?.signal)
+      cachedTrees.set(kbId, pending)
+      void pending.catch(() => {
+        if (cachedTrees.get(kbId) === pending) cachedTrees.delete(kbId)
+      })
+    }
+    return pending
+  }
+
+  const getSessionKbIds = (sessionId: SessionId): readonly KnowledgeBaseId[] => {
+    const projection = readSessionKbProjection(getSessions(), sessionId)
+    if (projection?.mode === 'kb-editor' && projection.editorKbId !== null) {
+      return [projection.editorKbId as KnowledgeBaseId]
+    }
+    const override = sessionBindingsOverride.get(sessionId)
+    if (override !== undefined) {
+      if (projection !== undefined) {
+        const liveKey = projection.kbIds.join(',')
+        if (liveKey !== override.baselineKey) {
+          sessionBindingsOverride.delete(sessionId)
+          return projection.kbIds as KnowledgeBaseId[]
+        }
+      }
+      return override.kbIds
+    }
+    if (projection !== undefined && projection.kbIds.length > 0) {
+      return projection.kbIds as KnowledgeBaseId[]
+    }
+    return []
+  }
+
   if (typeof ctx.on === 'function') {
     ctx.on('connection/reset', () => {
+      closeMentionEventSync()
+      invalidateMentionCaches()
+      sessionBindingsOverride.clear()
+      activeMentionSource?.reset()
       const prev = desktopStateStore.getSnapshot()
       desktopStateStore.set({
         ...prev,
@@ -187,6 +330,7 @@ export function apply(ctx: ClientContext): void {
     clearDeletedPath: (kbId, path) => nav.clearDeletedPath(kbId, path),
     clearRemovedKb: kbId => nav.clearRemovedKb(kbId),
     renamePath: (kbId, fromPath, toPath) => nav.renamePath(kbId, fromPath, toPath),
+    consumePendingRevealFolder: () => nav.consumePendingRevealFolder(),
   }
 
   const openKnowledgePanel = (kbId?: KnowledgeBaseId) => {
@@ -203,6 +347,11 @@ export function apply(ctx: ClientContext): void {
   const openKbTarget = (kbId: KnowledgeBaseId, path: DocPath) => {
     const fileKind = classifyFileKind(path) ?? 'markdown'
     nav.openTarget({ kbId, path, fileKind })
+    openKnowledgePanel(kbId)
+  }
+
+  const openKbFolder = (kbId: KnowledgeBaseId, path: DocPath) => {
+    nav.revealFolder(kbId, path)
     openKnowledgePanel(kbId)
   }
 
@@ -241,7 +390,16 @@ export function apply(ctx: ClientContext): void {
   const refreshSessionProjections = (sessionId: SessionId): Promise<void> =>
     getSessions()?.refreshProjections(sessionId) ?? Promise.resolve()
 
-  const chatKbInjected: ChatKbInjected = { api, openKnowledgePanel, refreshSessionProjections }
+  const chatKbInjected: ChatKbInjected = {
+    api,
+    openKnowledgePanel,
+    refreshSessionProjections,
+    onSessionBindingsChanged: setSessionBindingsOverride,
+  }
+  const kbMentionChipInjected: KbMentionChipInjected = {
+    openFile: openKbTarget,
+    openFolder: openKbFolder,
+  }
   const toolCardInjected: KbToolCardInjected = { api, openKbTarget }
   const pluginConfigInjected: PluginConfigPanelInjected = { api }
 
@@ -303,6 +461,44 @@ export function apply(ctx: ClientContext): void {
     locale: NS,
     inject: (): PluginConfigPanelInjected => pluginConfigInjected,
   }, PluginConfigPanel)), 'oh-my-knowledge: plugin config panel')
+
+  // Register `@` composer completion for attached Knowledge Base files and folders when DSH's inputTriggers is active.
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['inputTriggers' as never], (scope) => {
+      const inputTriggers = (scope.get?.('inputTriggers' as never) ?? ctx.get('inputTriggers' as never)) as InputTriggerServiceLike | undefined
+      if (typeof inputTriggers?.registerSource !== 'function') return
+      const source = createKbMentionSource({
+        getSessionKbIds,
+        listKnowledgeBases: loadCachedKnowledgeBases,
+        getTree: loadCachedTree,
+        openFile: openKbTarget,
+        openFolder: openKbFolder,
+        t,
+      })
+      activeMentionSource = source
+      scope.effect(() => {
+        const unregister = inputTriggers.registerSource(source)
+        return () => {
+          source.reset()
+          if (activeMentionSource === source) activeMentionSource = undefined
+          unregister()
+        }
+      }, 'oh-my-knowledge: @ mention source')
+    })
+
+    // Register UserText rule and clickable chip renderer for sent `@[label](kb://...)` mentions.
+    ctx.inject(['uiConversation' as never], (scope) => {
+      const uiConversation = (scope.get?.('uiConversation' as never) ?? ctx.get('uiConversation' as never)) as UiConversationServiceLike | undefined
+      if (typeof uiConversation?.userText?.register !== 'function') return
+      scope.effect(() => uiConversation.userText!.register(kbMentionUserTextRule), 'oh-my-knowledge: kb mention userText rule')
+      scope.effect(() => ctx.slots.inject('conversation.user.text.node', () => ctx.slots.register({
+        name: 'conversation.user.text.node',
+        key: 'oh-my-knowledge',
+        priority: 100,
+        inject: (): KbMentionChipInjected => kbMentionChipInjected,
+      }, KbMentionChip)), 'oh-my-knowledge: kb mention chip')
+    })
+  }
 
   // Intercept clicks on `kb://<kbId>/<path>#L12|#page=3|#sheet=X|#row=5` links rendered by Chat Markdown.
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {

@@ -27,6 +27,9 @@ export interface QaBindingDeps {
   readonly loadAiPolicy?: () => Promise<KnowledgeAiPolicy>
 }
 
+const KB_MENTION_PROMPT_GUIDANCE =
+  'When the user message cites `@[name](kb://<kbId>/<encodedPath>)` (file) or `@[name/](kb://<kbId>/<encodedDir>/)` (folder), URL-decode the path and prioritize inspecting that file with `kb_read` or listing/searching that folder with `kb_list` / `kb_search`.'
+
 /**
  * Install main-Chat read-only Knowledge Base tools and dynamic per-session context injection.
  * Sessions with no attached knowledge bases receive zero extra system prompt tokens.
@@ -123,6 +126,7 @@ export function installMainChatQaBinding(ctx: Context, deps: QaBindingDeps): voi
             `Allowed suffixes for text editing (kb_create/kb_write/kb_edit): [${formatExtensionList(policy.aiEditExtensions)}] (binary formats are never text-editable).`,
             `Allowed suffixes for moving/deleting (kb_move/kb_delete): [${formatExtensionList(policy.aiOrganizeExtensions)}] (kb_move preserves file extension; kb_delete requires confirmation).`,
             'Read a document with `kb_read` before editing it with `kb_edit` or `kb_write`. Reference files (PDF/Word/Excel/CSV/PPT) cannot be text-edited directly; synthesize summaries into Markdown notes.',
+            KB_MENTION_PROMPT_GUIDANCE,
           ].filter(Boolean)
 
           if (state.editorContext !== null) {
@@ -152,6 +156,7 @@ export function installMainChatQaBinding(ctx: Context, deps: QaBindingDeps): voi
           '## Attached Knowledge Bases',
           ...listLines,
           'Locate relevant files with `kb_search` or `kb_list` before reading passages with `kb_read` (or `kb_render_page` when `kb_read` reports `lowTextPages`).',
+          KB_MENTION_PROMPT_GUIDANCE,
           'Cite sources with clickable links: `[Title](kb://<kbId>/<encodedPath>#L<line>)` for Markdown, `#page=<N>` for PDF/Word/PPT, `#sheet=<name>` for Excel, or `#row=<N>` for CSV/TSV.',
         ].join('\n')
       },

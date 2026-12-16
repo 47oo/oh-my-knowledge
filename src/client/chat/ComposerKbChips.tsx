@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
@@ -25,9 +25,12 @@ export function ComposerKbChips({
   api,
   openKnowledgePanel,
   refreshSessionProjections,
+  onSessionBindingsChanged,
 }: ComposerKbChipsProps) {
   const projection = useProjection(KB_PROJECTION_KEY)
   const [byId, setById] = useState<Record<string, KnowledgeBaseSummary>>({})
+  const [detaching, setDetaching] = useState(false)
+  const detachingRef = useRef(false)
 
   const attachedIds = (projection?.mode === 'kb-editor' ? [] : (projection?.kbIds ?? [])) as KnowledgeBaseId[]
   const attachedKey = attachedIds.join(',')
@@ -52,10 +55,20 @@ export function ComposerKbChips({
   if (attachedIds.length === 0) return null
 
   const detach = (kbId: KnowledgeBaseId) => {
+    if (detachingRef.current) return
+    detachingRef.current = true
+    setDetaching(true)
     const next = attachedIds.filter(id => id !== kbId)
     void api.setSessionBindings(sessionId, next)
-      .then(() => refreshSessionProjections?.(sessionId))
+      .then((updated) => {
+        onSessionBindingsChanged?.(sessionId, updated.kbIds as KnowledgeBaseId[])
+        return refreshSessionProjections?.(sessionId)
+      })
       .catch(() => undefined)
+      .finally(() => {
+        detachingRef.current = false
+        setDetaching(false)
+      })
   }
 
   return (
@@ -84,6 +97,7 @@ export function ComposerKbChips({
             <button
               type="button"
               className={css.chipRemove}
+              disabled={detaching}
               aria-label={t('chatKbRemoveTooltip', { name })}
               title={t('chatKbRemoveTooltip', { name })}
               onClick={() => detach(kbId)}

@@ -8,7 +8,7 @@ import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, KnowledgeFileKind,
 import type { KnowledgeClientApi } from '../api.ts'
 import type { PickDirectory, SourceFileSaveResult } from '../desktop.ts'
 import type { NS } from '../locales.ts'
-import type { ActiveEditorSelection, KnowledgeNavigationState, KnowledgeNavTarget } from '../store.ts'
+import type { ActiveEditorSelection, KnowledgeFolderReveal, KnowledgeNavigationState, KnowledgeNavTarget } from '../store.ts'
 import { EditorPane } from './EditorPane.tsx'
 import type {} from './KbAiSidebar.tsx'
 import {
@@ -39,6 +39,7 @@ export interface KnowledgeNavActions {
   readonly clearDeletedPath: (kbId: KnowledgeBaseId, path: DocPath) => void
   readonly clearRemovedKb: (kbId: KnowledgeBaseId) => void
   readonly renamePath: (kbId: KnowledgeBaseId, fromPath: DocPath, toPath: DocPath) => void
+  readonly consumePendingRevealFolder: () => KnowledgeFolderReveal | null
 }
 
 /** Reactive Desktop/Host capability flags and connection generation tracked by the plugin apply scope. */
@@ -528,6 +529,26 @@ export function KnowledgePage({
     if (target === null) return
     expandKbPath(target.kbId, target.path, false)
   }, [navState.activeTarget, expandKbPath])
+
+  const [pendingScrollFolderKey, setPendingScrollFolderKey] = useState<string | null>(null)
+
+  // Consume and expand any folder reveal request from chat `@folder/` chips, then scroll it into view once loaded.
+  useEffect(() => {
+    if (navState.pendingRevealFolder === null) return
+    const reveal = navActions.consumePendingRevealFolder()
+    if (reveal === null) return
+    expandKbPath(reveal.kbId, reveal.path, true)
+    setPendingScrollFolderKey(folderExpansionKey(reveal.kbId, reveal.path))
+  }, [navState.pendingRevealFolder, expandKbPath, navActions])
+
+  useEffect(() => {
+    if (pendingScrollFolderKey === null || typeof document === 'undefined') return
+    const selector = `[data-omk-folder-row=${JSON.stringify(pendingScrollFolderKey)}]`
+    const el = document.querySelector(selector)
+    if (el === null) return
+    el.scrollIntoView?.({ block: 'nearest' })
+    setPendingScrollFolderKey(null)
+  }, [pendingScrollFolderKey, treesByKb, expandedKbs, expandedFolders])
 
   // Re-sync KB list and expanded trees when DSH establishes a new Host connection generation
   // (e.g. Desktop wake from sleep or Host restart).

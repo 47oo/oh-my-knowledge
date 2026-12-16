@@ -2,13 +2,13 @@ import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { DefineToolOptions } from '@deepseek-ai/dsh-tools'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { SourceExtractorService } from '../extract/service.ts'
-import { KbToolError, toKbToolError } from '../host/errors.ts'
+import { KbError, KbToolError, toKbToolError } from '../host/errors.ts'
 import { type AgentTreeNode, listAgentKnowledgeTree, readMarkdownDoc, readTextDoc, resolveKbPath } from '../host/fs-store.ts'
 import type { KnowledgeBaseRegistry } from '../host/registry.ts'
 import type { LocalKnowledgeIndex } from '../search/local-index.ts'
 import { canAiEditTextPath, type KnowledgeAiPolicy } from '../shared/extension-policy.ts'
 import { classifyFileKind, isInsideAssetsDir } from '../shared/path.ts'
-import type { KnowledgeBaseId, KnowledgeFileKind } from '../shared/types.ts'
+import type { KnowledgeBaseId, KnowledgeBaseRecord, KnowledgeFileKind } from '../shared/types.ts'
 import type { KbSessionStateService } from './projection.ts'
 
 const MAX_READ_CHARS = 18_000
@@ -82,6 +82,35 @@ function authorizedKbIdsFor(session: Session | undefined, deps: ReadOnlyToolDeps
   return state.kbIds as KnowledgeBaseId[]
 }
 
+function tryDecodePercentPath(raw: string): string | undefined {
+  if (!/%[0-9A-Fa-f]{2}/.test(raw)) return undefined
+  try {
+    const decoded = raw.split('/').map(segment => decodeURIComponent(segment)).join('/')
+    return decoded === raw ? undefined : decoded
+  } catch (_malformedEscape) {
+    return undefined
+  }
+}
+
+async function resolveToolFilePath(kb: KnowledgeBaseRecord, rawPath: string): Promise<string> {
+  const decoded = tryDecodePercentPath(rawPath)
+  if (decoded === undefined) return rawPath
+  try {
+    await resolveKbPath(kb, rawPath, { mustExist: true })
+    return rawPath
+  } catch (error: unknown) {
+    if (error instanceof KbError && error.code === 'doc/not-found') {
+      try {
+        const fallback = await resolveKbPath(kb, decoded, { mustExist: true })
+        return fallback.relPath
+      } catch (_decodedMissing) {
+        return rawPath
+      }
+    }
+    return rawPath
+  }
+}
+
 function findDirSubtree(nodes: readonly AgentTreeNode[], dirPath: string): readonly AgentTreeNode[] | undefined {
   if (dirPath === '') return nodes
   for (const node of nodes) {
@@ -142,8 +171,18 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
         const kb = await deps.registry.get(targetId)
         const policy = await resolvePolicy()
         const tree = await listAgentKnowledgeTree(kb, policy)
-        const dir = (args.dirPath ?? '').trim().replace(/^\/+|\/+$/g, '')
-        const entries = findDirSubtree(tree, dir)
+        let dir = (args.dirPath ?? '').trim().replace(/^\/+|\/+$/g, '')
+        let entries = findDirSubtree(tree, dir)
+        if (entries === undefined) {
+          const decoded = tryDecodePercentPath(dir)
+          if (decoded !== undefined) {
+            const fallbackEntries = findDirSubtree(tree, decoded)
+            if (fallbackEntries !== undefined) {
+              dir = decoded
+              entries = fallbackEntries
+            }
+          }
+        }
         if (entries === undefined) {
           throw new KbToolError('KB_DOC_NOT_FOUND', `Directory "${dir}" does not exist in knowledge base "${kb.name}".`)
         }
@@ -265,18 +304,19 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
           throw new KbToolError('KB_NOT_ATTACHED', `Knowledge base "${kbId}" is not attached to this conversation.`)
         }
         const kb = await deps.registry.get(kbId)
-        const fileKind = classifyFileKind(args.path)
+        const targetPath = await resolveToolFilePath(kb, args.path)
+        const fileKind = classifyFileKind(targetPath)
         if (fileKind === undefined) {
           const policy = await resolvePolicy()
-          if (policy === undefined || !canAiEditTextPath(args.path, policy)) {
-            throw new KbToolError('KB_INVALID_EXTENSION', `Unsupported file type: "${args.path}"`)
+          if (policy === undefined || !canAiEditTextPath(targetPath, policy)) {
+            throw new KbToolError('KB_INVALID_EXTENSION', `Unsupported file type: "${targetPath}"`)
           }
-          const resolved = await resolveKbPath(kb, args.path, { mustExist: true })
+          const resolved = await resolveKbPath(kb, targetPath, { mustExist: true })
           if (isInsideAssetsDir(resolved.relPath, kb.assetsDir) || isInsideAssetsDir(resolved.canonicalRelPath, kb.assetsDir)) {
             throw new KbToolError('KB_PATH_OUTSIDE_ROOT', `Cannot read files inside reserved assets directory "${kb.assetsDir}".`)
           }
           if (!canAiEditTextPath(resolved.canonicalRelPath, policy)) {
-            throw new KbToolError('KB_INVALID_EXTENSION', `Unsupported file type: "${args.path}"`)
+            throw new KbToolError('KB_INVALID_EXTENSION', `Unsupported file type: "${targetPath}"`)
           }
           const doc = await readTextDoc(kb, resolved.relPath, { allowAnyText: true })
           const lines = doc.content.replace(/\r\n/g, '\n').split('\n')
@@ -300,7 +340,7 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
         }
 
         if (fileKind === 'markdown') {
-          const doc = await readMarkdownDoc(kb, args.path)
+          const doc = await readMarkdownDoc(kb, targetPath)
           const lines = doc.content.replace(/\r\n/g, '\n').split('\n')
           const start = Math.max(1, Math.trunc(args.startLine ?? 1))
           const end = Math.min(lines.length, Math.trunc(args.endLine ?? Math.min(lines.length, start + 250)))
@@ -324,7 +364,7 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
         if (fileKind === 'csv' || (fileKind === 'excel' && (args.sheet !== undefined || args.rowStart !== undefined))) {
           const rowStart = Math.max(1, Math.trunc(args.rowStart ?? 1))
           const pageSize = Math.min(200, Math.max(1, Math.trunc((args.rowEnd ?? rowStart + 99) - rowStart + 1)))
-          const table = await deps.extractor.readTablePage(kb, args.path, {
+          const table = await deps.extractor.readTablePage(kb, targetPath, {
             sheet: args.sheet,
             rowOffset: rowStart - 1,
             pageSize,
@@ -333,7 +373,7 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
           return {
             content: JSON.stringify({
               kbId: kb.id,
-              path: args.path,
+              path: targetPath,
               fileKind,
               sheet: table.sheet,
               sheets: table.sheets,
@@ -346,7 +386,7 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
           }
         }
 
-        const extracted = await deps.extractor.extract(kb, args.path, exec.signal)
+        const extracted = await deps.extractor.extract(kb, targetPath, exec.signal)
         const pStart = Math.max(1, Math.trunc(args.pageStart ?? 1))
         const pEnd = Math.trunc(args.pageEnd ?? pStart + 5)
         const selected = extracted.sections.filter((sec) => {
@@ -373,7 +413,7 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
         return {
           content: JSON.stringify({
             kbId: kb.id,
-            path: args.path,
+            path: targetPath,
             fileKind,
             pageCount: extracted.pageCount,
             lowTextPages: extracted.lowTextPages,
@@ -413,14 +453,15 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
           throw new KbToolError('KB_NOT_ATTACHED', `Knowledge base "${kbId}" is not attached to this conversation.`)
         }
         const kb = await deps.registry.get(kbId)
-        const images = await deps.extractor.renderPageImages(kb, args.path, args.pages, exec.signal)
+        const targetPath = await resolveToolFilePath(kb, args.path)
+        const images = await deps.extractor.renderPageImages(kb, targetPath, args.pages, exec.signal)
         const attachments: StoredPageImage[] = []
         if (deps.saveImage !== undefined) {
           for (const img of images) {
             const ref = await deps.saveImage({
               data: Buffer.from(img.base64, 'base64'),
               mediaType: 'image/png',
-              name: `${args.path.replaceAll('/', '_')}_p${img.page}.png`,
+              name: `${targetPath.replaceAll('/', '_')}_p${img.page}.png`,
             })
             if (ref !== undefined) {
               attachments.push({
@@ -435,7 +476,7 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
           }
         }
         return {
-          summary: `Rendered ${images.length} page(s) of "${args.path}" (${images.map(i => `p.${i.page}`).join(', ')}).${attachments.length === 0 ? ' Attachment store unavailable; images were not persisted.' : ''}`,
+          summary: `Rendered ${images.length} page(s) of "${targetPath}" (${images.map(i => `p.${i.page}`).join(', ')}).${attachments.length === 0 ? ' Attachment store unavailable; images were not persisted.' : ''}`,
           attachments,
         }
       } catch (error: unknown) {

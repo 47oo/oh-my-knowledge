@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -117,5 +117,17 @@ describe('M5 multi-KB Q&A projection, citations & read-only tools', () => {
     // Reading attached CSV returns numbered rows
     const csvRes = await kbRead.execute({ kbId: allowedKb.id, path: 'metrics.csv', rowStart: 1, rowEnd: 5 }, execCtx)
     expect(csvRes.content).toContain('latency | 12ms')
+
+    // Percent-encoded CJK & space paths copied from `@[name](kb://...)` mentions resolve cleanly in kb_list and kb_read
+    await mkdir(join(allowedKb.rootPath, '产品 文档'), { recursive: true })
+    await writeFile(join(allowedKb.rootPath, '产品 文档', '接口 (v2).md'), '# 接口\n\nDecoded OK\n')
+    const encodedDir = encodeURIComponent('产品 文档')
+    const encodedFile = `${encodedDir}/${encodeURIComponent('接口 (v2).md').replaceAll('(', '%28').replaceAll(')', '%29')}`
+
+    const encodedListRes = await kbList.execute({ kbId: allowedKb.id, dirPath: encodedDir }, execCtx)
+    expect(encodedListRes.content).toContain('接口 (v2).md')
+
+    const encodedReadRes = await kbRead.execute({ kbId: allowedKb.id, path: encodedFile }, execCtx)
+    expect(encodedReadRes.content).toContain('Decoded OK')
   })
 })

@@ -382,6 +382,7 @@ export function SidebarTree({
               role="treeitem"
               tabIndex={0}
               aria-expanded={isOpen}
+              data-omk-folder-row={`${kbId}:${node.path}`}
               style={{ '--omk-depth-indent': `${8 + depth * 14}px` } as CSSProperties}
               onClick={() => onToggleFolder(kbId, node.path)}
               onKeyDown={e => handleExpandableRowKeyDown(e, isOpen, () => onToggleFolder(kbId, node.path))}

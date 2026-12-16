@@ -241,6 +241,7 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
           FenceMathBlock: () => null,
           ImageLightbox: () => null,
           DiffBlock: () => null,
+          ReferenceChip: () => null,
           useCodeHighlighter: () => () => undefined,
           writeClipboard: async () => true,
         }
@@ -319,7 +320,7 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
       connection: connectionMock,
       slots: {
         inject(_slotName: string, fn: () => unknown) {
-          fn()
+          return fn()
         },
         register(desc: { name: string; id?: string; key?: string; inject?: () => unknown }, component?: (props: Record<string, unknown>) => unknown) {
           registeredSlots.push({ ...desc, component })
@@ -406,9 +407,53 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
     }
     optionalServices.fileActions = { canSaveAs: true, save: async () => ({ status: 'cancelled' }) }
     optionalServices.theme = { getTheme: () => ({ active: { colorScheme: 'light' } }) }
+    const registeredTriggerSources: Array<{ trigger: string; name: string; order?: number }> = []
+    const registeredUserTextRules: Array<{ id: string; order: number }> = []
+    let triggerSourceDisposed = false
+    let userTextRuleDisposed = false
+    let mentionSlotDisposed = false
+    const originalRegister = mockCtx.slots.register.bind(mockCtx.slots)
+    mockCtx.slots.register = (desc, component) => {
+      const dispose = originalRegister(desc, component)
+      if (desc.name === 'conversation.user.text.node' && desc.key === 'oh-my-knowledge') {
+        return () => {
+          mentionSlotDisposed = true
+          dispose()
+        }
+      }
+      return dispose
+    }
+    optionalServices.inputTriggers = {
+      registerSource(source: { trigger: string; name: string; order?: number }) {
+        registeredTriggerSources.push(source)
+        return () => { triggerSourceDisposed = true }
+      },
+    }
+    optionalServices.uiConversation = {
+      userText: {
+        register(rule: { id: string; order: number }) {
+          registeredUserTextRules.push(rule)
+          return () => { userTextRuleDisposed = true }
+        },
+      },
+    }
     injectedWatchers.get('uiWorkspace')?.()
     injectedWatchers.get('fileActions')?.()
     injectedWatchers.get('theme')?.()
+    injectedWatchers.get('inputTriggers')?.()
+    injectedWatchers.get('uiConversation')?.()
+
+    expect(registeredTriggerSources).toEqual([
+      expect.objectContaining({ trigger: '@', name: 'oh-my-knowledge', order: -10 }),
+    ])
+    expect(registeredUserTextRules).toEqual([
+      expect.objectContaining({ id: 'oh-my-knowledge', order: 20 }),
+    ])
+    expect(registeredSlots).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'conversation.user.text.node', key: 'oh-my-knowledge' }),
+      ]),
+    )
 
     expect(injected?.hooks?.desktopState?.getSnapshot()).toEqual({
       connectionGeneration: 1,
@@ -422,5 +467,8 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
 
     for (const dispose of cleanups) dispose()
     expect(appendedHeadNodes.every(node => node.removed)).toBe(true)
+    expect(triggerSourceDisposed).toBe(true)
+    expect(userTextRuleDisposed).toBe(true)
+    expect(mentionSlotDisposed).toBe(true)
   })
 })

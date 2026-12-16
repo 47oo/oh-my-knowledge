@@ -16,6 +16,7 @@ export interface ChatKbInjected {
   readonly api: KnowledgeClientApi
   readonly openKnowledgePanel: (kbId?: KnowledgeBaseId) => void
   readonly refreshSessionProjections?: (sessionId: SessionId) => Promise<void>
+  readonly onSessionBindingsChanged?: (sessionId: SessionId, kbIds: readonly KnowledgeBaseId[]) => void
 }
 
 type ComposerKbPickerProps =
@@ -38,6 +39,7 @@ export function ComposerKbPicker({
   api,
   openKnowledgePanel,
   refreshSessionProjections,
+  onSessionBindingsChanged,
 }: ComposerKbPickerProps) {
   const projection = useProjection(KB_PROJECTION_KEY)
   const [open, setOpen] = useState(false)
@@ -146,7 +148,9 @@ export function ComposerKbPicker({
       : [...attachedIds, kbId]
     try {
       const updated = await api.setSessionBindings(sessionId, next)
-      setOptimisticIds(updated.kbIds as KnowledgeBaseId[])
+      const nextIds = updated.kbIds as KnowledgeBaseId[]
+      setOptimisticIds(nextIds)
+      onSessionBindingsChanged?.(sessionId, nextIds)
       await refreshSessionProjections?.(sessionId)
     } catch (error: unknown) {
       setErrorText(error instanceof Error ? error.message : String(error))
