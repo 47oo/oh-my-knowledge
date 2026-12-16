@@ -1,4 +1,4 @@
-import { watch, type FSWatcher } from 'node:fs'
+import { statSync, watch, type FSWatcher } from 'node:fs'
 import { classifyFileKind, isInsideAssetsDir, isMarkdownPath } from '../shared/path.ts'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseRecord } from '../shared/types.ts'
 import type { KnowledgeEventBus } from './events-stream.ts'
@@ -14,6 +14,13 @@ interface WatchedEntry {
   readonly watcher: FSWatcher
   readonly rootPath: string
   readonly assetsDir: string
+  readonly dev: bigint
+  readonly ino: bigint
+}
+
+/** Knowledge base record optionally carrying an availability probe result. */
+export type WatchableKnowledgeBase = KnowledgeBaseRecord & {
+  readonly available?: boolean
 }
 
 /**
@@ -44,9 +51,11 @@ export class KnowledgeWatcher {
 
   /**
    * Reconcile active directory watchers against the current list of knowledge base records.
-   * @param records - currently registered knowledge bases.
+   * Closes watchers for removed, unavailable, or inode-replaced directories and opens fresh watchers
+   * when previously unavailable folders return.
+   * @param records - currently registered knowledge bases (optionally carrying `available`).
    */
-  sync(records: readonly KnowledgeBaseRecord[]): void {
+  sync(records: readonly WatchableKnowledgeBase[]): void {
     if (this.disposed) return
     const nextIds = new Set(records.map(r => r.id))
 
@@ -59,8 +68,41 @@ export class KnowledgeWatcher {
 
     for (const record of records) {
       const existingEntry = this.watchers.get(record.id)
+      if (record.available === false) {
+        if (existingEntry !== undefined) {
+          existingEntry.watcher.close()
+          this.watchers.delete(record.id)
+        }
+        continue
+      }
+      let dirDev: bigint
+      let dirIno: bigint
+      try {
+        const info = statSync(record.rootPath, { bigint: true })
+        if (!info.isDirectory()) {
+          if (existingEntry !== undefined) {
+            existingEntry.watcher.close()
+            this.watchers.delete(record.id)
+          }
+          continue
+        }
+        dirDev = info.dev
+        dirIno = info.ino
+      } catch (_unstatableDir) {
+        // Directory is missing or unreadable; close any stale watcher attached to an old inode.
+        if (existingEntry !== undefined) {
+          existingEntry.watcher.close()
+          this.watchers.delete(record.id)
+        }
+        continue
+      }
       if (existingEntry !== undefined) {
-        if (existingEntry.rootPath === record.rootPath && existingEntry.assetsDir === record.assetsDir) {
+        if (
+          existingEntry.rootPath === record.rootPath
+          && existingEntry.assetsDir === record.assetsDir
+          && existingEntry.dev === dirDev
+          && existingEntry.ino === dirIno
+        ) {
           continue
         }
         existingEntry.watcher.close()
@@ -122,6 +164,8 @@ export class KnowledgeWatcher {
         watcher: fsWatcher,
         rootPath: record.rootPath,
         assetsDir: record.assetsDir,
+        dev: dirDev,
+        ino: dirIno,
       })
     }
   }

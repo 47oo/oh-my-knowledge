@@ -140,6 +140,7 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
     path: DocPath,
     content: string,
     mtimeMs: number,
+    sizeBytes?: number,
   ): Promise<void> {
     const parsed = parseFrontmatter(content)
     const headings = extractHeadings(content)
@@ -222,7 +223,7 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
       fileKind: 'markdown',
       title,
       mtimeMs,
-      size: Buffer.byteLength(content, 'utf8'),
+      size: sizeBytes ?? Buffer.byteLength(content, 'utf8'),
       filenameLower: path.toLowerCase(),
       frontmatterLower: frontmatterText.toLowerCase(),
       headingsLower: headingsText.toLowerCase(),
@@ -238,6 +239,7 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
     fileKind: SourceFileKind,
     sections: readonly ExtractedSection[],
     mtimeMs: number,
+    sizeBytes?: number,
   ): Promise<void> {
     const basename = path.split('/').pop() ?? path
     const indexedSections: IndexedSectionEntry[] = sections.map(sec => ({
@@ -265,7 +267,7 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
       fileKind,
       title: basename,
       mtimeMs,
-      size: allText.length,
+      size: sizeBytes ?? allText.length,
       filenameLower: path.toLowerCase(),
       frontmatterLower: '',
       headingsLower: titlesText.toLowerCase(),
@@ -341,11 +343,11 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
       if (fileKind === 'markdown') {
         const content = await readFile(target.absPath, 'utf8')
         if (!this.isCurrent(scope)) return
-        await this.indexMarkdown(kb.id, kb.name, path, content, info.mtimeMs)
+        await this.indexMarkdown(kb.id, kb.name, path, content, info.mtimeMs, info.size)
       } else {
         const extracted = await this.extractor.extract(kb, path)
         if (!this.isCurrent(scope)) return
-        await this.indexExtractedSource(kb.id, kb.name, path, fileKind, extracted.sections, info.mtimeMs)
+        await this.indexExtractedSource(kb.id, kb.name, path, fileKind, extracted.sections, info.mtimeMs, info.size)
       }
     } catch {
       if (this.isCurrent(scope)) await this.removeDocument(kb.id, path)

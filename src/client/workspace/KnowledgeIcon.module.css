@@ -1,0 +1,23 @@
+.glyph {
+  display: block;
+  flex-shrink: 0;
+}
+
+.spinning {
+  animation: omkRefreshSpin 0.8s linear infinite;
+}
+
+@keyframes omkRefreshSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinning {
+    animation: none;
+  }
+}

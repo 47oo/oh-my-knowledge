@@ -11,23 +11,14 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives/client', () => ({
 }))
 
 import type { KnowledgeClientApi } from '../../src/client/api.ts'
-import { zh, type KnowledgeLocaleKey } from '../../src/client/locales.ts'
+import { zh } from '../../src/client/locales.ts'
 import {
   resolveCreateFolderInput,
   resolveCreateNoteInput,
   SidebarTree,
 } from '../../src/client/workspace/SidebarTree.tsx'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, TreeNode } from '../../src/shared/types.ts'
-
-function bindZh(key: KnowledgeLocaleKey, params?: Record<string, string | number>): string {
-  let text: string = zh[key]
-  if (params !== undefined) {
-    for (const [k, v] of Object.entries(params)) {
-      text = text.replaceAll(`{${k}}`, String(v))
-    }
-  }
-  return text
-}
+import { bindZh } from './test-helpers.ts'
 
 const KB_1: KnowledgeBaseSummary = {
   id: 'kb_1' as KnowledgeBaseId,
@@ -95,6 +86,70 @@ describe('SidebarTree multi-KB top-level tree & review regressions', () => {
     expect(html).toContain('2026')
     expect(html).toContain('+1')
     expect(html).toContain('研发')
+    expect(html).toContain('data-omk-refresh-all=""')
+    expect(html).toContain(`data-omk-refresh-kb="${KB_1.id}"`)
+    expect(html).toContain(`data-omk-refresh-kb="${KB_2.id}"`)
+  })
+
+  it('shows refresh buttons for unavailable KBs, disables controls while refreshing, and displays synced notice', () => {
+    const unavailableKb: KnowledgeBaseSummary = { ...KB_2, available: false }
+    const refreshingHtml = renderToStaticMarkup(
+      createElement(SidebarTree, {
+        api: stubApi,
+        kbs: [KB_1, unavailableKb],
+        activeKbId: KB_1.id,
+        activeTargetKbId: null,
+        activePath: null,
+        treesByKb: {},
+        treeErrorsByKb: {},
+        loadingKbIds: new Set(),
+        refreshingAll: true,
+        refreshingKbIds: new Set([unavailableKb.id]),
+        syncedNotice: false,
+        expandedKbs: new Set(),
+        expandedFolders: new Set(),
+        t: bindZh as never,
+        onToggleKb: vi.fn(),
+        onToggleFolder: vi.fn(),
+        onExpandKbPath: vi.fn(),
+        onOpenFile: vi.fn(),
+        onRefreshKbs: vi.fn(async () => {}),
+        onRefreshKbTree: vi.fn(async () => {}),
+        onRefreshAll: vi.fn(async () => {}),
+        onRefreshKb: vi.fn(async () => {}),
+        onError: vi.fn(),
+      }),
+    )
+    expect(refreshingHtml).toContain(`data-omk-refresh-kb="${unavailableKb.id}"`)
+    expect(refreshingHtml).toContain(`aria-label="${zh.refreshing}"`)
+
+    const syncedHtml = renderToStaticMarkup(
+      createElement(SidebarTree, {
+        api: stubApi,
+        kbs: [KB_1],
+        activeKbId: KB_1.id,
+        activeTargetKbId: null,
+        activePath: null,
+        treesByKb: {},
+        treeErrorsByKb: {},
+        loadingKbIds: new Set(),
+        refreshingAll: false,
+        syncedNotice: true,
+        expandedKbs: new Set(),
+        expandedFolders: new Set(),
+        t: bindZh as never,
+        onToggleKb: vi.fn(),
+        onToggleFolder: vi.fn(),
+        onExpandKbPath: vi.fn(),
+        onOpenFile: vi.fn(),
+        onRefreshKbs: vi.fn(async () => {}),
+        onRefreshKbTree: vi.fn(async () => {}),
+        onRefreshAll: vi.fn(async () => {}),
+        onRefreshKb: vi.fn(async () => {}),
+        onError: vi.fn(),
+      }),
+    )
+    expect(syncedHtml).toContain(zh.refreshed)
   })
 
   it('distinguishes a failed tree load (in-place alert + retry) from a genuinely empty knowledge base', () => {

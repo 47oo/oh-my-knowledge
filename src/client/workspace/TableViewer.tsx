@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { TablePageData } from '../../extract/types.ts'
 import type { DocPath, KnowledgeBaseId } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
 import type { NS } from '../locales.ts'
+import { isDocNotFoundError } from './refresh-helpers.ts'
 import css from './SourcePreviewPane.module.css'
 
 export interface TableViewerProps {
@@ -13,7 +14,9 @@ export interface TableViewerProps {
   readonly path: DocPath
   readonly initialSheet?: string
   readonly highlightRow?: number
+  readonly refreshSignal?: number
   readonly t: TranslateNS<typeof NS>
+  readonly onFileDeleted?: (kbId: KnowledgeBaseId, path: DocPath) => void
   readonly onError: (message: string) => void
 }
 
@@ -29,7 +32,9 @@ export function TableViewer({
   path,
   initialSheet,
   highlightRow,
+  refreshSignal = 0,
   t,
+  onFileDeleted,
   onError,
 }: TableViewerProps) {
   const [sheet, setSheet] = useState<string | undefined>(initialSheet)
@@ -37,6 +42,10 @@ export function TableViewer({
   const [firstRowHeader, setFirstRowHeader] = useState(true)
   const [rawMode, setRawMode] = useState(false)
   const [data, setData] = useState<TablePageData | null>(null)
+  const onFileDeletedRef = useRef(onFileDeleted)
+  onFileDeletedRef.current = onFileDeleted
+  const onErrorRef = useRef(onError)
+  onErrorRef.current = onError
 
   useEffect(() => {
     setSheet(initialSheet)
@@ -46,10 +55,17 @@ export function TableViewer({
     const controller = new AbortController()
     void api.getSourceTablePage(kbId, path, { sheet, rowOffset, pageSize: PAGE_SIZE }, controller.signal).then(
       (res) => { if (!controller.signal.aborted) setData(res) },
-      (err: unknown) => { if (!controller.signal.aborted) onError(err instanceof Error ? err.message : String(err)) },
+      (err: unknown) => {
+        if (controller.signal.aborted) return
+        if (isDocNotFoundError(err)) {
+          onFileDeletedRef.current?.(kbId, path)
+          return
+        }
+        onErrorRef.current(err instanceof Error ? err.message : String(err))
+      },
     )
     return () => controller.abort()
-  }, [api, kbId, path, sheet, rowOffset, onError])
+  }, [api, kbId, path, sheet, rowOffset, refreshSignal])
 
   if (data === null) return null
 

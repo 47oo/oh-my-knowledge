@@ -185,7 +185,12 @@ export const searchQueryRequestSchema = z.object({
 
 export const searchReindexRequestSchema = z.object({
   kbId: z.string().min(1).optional(),
-})
+  path: z.string().min(1).optional(),
+  force: z.boolean().optional(),
+}).refine(
+  req => req.path === undefined || req.kbId !== undefined,
+  { message: 'kbId is required when path is specified', path: ['kbId'] },
+)
 
 export const bindingsSetRequestSchema = z.object({
   sessionId: z.string().min(1),

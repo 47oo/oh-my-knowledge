@@ -11,6 +11,15 @@ import type { NS } from '../locales.ts'
 import type { ActiveEditorSelection, KnowledgeNavigationState, KnowledgeNavTarget } from '../store.ts'
 import { EditorPane } from './EditorPane.tsx'
 import type {} from './KbAiSidebar.tsx'
+import {
+  isAbortError,
+  isDocNotFoundError,
+  useTransientNotice,
+  type DocRefreshRequest,
+  type DocumentRefreshOutcome,
+  type SearchRefreshEvent,
+  type SourceRefreshRequest,
+} from './refresh-helpers.ts'
 import { SearchPanel } from './SearchPanel.tsx'
 import { SidebarTree } from './SidebarTree.tsx'
 import { SourcePreviewPane } from './SourcePreviewPane.tsx'
@@ -71,9 +80,10 @@ function kbIdOfExpansionKey(key: string): KnowledgeBaseId {
   return (colon < 0 ? key : key.slice(0, colon)) as KnowledgeBaseId
 }
 
-function isAbortError(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError'
-}
+type TreeRefreshScope =
+  | 'expanded'
+  | 'expanded-and-cached'
+  | { readonly onlyKbId: KnowledgeBaseId }
 
 /**
  * Knowledge Base workspace main panel (left multi-KB tree, center 3-mode Markdown editor / source preview, right AI slot).
@@ -104,15 +114,40 @@ export function KnowledgePage({
   const [expandedKbs, setExpandedKbs] = useState<ReadonlySet<KnowledgeBaseId>>(() => new Set())
   const [expandedFolders, setExpandedFolders] = useState<ReadonlySet<string>>(() => new Set())
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
-  const [docExternalSignal, setDocExternalSignal] = useState(0)
+  const [docRefreshRequest, setDocRefreshRequest] = useState<DocRefreshRequest | null>(null)
+  const [sourceRefreshRequest, setSourceRefreshRequest] = useState<SourceRefreshRequest | null>(null)
+  const [searchRefreshEvent, setSearchRefreshEvent] = useState<SearchRefreshEvent | null>(null)
+  const [refreshingAll, setRefreshingAll] = useState(false)
+  const [refreshingKbIds, setRefreshingKbIds] = useState<ReadonlySet<KnowledgeBaseId>>(() => new Set())
+  const [refreshingDoc, setRefreshingDoc] = useState(false)
+  const sidebarNotice = useTransientNotice(2000)
+  const docNotice = useTransientNotice(2000)
 
+  const kbsRef = useRef(kbs)
+  kbsRef.current = kbs
   const treesByKbRef = useRef(treesByKb)
   treesByKbRef.current = treesByKb
   const expandedKbsRef = useRef(expandedKbs)
   expandedKbsRef.current = expandedKbs
+  const refreshingAllRef = useRef(false)
+  const refreshingKbIdsRef = useRef<Set<KnowledgeBaseId>>(new Set())
+  const refreshingDocRef = useRef(false)
+  const refreshSeqRef = useRef(0)
+  const pendingDocRefreshRef = useRef<{
+    readonly seq: number
+    readonly resolve: (outcome: DocumentRefreshOutcome) => void
+  } | null>(null)
   const treeReqSeqRef = useRef<Map<KnowledgeBaseId, number>>(new Map())
   const kbListReqSeqRef = useRef(0)
   const lifecycleAbortRef = useRef<AbortController | null>(null)
+
+  const settlePendingDocRefresh = useCallback((seq: number, outcome: DocumentRefreshOutcome) => {
+    const pending = pendingDocRefreshRef.current
+    if (pending !== null && pending.seq === seq) {
+      pendingDocRefreshRef.current = null
+      pending.resolve(outcome)
+    }
+  }, [])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -122,12 +157,43 @@ export function KnowledgePage({
       if (lifecycleAbortRef.current === controller) {
         lifecycleAbortRef.current = null
       }
+      if (pendingDocRefreshRef.current !== null) {
+        const pending = pendingDocRefreshRef.current
+        pendingDocRefreshRef.current = null
+        pending.resolve('error')
+      }
     }
   }, [])
 
-  const loadKbTree = useCallback(async (kbId: KnowledgeBaseId) => {
+  // Cancel any in-flight manual doc refresh waiter when switching documents.
+  useEffect(() => {
+    docNotice.clear()
+    if (pendingDocRefreshRef.current !== null) {
+      const pending = pendingDocRefreshRef.current
+      pendingDocRefreshRef.current = null
+      pending.resolve('error')
+    }
+  }, [navState.activeTarget?.kbId, navState.activeTarget?.path, docNotice.clear])
+
+  const emitSearchRefresh = useCallback((kbId?: KnowledgeBaseId) => {
+    refreshSeqRef.current += 1
+    setSearchRefreshEvent({ seq: refreshSeqRef.current, kbId })
+  }, [])
+
+  const emitTargetRefresh = useCallback((target: KnowledgeNavTarget, mode: 'external' | 'manual'): number => {
+    refreshSeqRef.current += 1
+    const seq = refreshSeqRef.current
+    if (target.fileKind === 'markdown') {
+      setDocRefreshRequest({ seq, kbId: target.kbId, path: target.path, mode })
+    } else {
+      setSourceRefreshRequest({ seq, kbId: target.kbId, path: target.path })
+    }
+    return seq
+  }, [])
+
+  const loadKbTree = useCallback(async (kbId: KnowledgeBaseId): Promise<boolean> => {
     const signal = lifecycleAbortRef.current?.signal
-    if (signal?.aborted) return
+    if (signal?.aborted) return false
     const seq = (treeReqSeqRef.current.get(kbId) ?? 0) + 1
     treeReqSeqRef.current.set(kbId, seq)
     setLoadingKbIds((prev) => {
@@ -144,16 +210,18 @@ export function KnowledgePage({
     })
     try {
       const nextTree = await api.getTree(kbId, signal)
-      if (signal?.aborted || treeReqSeqRef.current.get(kbId) !== seq) return
+      if (signal?.aborted || treeReqSeqRef.current.get(kbId) !== seq) return false
       setTreesByKb(prev => ({ ...prev, [kbId]: nextTree }))
+      return true
     } catch (error: unknown) {
-      if (signal?.aborted || isAbortError(error) || treeReqSeqRef.current.get(kbId) !== seq) return
+      if (signal?.aborted || isAbortError(error) || treeReqSeqRef.current.get(kbId) !== seq) return false
       const msg = error instanceof Error ? error.message : String(error)
       // Retain any previously loaded tree rather than collapsing failure into an empty-folder state.
       setTreeErrorsByKb(prev => ({ ...prev, [kbId]: msg }))
       if (treesByKbRef.current[kbId] !== undefined) {
         setErrorMessage(msg)
       }
+      return false
     } finally {
       if (!signal?.aborted && treeReqSeqRef.current.get(kbId) === seq) {
         setLoadingKbIds((prev) => {
@@ -218,9 +286,12 @@ export function KnowledgePage({
     })
   }, [navActions])
 
-  const refreshKbs = useCallback(async (selectId?: KnowledgeBaseId) => {
+  const refreshKbs = useCallback(async (
+    selectId?: KnowledgeBaseId,
+    options?: { readonly treeScope?: TreeRefreshScope },
+  ): Promise<{ readonly list: readonly KnowledgeBaseSummary[]; readonly allTreesOk: boolean } | undefined> => {
     const signal = lifecycleAbortRef.current?.signal
-    if (signal?.aborted) return
+    if (signal?.aborted) return undefined
     if (selectId !== undefined) {
       // Apply requested KB selection immediately so concurrent SSE refreshes preserve it.
       navActions.selectKb(selectId)
@@ -229,91 +300,223 @@ export function KnowledgePage({
     kbListReqSeqRef.current = seq
     try {
       const list = await api.listKnowledgeBases(signal)
-      if (signal?.aborted || kbListReqSeqRef.current !== seq) return
-      setKbs(list)
-      const validIds = new Set(list.map(item => item.id))
+      if (signal?.aborted) return undefined
+      const isLatestList = kbListReqSeqRef.current === seq
+      if (isLatestList) {
+        setKbs(list)
+        const validIds = new Set(list.map(item => item.id))
+        const availableIds = new Set(list.filter(item => item.available).map(item => item.id))
 
-      for (const existingId of treeReqSeqRef.current.keys()) {
-        if (!validIds.has(existingId)) {
-          treeReqSeqRef.current.delete(existingId)
+        for (const existingId of treeReqSeqRef.current.keys()) {
+          if (!validIds.has(existingId)) {
+            treeReqSeqRef.current.delete(existingId)
+          }
+        }
+
+        const snap = latestNavRef.current
+        const staleNavKbIds = new Set<KnowledgeBaseId>()
+        if (snap.activeTarget !== null && !validIds.has(snap.activeTarget.kbId)) {
+          staleNavKbIds.add(snap.activeTarget.kbId)
+        }
+        for (const item of snap.history) {
+          if (!validIds.has(item.kbId)) {
+            staleNavKbIds.add(item.kbId)
+          }
+        }
+        for (const staleId of staleNavKbIds) {
+          navActions.clearRemovedKb(staleId)
+        }
+
+        setExpandedKbs((prev) => {
+          let changed = false
+          const next = new Set<KnowledgeBaseId>()
+          for (const id of prev) {
+            if (validIds.has(id)) next.add(id)
+            else changed = true
+          }
+          return changed ? next : prev
+        })
+
+        setExpandedFolders((prev) => {
+          let changed = false
+          const next = new Set<string>()
+          for (const key of prev) {
+            if (validIds.has(kbIdOfExpansionKey(key))) next.add(key)
+            else changed = true
+          }
+          return changed ? next : prev
+        })
+
+        setTreesByKb((prev) => {
+          let changed = false
+          const next: Record<string, readonly TreeNode[]> = {}
+          for (const [id, nodes] of Object.entries(prev)) {
+            const kbId = id as KnowledgeBaseId
+            if (validIds.has(kbId) && availableIds.has(kbId)) next[id] = nodes
+            else changed = true
+          }
+          return changed ? next : prev
+        })
+
+        setTreeErrorsByKb((prev) => {
+          let changed = false
+          const next: Record<string, string> = {}
+          for (const [id, err] of Object.entries(prev)) {
+            if (validIds.has(id as KnowledgeBaseId)) next[id] = err
+            else changed = true
+          }
+          return changed ? next : prev
+        })
+
+        const currentId = selectId ?? latestNavRef.current.activeKbId
+        const valid = list.find(item => item.id === currentId)
+        if (valid !== undefined) {
+          navActions.selectKb(valid.id)
+        } else if (list[0] !== undefined) {
+          navActions.selectKb(list[0].id)
+        } else {
+          navActions.selectKb(null)
         }
       }
 
-      const snap = latestNavRef.current
-      const staleNavKbIds = new Set<KnowledgeBaseId>()
-      if (snap.activeTarget !== null && !validIds.has(snap.activeTarget.kbId)) {
-        staleNavKbIds.add(snap.activeTarget.kbId)
-      }
-      for (const item of snap.history) {
-        if (!validIds.has(item.kbId)) {
-          staleNavKbIds.add(item.kbId)
-        }
-      }
-      for (const staleId of staleNavKbIds) {
-        navActions.clearRemovedKb(staleId)
-      }
-
-      setExpandedKbs((prev) => {
-        let changed = false
-        const next = new Set<KnowledgeBaseId>()
-        for (const id of prev) {
-          if (validIds.has(id)) next.add(id)
-          else changed = true
-        }
-        return changed ? next : prev
-      })
-
-      setExpandedFolders((prev) => {
-        let changed = false
-        const next = new Set<string>()
-        for (const key of prev) {
-          if (validIds.has(kbIdOfExpansionKey(key))) next.add(key)
-          else changed = true
-        }
-        return changed ? next : prev
-      })
-
-      setTreesByKb((prev) => {
-        let changed = false
-        const next: Record<string, readonly TreeNode[]> = {}
-        for (const [id, nodes] of Object.entries(prev)) {
-          if (validIds.has(id as KnowledgeBaseId)) next[id] = nodes
-          else changed = true
-        }
-        return changed ? next : prev
-      })
-
-      setTreeErrorsByKb((prev) => {
-        let changed = false
-        const next: Record<string, string> = {}
-        for (const [id, err] of Object.entries(prev)) {
-          if (validIds.has(id as KnowledgeBaseId)) next[id] = err
-          else changed = true
-        }
-        return changed ? next : prev
-      })
-
-      const currentId = selectId ?? latestNavRef.current.activeKbId
-      const valid = list.find(item => item.id === currentId)
-      if (valid !== undefined) {
-        navActions.selectKb(valid.id)
-      } else if (list[0] !== undefined) {
-        navActions.selectKb(list[0].id)
-      } else {
-        navActions.selectKb(null)
-      }
-
-      // Keep already-expanded available KBs synchronized when KB metadata or connection state refreshes.
+      const treeScope = options?.treeScope ?? 'expanded'
+      const treeLoads: Promise<boolean>[] = []
       for (const item of list) {
-        if (item.available && expandedKbsRef.current.has(item.id)) {
-          void loadKbTree(item.id)
+        if (!item.available) continue
+        let shouldLoad = false
+        if (typeof treeScope === 'object') {
+          shouldLoad = item.id === treeScope.onlyKbId
+        } else if (treeScope === 'expanded-and-cached') {
+          shouldLoad = expandedKbsRef.current.has(item.id) || treesByKbRef.current[item.id] !== undefined
+        } else {
+          shouldLoad = expandedKbsRef.current.has(item.id)
+        }
+        if (shouldLoad) {
+          treeLoads.push(loadKbTree(item.id))
         }
       }
+      const treeResults = await Promise.all(treeLoads)
+      const allTreesOk = treeResults.every(Boolean)
+      return { list, allTreesOk }
     } catch (error: unknown) {
-      if (signal?.aborted || isAbortError(error) || kbListReqSeqRef.current !== seq) return
+      if (signal?.aborted || isAbortError(error) || kbListReqSeqRef.current !== seq) return undefined
       setErrorMessage(error instanceof Error ? error.message : String(error))
+      return undefined
     }
   }, [api, loadKbTree, navActions])
+
+  const handleRefreshAll = useCallback(async () => {
+    const signal = lifecycleAbortRef.current?.signal
+    if (signal?.aborted || refreshingAllRef.current) return
+    refreshingAllRef.current = true
+    setRefreshingAll(true)
+    setErrorMessage(null)
+    try {
+      const result = await refreshKbs(undefined, { treeScope: 'expanded-and-cached' })
+      if (signal?.aborted || result === undefined) return
+      await api.reindex(undefined, signal, { force: false })
+      if (signal?.aborted) return
+      emitSearchRefresh()
+      const target = latestNavRef.current.activeTarget
+      if (target !== null) {
+        emitTargetRefresh(target, 'external')
+      }
+      if (result.allTreesOk) {
+        sidebarNotice.trigger()
+      }
+    } catch (error: unknown) {
+      if (!signal?.aborted && !isAbortError(error)) {
+        setErrorMessage(error instanceof Error ? error.message : String(error))
+      }
+    } finally {
+      refreshingAllRef.current = false
+      if (!signal?.aborted) setRefreshingAll(false)
+    }
+  }, [api, emitSearchRefresh, emitTargetRefresh, refreshKbs, sidebarNotice.trigger])
+
+  const handleRefreshKb = useCallback(async (kbId: KnowledgeBaseId) => {
+    const signal = lifecycleAbortRef.current?.signal
+    if (signal?.aborted || refreshingAllRef.current || refreshingKbIdsRef.current.has(kbId)) return
+    refreshingKbIdsRef.current.add(kbId)
+    setRefreshingKbIds(new Set(refreshingKbIdsRef.current))
+    setErrorMessage(null)
+    try {
+      const result = await refreshKbs(undefined, { treeScope: { onlyKbId: kbId } })
+      if (signal?.aborted || result === undefined) return
+      const refreshedKb = result.list.find(item => item.id === kbId)
+      if (refreshedKb !== undefined) {
+        // Sync available KB or prune stale search entries when the folder is unavailable.
+        await api.reindex(kbId, signal, { force: false })
+        if (signal?.aborted) return
+      }
+      emitSearchRefresh(kbId)
+      const target = latestNavRef.current.activeTarget
+      if (target !== null && target.kbId === kbId) {
+        emitTargetRefresh(target, 'external')
+      }
+      if (result.allTreesOk) {
+        sidebarNotice.trigger()
+      }
+    } catch (error: unknown) {
+      if (!signal?.aborted && !isAbortError(error)) {
+        setErrorMessage(error instanceof Error ? error.message : String(error))
+      }
+    } finally {
+      refreshingKbIdsRef.current.delete(kbId)
+      if (!signal?.aborted) setRefreshingKbIds(new Set(refreshingKbIdsRef.current))
+    }
+  }, [api, emitSearchRefresh, emitTargetRefresh, refreshKbs, sidebarNotice.trigger])
+
+  const handleRefreshActiveDoc = useCallback(async () => {
+    const signal = lifecycleAbortRef.current?.signal
+    const target = latestNavRef.current.activeTarget
+    if (signal?.aborted || target === null || refreshingDocRef.current) return
+    refreshingDocRef.current = true
+    setRefreshingDoc(true)
+    docNotice.clear()
+    setErrorMessage(null)
+    try {
+      try {
+        await api.reindex(target.kbId, signal, { path: target.path, force: false })
+      } catch (err: unknown) {
+        if (signal?.aborted || isAbortError(err)) return
+        // Only defer doc/not-found to the active editor/previewer so dirty-buffer protection runs cleanly.
+        if (!isDocNotFoundError(err)) throw err
+      }
+      if (signal?.aborted) return
+      const currentTarget = latestNavRef.current.activeTarget
+      if (
+        currentTarget === null
+        || currentTarget.kbId !== target.kbId
+        || currentTarget.path !== target.path
+        || !kbsRef.current.some(item => item.id === target.kbId)
+      ) {
+        return
+      }
+      emitSearchRefresh(target.kbId)
+      const outcome = await new Promise<DocumentRefreshOutcome>((resolve) => {
+        const seq = emitTargetRefresh(target, 'manual')
+        pendingDocRefreshRef.current = { seq, resolve }
+      })
+      if (signal?.aborted) return
+      const afterTarget = latestNavRef.current.activeTarget
+      if (
+        outcome === 'synced'
+        && afterTarget !== null
+        && afterTarget.kbId === target.kbId
+        && afterTarget.path === target.path
+      ) {
+        docNotice.trigger()
+      }
+    } catch (error: unknown) {
+      if (!signal?.aborted && !isAbortError(error)) {
+        setErrorMessage(error instanceof Error ? error.message : String(error))
+      }
+    } finally {
+      refreshingDocRef.current = false
+      if (!signal?.aborted) setRefreshingDoc(false)
+    }
+  }, [api, docNotice.clear, docNotice.trigger, emitSearchRefresh, emitTargetRefresh])
 
   useEffect(() => {
     void refreshKbs()
@@ -352,14 +555,23 @@ export function KnowledgePage({
         && event.kbId === snap.activeTarget.kbId
         && event.path === snap.activeTarget.path
       ) {
-        setDocExternalSignal(n => n + 1)
+        emitTargetRefresh(snap.activeTarget, 'external')
       }
     })
-  }, [api, loadKbTree, navActions, refreshKbs, desktopState.connectionGeneration])
+  }, [api, emitTargetRefresh, loadKbTree, navActions, refreshKbs, desktopState.connectionGeneration])
 
   const handleOpenFile = useCallback((kbId: KnowledgeBaseId, path: DocPath, fileKind: KnowledgeFileKind) => {
     navActions.openTarget({ kbId, path, fileKind })
   }, [navActions])
+
+  const handleTargetFileDeleted = useCallback((kbId: KnowledgeBaseId, path: DocPath) => {
+    navActions.clearDeletedPath(kbId, path)
+    void loadKbTree(kbId)
+  }, [loadKbTree, navActions])
+
+  const handleRefreshKbTree = useCallback(async (kbId: KnowledgeBaseId) => {
+    await loadKbTree(kbId)
+  }, [loadKbTree])
 
   const activeKb = kbs.find(item => item.id === navState.activeKbId) ?? null
   const activeTarget = navState.activeTarget
@@ -380,6 +592,7 @@ export function KnowledgePage({
           <SearchPanel
             api={api}
             activeKbId={navState.activeKbId}
+            refreshEvent={searchRefreshEvent}
             t={t}
             onSelectHit={target => navActions.openTarget(target)}
           />
@@ -392,6 +605,9 @@ export function KnowledgePage({
             treesByKb={treesByKb}
             treeErrorsByKb={treeErrorsByKb}
             loadingKbIds={loadingKbIds}
+            refreshingAll={refreshingAll}
+            refreshingKbIds={refreshingKbIds}
+            syncedNotice={sidebarNotice.visible}
             expandedKbs={expandedKbs}
             expandedFolders={expandedFolders}
             t={t}
@@ -401,8 +617,10 @@ export function KnowledgePage({
             onToggleFolder={toggleFolderExpanded}
             onExpandKbPath={expandKbPath}
             onOpenFile={handleOpenFile}
-            onRefreshKbs={refreshKbs}
-            onRefreshKbTree={loadKbTree}
+            onRefreshKbs={async (selectId) => { await refreshKbs(selectId) }}
+            onRefreshKbTree={handleRefreshKbTree}
+            onRefreshAll={handleRefreshAll}
+            onRefreshKb={handleRefreshKb}
             onKbRemoved={kbId => navActions.clearRemovedKb(kbId)}
             onEntryDeleted={(kbId, path) => navActions.clearDeletedPath(kbId, path)}
             onEntryRenamed={(kbId, fromPath, toPath) => navActions.renamePath(kbId, fromPath, toPath)}
@@ -428,13 +646,18 @@ export function KnowledgePage({
               showAiPanel={navState.showAiPanel}
               canGoBack={canGoBack}
               canGoForward={canGoForward}
-              externalSignal={docExternalSignal}
+              refreshRequest={docRefreshRequest}
+              refreshing={refreshingDoc || refreshingAll || refreshingKbIds.has(activeTarget.kbId)}
+              syncedNotice={docNotice.visible}
               t={t}
               onModeChange={mode => navActions.setEditorMode(mode)}
               onToggleOutline={() => navActions.toggleOutline()}
               onToggleAiPanel={() => navActions.toggleAiPanel()}
               onGoBack={() => navActions.goBack()}
               onGoForward={() => navActions.goForward()}
+              onRefreshDoc={() => void handleRefreshActiveDoc()}
+              onRefreshSettled={settlePendingDocRefresh}
+              onFileDeleted={handleTargetFileDeleted}
               onSelectionChange={sel => navActions.setSelection(sel)}
               onOpenInternalLink={target => navActions.openTarget({
                 kbId: activeTarget.kbId,
@@ -458,11 +681,17 @@ export function KnowledgePage({
               showAiPanel={navState.showAiPanel}
               canGoBack={canGoBack}
               canGoForward={canGoForward}
+              refreshRequest={sourceRefreshRequest}
+              refreshing={refreshingDoc || refreshingAll || refreshingKbIds.has(activeTarget.kbId)}
+              syncedNotice={docNotice.visible}
               canSaveAs={desktopState.canSaveAs}
               onSaveSourceFile={desktop?.saveSourceFile}
               t={t}
               onGoBack={() => navActions.goBack()}
               onGoForward={() => navActions.goForward()}
+              onRefreshDoc={() => void handleRefreshActiveDoc()}
+              onRefreshSettled={settlePendingDocRefresh}
+              onFileDeleted={handleTargetFileDeleted}
               onToggleAiPanel={() => navActions.toggleAiPanel()}
               onCreateNoteWithAi={prompt => navActions.requestAiPrompt(prompt)}
               onError={setErrorMessage}

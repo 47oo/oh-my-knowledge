@@ -7,6 +7,12 @@ import type { DocPath, KnowledgeBaseId, SourceFileKind } from '../../shared/type
 import type { KnowledgeClientApi } from '../api.ts'
 import { isDesktopScheme, saveReferenceFile, type SourceFileSaveResult } from '../desktop.ts'
 import type { NS } from '../locales.ts'
+import { DocumentRefreshButton } from './DocumentRefreshButton.tsx'
+import {
+  isDocNotFoundError,
+  type DocumentRefreshOutcome,
+  type SourceRefreshRequest,
+} from './refresh-helpers.ts'
 import { TableViewer } from './TableViewer.tsx'
 import css from './SourcePreviewPane.module.css'
 
@@ -22,6 +28,9 @@ export interface SourcePreviewPaneProps {
   readonly showAiPanel: boolean
   readonly canGoBack: boolean
   readonly canGoForward: boolean
+  readonly refreshRequest?: SourceRefreshRequest | null
+  readonly refreshing?: boolean
+  readonly syncedNotice?: boolean
   readonly canSaveAs?: boolean
   readonly onSaveSourceFile?: (options: {
     readonly url: string
@@ -32,6 +41,9 @@ export interface SourcePreviewPaneProps {
   readonly t: TranslateNS<typeof NS>
   readonly onGoBack: () => void
   readonly onGoForward: () => void
+  readonly onRefreshDoc?: () => void
+  readonly onRefreshSettled?: (seq: number, outcome: DocumentRefreshOutcome) => void
+  readonly onFileDeleted?: (kbId: KnowledgeBaseId, path: DocPath) => void
   readonly onToggleAiPanel: () => void
   readonly onCreateNoteWithAi: (prompt: string) => void
   readonly onError: (message: string) => void
@@ -54,11 +66,17 @@ export function SourcePreviewPane({
   showAiPanel,
   canGoBack,
   canGoForward,
+  refreshRequest = null,
+  refreshing = false,
+  syncedNotice = false,
   canSaveAs = false,
   onSaveSourceFile,
   t,
   onGoBack,
   onGoForward,
+  onRefreshDoc,
+  onRefreshSettled,
+  onFileDeleted,
   onToggleAiPanel,
   onCreateNoteWithAi,
   onError,
@@ -75,6 +93,12 @@ export function SourcePreviewPane({
   const [pdfLoading, setPdfLoading] = useState<boolean>(() => desktopScheme && (isPdfNative || isOfficeDoc))
   const [saving, setSaving] = useState<boolean>(false)
   const saveAbortRef = useRef<AbortController | null>(null)
+  const onFileDeletedRef = useRef(onFileDeleted)
+  onFileDeletedRef.current = onFileDeleted
+  const onErrorRef = useRef(onError)
+  onErrorRef.current = onError
+  const onRefreshSettledRef = useRef(onRefreshSettled)
+  onRefreshSettledRef.current = onRefreshSettled
 
   // Cancel any in-flight file fetch/save when switching files or unmounting.
   useEffect(() => {
@@ -84,9 +108,20 @@ export function SourcePreviewPane({
     }
   }, [kbId, path])
 
+  const matchedRefreshSeq = refreshRequest !== null && refreshRequest.kbId === kbId && refreshRequest.path === path
+    ? refreshRequest.seq
+    : 0
+  const cacheTag = matchedRefreshSeq > 0 ? String(matchedRefreshSeq) : undefined
+
   useEffect(() => {
     const controller = new AbortController()
     let createdBlobUrl: string | undefined
+    let settled = false
+    const reportSettled = (outcome: DocumentRefreshOutcome) => {
+      if (matchedRefreshSeq <= 0 || settled) return
+      settled = true
+      onRefreshSettledRef.current?.(matchedRefreshSeq, outcome)
+    }
     setExtracted(null)
     setViewMode('visual')
     setPdfAvailable(isPdfNative)
@@ -94,14 +129,27 @@ export function SourcePreviewPane({
     setPdfLoading(false)
 
     void api.getSourceExtracted(kbId, path, controller.signal).then(
-      (doc) => { if (!controller.signal.aborted) setExtracted(doc) },
-      (err: unknown) => { if (!controller.signal.aborted) onError(err instanceof Error ? err.message : String(err)) },
+      (doc) => {
+        if (controller.signal.aborted) return
+        setExtracted(doc)
+        reportSettled('synced')
+      },
+      (err: unknown) => {
+        if (controller.signal.aborted) return
+        if (isDocNotFoundError(err)) {
+          onFileDeletedRef.current?.(kbId, path)
+          reportSettled('deleted')
+          return
+        }
+        onErrorRef.current(err instanceof Error ? err.message : String(err))
+        reportSettled('error')
+      },
     )
 
     if ((isPdfNative || isOfficeDoc) && desktopScheme) {
       // Electron's Chromium PDF plugin does not reliably render inline iframes on custom schemes (`dsh-app://`).
       // Fetch authenticated bytes and render via a lifecycle-managed `blob:` URL, falling back to extracted text on failure.
-      const pdfUrl = api.buildSourceUrl(kbId, path, { pdf: isOfficeDoc })
+      const pdfUrl = api.buildSourceUrl(kbId, path, { pdf: isOfficeDoc, cacheTag })
       setPdfLoading(true)
       void fetch(pdfUrl, { credentials: 'same-origin', signal: controller.signal })
         .then(async (res) => {
@@ -123,7 +171,7 @@ export function SourcePreviewPane({
           }
         })
     } else if (isOfficeDoc) {
-      const pdfUrl = api.buildSourceUrl(kbId, path, { pdf: true })
+      const pdfUrl = api.buildSourceUrl(kbId, path, { pdf: true, cacheTag })
       void fetch(pdfUrl, { method: 'HEAD', credentials: 'same-origin', signal: controller.signal })
         .then((res) => {
           if (!controller.signal.aborted) {
@@ -141,17 +189,18 @@ export function SourcePreviewPane({
 
     return () => {
       controller.abort()
+      reportSettled('error')
       if (createdBlobUrl !== undefined) {
         URL.revokeObjectURL(createdBlobUrl)
       }
     }
-  }, [api, kbId, path, isPdfNative, isOfficeDoc, desktopScheme, onError])
+  }, [api, kbId, path, isPdfNative, isOfficeDoc, desktopScheme, matchedRefreshSeq, cacheTag])
 
-  const downloadUrl = api.buildSourceUrl(kbId, path, { download: true })
+  const downloadUrl = api.buildSourceUrl(kbId, path, { download: true, cacheTag })
   const filename = path.split('/').pop() ?? path
   const visualPdfBase = desktopScheme
     ? desktopPdfBlobUrl
-    : api.buildSourceUrl(kbId, path, { pdf: isOfficeDoc })
+    : api.buildSourceUrl(kbId, path, { pdf: isOfficeDoc, cacheTag })
   const visualPdfUrl = visualPdfBase !== null
     ? `${visualPdfBase}${targetPage ? `#page=${targetPage}` : ''}`
     : null
@@ -183,17 +232,80 @@ export function SourcePreviewPane({
     }
   }
 
+  let statusText: string | null = null
+  if (refreshing) {
+    statusText = t('refreshing')
+  } else if (syncedNotice) {
+    statusText = t('refreshed')
+  }
+
+  let saveButtonLabel: string
+  if (saving) {
+    saveButtonLabel = t('sourceSaving')
+  } else if (canSaveAs) {
+    saveButtonLabel = t('sourceSaveAs')
+  } else {
+    saveButtonLabel = t('sourceDownload')
+  }
+
+  const renderPreviewBody = () => {
+    if (isTabular) {
+      return (
+        <TableViewer
+          api={api}
+          kbId={kbId}
+          path={path}
+          initialSheet={targetSheet}
+          highlightRow={targetRow}
+          refreshSignal={matchedRefreshSeq}
+          t={t}
+          onFileDeleted={onFileDeleted}
+          onError={onError}
+        />
+      )
+    }
+    if (viewMode === 'visual' && pdfLoading) {
+      return <div className={css.pdfLoading} role="status">{t('sourcePdfLoading')}</div>
+    }
+    if (viewMode === 'visual' && pdfAvailable && visualPdfUrl !== null) {
+      return <iframe key={visualPdfUrl} className={css.pdfFrame} src={visualPdfUrl} title={path} />
+    }
+    return (
+      <div className={css.textScroll}>
+        {extracted?.sections.map((section, idx) => (
+          <section key={idx} className={css.sectionCard}>
+            <div className={css.sectionHeader}>
+              {section.title ?? (
+                section.locator.kind === 'page'
+                  ? t('sourceSectionPage', { page: section.locator.page })
+                  : t('sourceSectionFallback', { index: idx + 1 })
+              )}
+            </div>
+            <pre className={css.sectionBody}>{section.text || '—'}</pre>
+          </section>
+        ))}
+      </div>
+    )
+  }
+
   return (
     <div className={css.pane}>
       <div className={css.topbar}>
         <div className={css.navBtns}>
           <Button variant="ghost" disabled={!canGoBack} onClick={onGoBack} title={t('back')} aria-label={t('back')}>←</Button>
           <Button variant="ghost" disabled={!canGoForward} onClick={onGoForward} title={t('forward')} aria-label={t('forward')}>→</Button>
+          {onRefreshDoc !== undefined && (
+            <DocumentRefreshButton refreshing={refreshing} t={t} onClick={onRefreshDoc} />
+          )}
         </div>
 
         <div className={css.breadcrumb} title={`${kbName} / ${path}`}>
           {kbName} / {path}
         </div>
+
+        {statusText !== null && (
+          <span className={css.statusText} role="status">{statusText}</span>
+        )}
 
         <span className={css.badge}>{fileKind} · {t('readOnlyBadge')}</span>
 
@@ -208,7 +320,7 @@ export function SourcePreviewPane({
             disabled={saving}
             onClick={() => void handleSaveFile()}
           >
-            {saving ? t('sourceSaving') : canSaveAs ? t('sourceSaveAs') : t('sourceDownload')}
+            {saveButtonLabel}
           </Button>
           <Button
             variant="primary"
@@ -230,36 +342,7 @@ export function SourcePreviewPane({
         <div className={css.noticeBanner}>{t('sourcePreviewFallback')}</div>
       )}
 
-      {isTabular ? (
-        <TableViewer
-          api={api}
-          kbId={kbId}
-          path={path}
-          initialSheet={targetSheet}
-          highlightRow={targetRow}
-          t={t}
-          onError={onError}
-        />
-      ) : viewMode === 'visual' && pdfLoading ? (
-        <div className={css.pdfLoading} role="status">{t('sourcePdfLoading')}</div>
-      ) : viewMode === 'visual' && pdfAvailable && visualPdfUrl !== null ? (
-        <iframe key={visualPdfUrl} className={css.pdfFrame} src={visualPdfUrl} title={path} />
-      ) : (
-        <div className={css.textScroll}>
-          {extracted?.sections.map((section, idx) => (
-            <section key={idx} className={css.sectionCard}>
-              <div className={css.sectionHeader}>
-                {section.title ?? (
-                  section.locator.kind === 'page'
-                    ? t('sourceSectionPage', { page: section.locator.page })
-                    : t('sourceSectionFallback', { index: idx + 1 })
-                )}
-              </div>
-              <pre className={css.sectionBody}>{section.text || '—'}</pre>
-            </section>
-          ))}
-        </div>
-      )}
+      {renderPreviewBody()}
     </div>
   )
 }

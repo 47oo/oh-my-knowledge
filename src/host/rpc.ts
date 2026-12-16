@@ -35,7 +35,7 @@ import type { KbEditorSessionService } from '../agent/kb-session.ts'
 import type { KbSessionStateService } from '../agent/projection.ts'
 import type { SourceExtractorService } from '../extract/service.ts'
 import type { LocalKnowledgeIndex } from '../search/local-index.ts'
-import type { KnowledgeBaseId } from '../shared/types.ts'
+import type { DocPath, KnowledgeBaseId } from '../shared/types.ts'
 import type { ResolvedKnowledgeConfig } from './config.ts'
 import { httpStatusForKbError, KbError } from './errors.ts'
 import { saveMarkdownImage, serveMarkdownAsset } from './assets.ts'
@@ -286,13 +286,33 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
         }
         case KB_RPC_METHODS.searchReindex: {
           const req = searchReindexRequestSchema.parse(payload)
-          if (req.kbId !== undefined) {
+          if (req.kbId !== undefined && req.path !== undefined) {
             const kb = await registry.get(req.kbId)
-            await deps.searchIndex.syncKnowledgeBase(kb, true)
+            await deps.searchIndex.syncFile(kb, req.path as DocPath, req.force ?? false)
+          } else if (req.kbId !== undefined) {
+            const all = await registry.list()
+            watcher.sync(all)
+            const summary = all.find(item => item.id === req.kbId)
+            if (summary === undefined) {
+              // Delegates to registry.get to throw the standard kb/not-found KbError.
+              await registry.get(req.kbId)
+              return { ok: true, value: { ok: true } }
+            }
+            if (summary.available) {
+              await deps.searchIndex.syncKnowledgeBase(summary, req.force ?? true)
+            } else {
+              await deps.searchIndex.removeKnowledgeBase(summary.id)
+            }
           } else {
             const all = await registry.list()
+            watcher.sync(all)
+            const force = req.force ?? true
             for (const kb of all) {
-              if (kb.available) await deps.searchIndex.syncKnowledgeBase(kb, true)
+              if (kb.available) {
+                await deps.searchIndex.syncKnowledgeBase(kb, force)
+              } else {
+                await deps.searchIndex.removeKnowledgeBase(kb.id)
+              }
             }
           }
           return { ok: true, value: { ok: true } }

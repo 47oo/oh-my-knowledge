@@ -43,6 +43,14 @@
   flex-shrink: 0;
 }
 
+.syncedStatus {
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .headerActions {
   display: flex;
   align-items: center;
@@ -251,6 +259,10 @@
   flex-shrink: 0;
 }
 
+.rowActionsVisible {
+  display: flex;
+}
+
 .row:focus-within .rowActions {
   display: flex;
 }
@@ -288,6 +300,9 @@
 }
 
 .miniBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: none;
   background: transparent;
   color: var(--dsw-alias-label-tertiary);
@@ -295,6 +310,11 @@
   padding: 2px 4px;
   border-radius: 4px;
   font-size: 11px;
+}
+
+.miniBtn:disabled {
+  cursor: default;
+  opacity: 0.65;
 }
 
 .miniBtn:focus-visible {

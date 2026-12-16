@@ -6,8 +6,18 @@ import type { DocPath, DocVersion, KnowledgeBaseId } from '../../shared/types.ts
 import { KbClientError, type KnowledgeClientApi } from '../api.ts'
 import type { NS } from '../locales.ts'
 import type { ActiveEditorSelection } from '../store.ts'
+import { DocumentRefreshButton } from './DocumentRefreshButton.tsx'
 import { MarkdownPreview } from './MarkdownPreview.tsx'
 import { MirrorEditor } from './MirrorEditor.tsx'
+import {
+  isDocNotFoundError,
+  resolveDiskReadErrorReconciliation,
+  resolveDiskReadReconciliation,
+  type DocRefreshRequest,
+  type DocumentRefreshOutcome,
+  type EditorConflictState,
+  type EditorSaveState,
+} from './refresh-helpers.ts'
 import { WysiwygEditor } from './WysiwygEditor.tsx'
 import css from './EditorPane.module.css'
 
@@ -23,20 +33,54 @@ export interface EditorPaneProps {
   readonly showAiPanel: boolean
   readonly canGoBack: boolean
   readonly canGoForward: boolean
-  /** Incremented by parent when Host SSE reports an external/AI change on this document. */
-  readonly externalSignal: number
+  /** Target-scoped refresh request triggered by Host SSE, sidebar refresh, or topbar refresh button. */
+  readonly refreshRequest?: DocRefreshRequest | null
+  readonly refreshing?: boolean
+  readonly syncedNotice?: boolean
   readonly t: TranslateNS<typeof NS>
   readonly onModeChange: (mode: 'wysiwyg' | 'mirror' | 'read') => void
   readonly onToggleOutline: () => void
   readonly onToggleAiPanel: () => void
   readonly onGoBack: () => void
   readonly onGoForward: () => void
+  readonly onRefreshDoc?: () => void
+  readonly onRefreshSettled?: (seq: number, outcome: DocumentRefreshOutcome) => void
+  readonly onFileDeleted?: (kbId: KnowledgeBaseId, path: DocPath) => void
   readonly onSelectionChange: (selection: ActiveEditorSelection | null) => void
   readonly onOpenInternalLink: (target: ResolvedInternalLink) => void
   readonly onError: (message: string) => void
 }
 
-type SaveState = 'saved' | 'dirty' | 'saving' | 'conflict'
+function getConflictBannerText(conflict: EditorConflictState, t: TranslateNS<typeof NS>): string {
+  switch (conflict.reason) {
+    case 'deleted':
+      return t('conflictDeletedNotice')
+    case 'unsaved-refresh':
+      return t('conflictUnsavedRefresh')
+    case 'modified':
+      return t('conflictNotice')
+  }
+}
+
+function getEditorStatusLabel(
+  saveState: EditorSaveState,
+  refreshing: boolean,
+  syncedNotice: boolean,
+  t: TranslateNS<typeof NS>,
+): string {
+  switch (saveState.status) {
+    case 'saving':
+      return t('saving')
+    case 'dirty':
+      return t('unsaved')
+    case 'conflict':
+      return getConflictBannerText(saveState.conflict, t)
+    case 'saved':
+      if (refreshing) return t('refreshing')
+      if (syncedNotice) return t('refreshed')
+      return t('saved')
+  }
+}
 
 /**
  * Center Markdown editing workspace supporting WYSIWYG (Milkdown), Split Mirror (CodeMirror 6 + live preview),
@@ -54,25 +98,30 @@ export function EditorPane({
   showAiPanel,
   canGoBack,
   canGoForward,
-  externalSignal,
+  refreshRequest = null,
+  refreshing = false,
+  syncedNotice = false,
   t,
   onModeChange,
   onToggleOutline,
   onToggleAiPanel,
   onGoBack,
   onGoForward,
+  onRefreshDoc,
+  onRefreshSettled,
+  onFileDeleted,
   onSelectionChange,
   onOpenInternalLink,
   onError,
 }: EditorPaneProps) {
   const [content, setContent] = useState('')
   const [version, setVersion] = useState<DocVersion | undefined>(undefined)
-  const [saveState, setSaveState] = useState<SaveState>('saved')
+  const [saveState, setSaveState] = useState<EditorSaveState>({ status: 'saved' })
   const [externalRevision, setExternalRevision] = useState(0)
   const [jumpTarget, setJumpTarget] = useState<{ readonly line: number; readonly seq: number } | undefined>(() =>
     targetLine !== undefined ? { line: targetLine, seq: 1 } : undefined,
   )
-  const [conflictDisk, setConflictDisk] = useState<{ content: string; version: DocVersion } | null>(null)
+  const [assetRefreshSeq, setAssetRefreshSeq] = useState(0)
   const [loading, setLoading] = useState(true)
 
   const mountedRef = useRef(true)
@@ -80,10 +129,19 @@ export function EditorPane({
   const inFlightSaveRef = useRef(false)
   const versionRef = useRef<DocVersion | undefined>(undefined)
   const contentRef = useRef('')
+  const saveStateRef = useRef<EditorSaveState>(saveState)
+  const handledRefreshSeqRef = useRef(refreshRequest?.seq ?? 0)
+  const onFileDeletedRef = useRef(onFileDeleted)
+  const onErrorRef = useRef(onError)
+  const onRefreshSettledRef = useRef(onRefreshSettled)
   const imageInputRef = useRef<HTMLInputElement | null>(null)
 
   versionRef.current = version
   contentRef.current = content
+  saveStateRef.current = saveState
+  onFileDeletedRef.current = onFileDeleted
+  onErrorRef.current = onError
+  onRefreshSettledRef.current = onRefreshSettled
 
   // Flush any unsaved edit for THIS exact (kbId, docPath) when the document unmounts/switches.
   useEffect(() => {
@@ -110,17 +168,20 @@ export function EditorPane({
       setContent(doc.content)
       setVersion(doc.version)
       dirtyRef.current = false
-      setSaveState('saved')
-      setConflictDisk(null)
+      setSaveState({ status: 'saved' })
       setExternalRevision(r => r + 1)
     } catch (error: unknown) {
       if (!signal?.aborted) {
-        onError(error instanceof Error ? error.message : String(error))
+        if (isDocNotFoundError(error)) {
+          onFileDeletedRef.current?.(kbId, docPath)
+          return
+        }
+        onErrorRef.current(error instanceof Error ? error.message : String(error))
       }
     } finally {
       if (!signal?.aborted) setLoading(false)
     }
-  }, [api, kbId, docPath, onError])
+  }, [api, kbId, docPath])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -128,37 +189,112 @@ export function EditorPane({
     return () => controller.abort()
   }, [loadFromDisk])
 
-  // Respond to external/AI SSE changes: silent hot-reload if clean, conflict banner if dirty.
+  const reconcileWithDisk = useCallback((
+    mode: 'external' | 'manual',
+    signal: AbortSignal,
+    onSettled: (outcome: DocumentRefreshOutcome) => void,
+  ) => {
+    void api.readMarkdown(kbId, docPath, signal).then(
+      (fresh) => {
+        if (signal.aborted) return
+        const action = resolveDiskReadReconciliation({
+          dirty: dirtyRef.current,
+          currentVersion: versionRef.current,
+          fresh: { content: fresh.content, version: fresh.version },
+          mode,
+        })
+        switch (action.kind) {
+          case 'reload':
+            setAssetRefreshSeq(n => n + 1)
+            setContent(action.content)
+            setVersion(action.version)
+            setSaveState({ status: 'saved' })
+            setExternalRevision(r => r + 1)
+            onSettled('synced')
+            return
+          case 'assets-only':
+            setAssetRefreshSeq(n => n + 1)
+            onSettled('synced')
+            return
+          case 'keep-dirty':
+            onSettled('synced')
+            return
+          case 'conflict':
+            setSaveState({ status: 'conflict', conflict: action.conflict })
+            onSettled('conflict')
+            return
+        }
+      },
+      (error: unknown) => {
+        if (signal.aborted) return
+        const action = resolveDiskReadErrorReconciliation({
+          dirty: dirtyRef.current,
+          mode,
+          error,
+        })
+        switch (action.kind) {
+          case 'file-deleted':
+            onFileDeletedRef.current?.(kbId, docPath)
+            onSettled('deleted')
+            return
+          case 'conflict-deleted':
+            setSaveState({ status: 'conflict', conflict: { reason: 'deleted' } })
+            onSettled('conflict')
+            return
+          case 'error':
+            onErrorRef.current(action.message)
+            onSettled('error')
+            return
+          case 'ignore':
+            onSettled('error')
+            return
+        }
+      },
+    )
+  }, [api, kbId, docPath])
+
+  // Respond to target-scoped SSE, sidebar refresh, and manual topbar refresh requests without losing edits.
   useEffect(() => {
-    if (externalSignal === 0) return
+    if (refreshRequest === null) return
+    if (refreshRequest.seq <= handledRefreshSeqRef.current) return
+    if (refreshRequest.kbId !== kbId || refreshRequest.path !== docPath) return
+    const seq = refreshRequest.seq
+    handledRefreshSeqRef.current = seq
     const controller = new AbortController()
-    void api.readMarkdown(kbId, docPath, controller.signal).then((fresh) => {
-      if (controller.signal.aborted) return
-      if (fresh.version === versionRef.current) return
-      if (!dirtyRef.current) {
-        setContent(fresh.content)
-        setVersion(fresh.version)
-        setExternalRevision(r => r + 1)
-      } else {
-        setConflictDisk({ content: fresh.content, version: fresh.version })
-        setSaveState('conflict')
-      }
-    }).catch(() => undefined)
-    return () => controller.abort()
-  }, [externalSignal, api, kbId, docPath])
+    let settled = false
+    const reportSettled = (outcome: DocumentRefreshOutcome) => {
+      if (settled) return
+      settled = true
+      onRefreshSettledRef.current?.(seq, outcome)
+    }
+    reconcileWithDisk(refreshRequest.mode, controller.signal, reportSettled)
+    return () => {
+      controller.abort()
+      reportSettled('error')
+    }
+  }, [refreshRequest, kbId, docPath, reconcileWithDisk])
 
   const performSave = useCallback(async (forceOverwrite = false) => {
     if ((!dirtyRef.current && !forceOverwrite) || inFlightSaveRef.current) return
     const submittedContent = contentRef.current
+    const currentState = saveStateRef.current
+    const recreateDeleted = forceOverwrite
+      && currentState.status === 'conflict'
+      && currentState.conflict.reason === 'deleted'
     inFlightSaveRef.current = true
-    setSaveState('saving')
+    setSaveState({ status: 'saving' })
     try {
-      const saved = await api.saveMarkdown(
-        kbId,
-        docPath,
-        submittedContent,
-        forceOverwrite ? undefined : versionRef.current,
-      )
+      let saved
+      if (recreateDeleted) {
+        saved = await api.createMarkdown(kbId, docPath, submittedContent)
+      } else {
+        saved = await api.saveMarkdown(
+          kbId,
+          docPath,
+          submittedContent,
+          forceOverwrite ? undefined : versionRef.current,
+        )
+      }
       versionRef.current = saved.version
       if (!mountedRef.current) {
         // If user edited further while this save was in flight before unmounting, persist the latest text once.
@@ -168,43 +304,44 @@ export function EditorPane({
         return
       }
       setVersion(saved.version)
-      setConflictDisk(null)
       if (contentRef.current === submittedContent) {
         dirtyRef.current = false
-        setSaveState('saved')
+        setSaveState({ status: 'saved' })
       } else {
         // Newer keystrokes arrived while this save was in flight; keep dirty so the next auto-save flushes them.
         dirtyRef.current = true
-        setSaveState('dirty')
+        setSaveState({ status: 'dirty' })
       }
     } catch (error: unknown) {
       if (!mountedRef.current) return
+      if (isDocNotFoundError(error)) {
+        setSaveState({ status: 'conflict', conflict: { reason: 'deleted' } })
+        return
+      }
       if (error instanceof KbClientError && error.code === 'doc/version-conflict') {
         const currentContent = typeof error.details.currentContent === 'string' ? error.details.currentContent : ''
         const currentVersion = typeof error.details.currentVersion === 'string'
           ? (error.details.currentVersion as DocVersion)
           : undefined
-        if (currentVersion !== undefined) {
-          setConflictDisk({ content: currentContent, version: currentVersion })
-        }
-        setSaveState('conflict')
+        const disk = currentVersion !== undefined ? { content: currentContent, version: currentVersion } : null
+        setSaveState({ status: 'conflict', conflict: { reason: 'modified', disk } })
         return
       }
-      setSaveState('dirty')
-      onError(error instanceof Error ? error.message : String(error))
+      setSaveState({ status: 'dirty' })
+      onErrorRef.current(error instanceof Error ? error.message : String(error))
     } finally {
       inFlightSaveRef.current = false
     }
-  }, [api, kbId, docPath, onError])
+  }, [api, kbId, docPath])
 
   // Debounced auto-save (800ms after last edit)
   useEffect(() => {
-    if (saveState !== 'dirty') return
+    if (saveState.status !== 'dirty') return
     const timer = setTimeout(() => {
       void performSave(false)
     }, 800)
     return () => clearTimeout(timer)
-  }, [content, saveState, performSave])
+  }, [content, saveState.status, performSave])
 
   // Cmd/Ctrl+S immediate save
   useEffect(() => {
@@ -221,7 +358,7 @@ export function EditorPane({
   const handleEdit = useCallback((nextText: string) => {
     setContent(nextText)
     dirtyRef.current = true
-    setSaveState(prev => (prev === 'conflict' ? 'conflict' : 'dirty'))
+    setSaveState(prev => (prev.status === 'conflict' ? prev : { status: 'dirty' }))
   }, [])
 
   const handleUploadImage = useCallback(async (file: File): Promise<string | null> => {
@@ -229,10 +366,10 @@ export function EditorPane({
       const uploaded = await api.uploadMarkdownImage(kbId, docPath, file)
       return uploaded.relativePath
     } catch (error: unknown) {
-      onError(error instanceof Error ? error.message : String(error))
+      onErrorRef.current(error instanceof Error ? error.message : String(error))
       return null
     }
-  }, [api, kbId, docPath, onError])
+  }, [api, kbId, docPath])
 
   const handleToolbarImageChange = async (event: ChangeEvent<HTMLInputElement>) => {
     const selected = event.target.files !== null ? Array.from(event.target.files) : []
@@ -252,13 +389,69 @@ export function EditorPane({
 
   const headings = useMemo(() => extractHeadings(content), [content])
 
-  const statusLabel = saveState === 'saving'
-    ? t('saving')
-    : saveState === 'dirty'
-      ? t('unsaved')
-      : saveState === 'conflict'
-        ? t('conflictNotice')
-        : t('saved')
+  const assetCacheTag = assetRefreshSeq > 0
+    ? `${version ?? ''}:${assetRefreshSeq}`
+    : version
+
+  const statusLabel = getEditorStatusLabel(saveState, refreshing, syncedNotice, t)
+
+  const renderEditorBody = () => {
+    if (loading) return null
+    switch (mode) {
+      case 'wysiwyg':
+        return (
+          <WysiwygEditor
+            api={api}
+            kbId={kbId}
+            docPath={docPath}
+            value={content}
+            externalRevision={externalRevision}
+            jumpTarget={jumpTarget}
+            colorScheme={colorScheme}
+            cacheTag={assetCacheTag}
+            t={t}
+            onChange={handleEdit}
+            onUploadImage={handleUploadImage}
+            onSelectionChange={onSelectionChange}
+            onOpenInternalLink={onOpenInternalLink}
+          />
+        )
+      case 'mirror':
+        return (
+          <MirrorEditor
+            api={api}
+            kbId={kbId}
+            docPath={docPath}
+            value={content}
+            externalRevision={externalRevision}
+            jumpTarget={jumpTarget}
+            colorScheme={colorScheme}
+            cacheTag={assetCacheTag}
+            t={t}
+            onChange={handleEdit}
+            onUploadImage={handleUploadImage}
+            onSelectionChange={onSelectionChange}
+            onOpenInternalLink={onOpenInternalLink}
+          />
+        )
+      case 'read':
+        return (
+          <div className={css.readScroll}>
+            <MarkdownPreview
+              api={api}
+              kbId={kbId}
+              docPath={docPath}
+              content={content}
+              jumpTarget={jumpTarget}
+              colorScheme={colorScheme}
+              cacheTag={assetCacheTag}
+              t={t}
+              onOpenInternalLink={onOpenInternalLink}
+            />
+          </div>
+        )
+    }
+  }
 
   return (
     <div className={css.pane}>
@@ -266,6 +459,9 @@ export function EditorPane({
         <div className={css.navBtns}>
           <Button variant="ghost" disabled={!canGoBack} onClick={onGoBack} title={t('back')} aria-label={t('back')}>←</Button>
           <Button variant="ghost" disabled={!canGoForward} onClick={onGoForward} title={t('forward')} aria-label={t('forward')}>→</Button>
+          {onRefreshDoc !== undefined && (
+            <DocumentRefreshButton refreshing={refreshing} t={t} onClick={onRefreshDoc} />
+          )}
         </div>
 
         <div className={css.breadcrumb} title={`${kbName} / ${docPath}`}>
@@ -312,29 +508,32 @@ export function EditorPane({
         </div>
       </div>
 
-      {saveState === 'conflict' && (
+      {saveState.status === 'conflict' && (
         <div className={css.conflictBar} role="alert">
-          <span>{t('conflictNotice')}</span>
+          <span>{getConflictBannerText(saveState.conflict, t)}</span>
           <div className={css.conflictActions}>
-            <Button
-              variant="outline"
-              onClick={() => {
-                if (conflictDisk !== null) {
-                  setContent(conflictDisk.content)
-                  setVersion(conflictDisk.version)
-                  dirtyRef.current = false
-                  setConflictDisk(null)
-                  setSaveState('saved')
-                  setExternalRevision(r => r + 1)
-                } else {
-                  void loadFromDisk()
-                }
-              }}
-            >
-              {t('conflictReload')}
-            </Button>
+            {saveState.conflict.reason !== 'deleted' && (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  const disk = saveState.conflict.reason === 'deleted' ? null : saveState.conflict.disk
+                  setAssetRefreshSeq(n => n + 1)
+                  if (disk !== null) {
+                    setContent(disk.content)
+                    setVersion(disk.version)
+                    dirtyRef.current = false
+                    setSaveState({ status: 'saved' })
+                    setExternalRevision(r => r + 1)
+                  } else {
+                    void loadFromDisk()
+                  }
+                }}
+              >
+                {t('conflictReload')}
+              </Button>
+            )}
             <Button variant="primary" onClick={() => void performSave(true)}>
-              {t('conflictOverwrite')}
+              {saveState.conflict.reason === 'deleted' ? t('conflictKeepAndSave') : t('conflictOverwrite')}
             </Button>
           </div>
         </div>
@@ -342,52 +541,7 @@ export function EditorPane({
 
       <div className={css.bodyRow}>
         <div className={css.editorMain}>
-          {loading ? null : mode === 'wysiwyg' ? (
-            <WysiwygEditor
-              api={api}
-              kbId={kbId}
-              docPath={docPath}
-              value={content}
-              externalRevision={externalRevision}
-              jumpTarget={jumpTarget}
-              colorScheme={colorScheme}
-              t={t}
-              onChange={handleEdit}
-              onUploadImage={handleUploadImage}
-              onSelectionChange={onSelectionChange}
-              onOpenInternalLink={onOpenInternalLink}
-            />
-          ) : mode === 'mirror' ? (
-            <MirrorEditor
-              api={api}
-              kbId={kbId}
-              docPath={docPath}
-              value={content}
-              externalRevision={externalRevision}
-              jumpTarget={jumpTarget}
-              colorScheme={colorScheme}
-              cacheTag={version}
-              t={t}
-              onChange={handleEdit}
-              onUploadImage={handleUploadImage}
-              onSelectionChange={onSelectionChange}
-              onOpenInternalLink={onOpenInternalLink}
-            />
-          ) : (
-            <div className={css.readScroll}>
-              <MarkdownPreview
-                api={api}
-                kbId={kbId}
-                docPath={docPath}
-                content={content}
-                jumpTarget={jumpTarget}
-                colorScheme={colorScheme}
-                cacheTag={version}
-                t={t}
-                onOpenInternalLink={onOpenInternalLink}
-              />
-            </div>
-          )}
+          {renderEditorBody()}
         </div>
 
         {showOutline && (

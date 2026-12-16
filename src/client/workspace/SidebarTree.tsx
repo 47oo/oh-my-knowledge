@@ -7,7 +7,7 @@ import type { KnowledgeClientApi } from '../api.ts'
 import { basenameOfLocalPath, extractDroppedLocalFolder, folderLabel, type PickDirectory } from '../desktop.ts'
 import type { NS } from '../locales.ts'
 import { FolderPicker } from './FolderPicker.tsx'
-import { KnowledgeGlyph } from './KnowledgeIcon.tsx'
+import { KnowledgeGlyph, RefreshGlyph } from './KnowledgeIcon.tsx'
 import css from './SidebarTree.module.css'
 
 export interface SidebarTreeProps {
@@ -19,6 +19,9 @@ export interface SidebarTreeProps {
   readonly treesByKb: Readonly<Record<string, readonly TreeNode[]>>
   readonly treeErrorsByKb: Readonly<Record<string, string>>
   readonly loadingKbIds: ReadonlySet<KnowledgeBaseId>
+  readonly refreshingAll?: boolean
+  readonly refreshingKbIds?: ReadonlySet<KnowledgeBaseId>
+  readonly syncedNotice?: boolean
   readonly expandedKbs: ReadonlySet<KnowledgeBaseId>
   readonly expandedFolders: ReadonlySet<string>
   readonly t: TranslateNS<typeof NS>
@@ -30,6 +33,8 @@ export interface SidebarTreeProps {
   readonly onOpenFile: (kbId: KnowledgeBaseId, path: DocPath, fileKind: KnowledgeFileKind) => void
   readonly onRefreshKbs: (selectKbId?: KnowledgeBaseId) => Promise<void>
   readonly onRefreshKbTree: (kbId: KnowledgeBaseId) => Promise<void>
+  readonly onRefreshAll?: () => Promise<void>
+  readonly onRefreshKb?: (kbId: KnowledgeBaseId) => Promise<void>
   readonly onKbRemoved?: (kbId: KnowledgeBaseId) => void
   readonly onEntryDeleted?: (kbId: KnowledgeBaseId, path: DocPath) => void
   readonly onEntryRenamed?: (kbId: KnowledgeBaseId, fromPath: DocPath, toPath: DocPath) => void
@@ -122,6 +127,9 @@ export function SidebarTree({
   treesByKb,
   treeErrorsByKb,
   loadingKbIds,
+  refreshingAll = false,
+  refreshingKbIds,
+  syncedNotice = false,
   expandedKbs,
   expandedFolders,
   t,
@@ -133,6 +141,8 @@ export function SidebarTree({
   onOpenFile,
   onRefreshKbs,
   onRefreshKbTree,
+  onRefreshAll,
+  onRefreshKb,
   onKbRemoved,
   onEntryDeleted,
   onEntryRenamed,
@@ -488,8 +498,21 @@ export function SidebarTree({
         <div className={css.headerTitleGroup}>
           <span className={css.headerTitle}>{t('pageHeading')}</span>
           {kbs.length > 0 && <span className={css.headerCount}>{kbs.length}</span>}
+          {syncedNotice && !refreshingAll && (
+            <span className={css.syncedStatus} role="status">{t('refreshed')}</span>
+          )}
         </div>
         <div className={css.headerActions}>
+          <Button
+            variant="ghost"
+            disabled={refreshingAll}
+            onClick={() => void (onRefreshAll ? onRefreshAll() : onRefreshKbs())}
+            title={refreshingAll ? t('refreshing') : t('refreshAll')}
+            aria-label={refreshingAll ? t('refreshing') : t('refreshAll')}
+            data-omk-refresh-all=""
+          >
+            <RefreshGlyph size={14} spinning={refreshingAll} />
+          </Button>
           <Button variant="ghost" onClick={() => openModal({ kind: 'create-kb' })} title={t('createKb')} aria-label={t('createKb')}>+</Button>
           <Button variant="ghost" onClick={() => openModal({ kind: 'mount-kb' })} title={t('mountKb')} aria-label={t('mountKb')}>
             <FileTypeIcon kind="folder" size={14} />
@@ -516,6 +539,7 @@ export function SidebarTree({
             const kbTree = treesByKb[kb.id]
             const kbTreeError = treeErrorsByKb[kb.id]
             const isLoading = loadingKbIds.has(kb.id)
+            const isRefreshingKb = refreshingAll || (refreshingKbIds?.has(kb.id) ?? false)
             const visibleTags = kb.tags.slice(0, MAX_INLINE_KB_TAGS)
             const extraTagCount = kb.tags.length - visibleTags.length
             return (
@@ -560,7 +584,21 @@ export function SidebarTree({
                     </span>
                   )}
                   {!kb.available && <span className={css.unavailableBadge}>!</span>}
-                  <span className={css.rowActions} onClick={e => e.stopPropagation()}>
+                  <span
+                    className={isRefreshingKb ? `${css.rowActions} ${css.rowActionsVisible}` : css.rowActions}
+                    onClick={e => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      className={css.miniBtn}
+                      disabled={isRefreshingKb}
+                      title={isRefreshingKb ? t('refreshing') : t('refreshKb')}
+                      aria-label={isRefreshingKb ? t('refreshing') : t('refreshKb')}
+                      data-omk-refresh-kb={kb.id}
+                      onClick={() => void (onRefreshKb ? onRefreshKb(kb.id) : onRefreshKbTree(kb.id))}
+                    >
+                      <RefreshGlyph size={12} spinning={isRefreshingKb} />
+                    </button>
                     {kb.available && (
                       <>
                         <button

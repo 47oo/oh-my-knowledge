@@ -45,7 +45,14 @@ export interface SearchHit {
 export interface KnowledgeRetriever {
   readonly id: string
   search(query: SearchQuery, signal?: AbortSignal): Promise<readonly SearchHit[]>
-  indexMarkdown(kbId: KnowledgeBaseId, kbName: string, path: DocPath, content: string, mtimeMs: number): Promise<void>
+  indexMarkdown(
+    kbId: KnowledgeBaseId,
+    kbName: string,
+    path: DocPath,
+    content: string,
+    mtimeMs: number,
+    sizeBytes?: number,
+  ): Promise<void>
   indexExtractedSource(
     kbId: KnowledgeBaseId,
     kbName: string,
@@ -53,6 +60,7 @@ export interface KnowledgeRetriever {
     fileKind: SourceFileKind,
     sections: readonly ExtractedSection[],
     mtimeMs: number,
+    sizeBytes?: number,
   ): Promise<void>
   removeDocument(kbId: KnowledgeBaseId, path: DocPath): Promise<void>
   removeKnowledgeBase(kbId: KnowledgeBaseId): Promise<void>

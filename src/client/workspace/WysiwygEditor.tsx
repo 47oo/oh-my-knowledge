@@ -46,6 +46,7 @@ export interface WysiwygEditorProps {
   readonly externalRevision: number
   readonly jumpTarget?: { readonly line: number; readonly seq: number }
   readonly colorScheme: 'light' | 'dark'
+  readonly cacheTag?: string
   readonly t: TranslateNS<typeof NS>
   readonly onChange: (nextMarkdown: string) => void
   readonly onUploadImage: (file: File) => Promise<string | null>
@@ -93,6 +94,7 @@ export function WysiwygEditor({
   externalRevision,
   jumpTarget,
   colorScheme,
+  cacheTag,
   t,
   onChange,
   onUploadImage,
@@ -108,6 +110,15 @@ export function WysiwygEditor({
   const hadSelectionRef = useRef(false)
   const highlightersRef = useRef(new Map<string, CodeHighlighter>())
   const nextPortalIdRef = useRef(0)
+  const cacheTagRef = useRef(cacheTag)
+  cacheTagRef.current = cacheTag
+  const imageSyncCallbacksRef = useRef(new Set<() => void>())
+
+  useEffect(() => {
+    for (const syncImage of imageSyncCallbacksRef.current) {
+      syncImage()
+    }
+  }, [cacheTag])
 
   const parsed = useMemo(() => parseFrontmatter(value), [value])
   const envelopeRef = useRef(parsed.rawEnvelope)
@@ -176,7 +187,7 @@ export function WysiwygEditor({
 
     const resolveDisplaySrc = (rawSrc: string): string => {
       if (isDirectExternalImageSrc(rawSrc)) return rawSrc
-      const relativeRoute = api.buildAssetUrl(kbId, docPath, rawSrc)
+      const relativeRoute = api.buildAssetUrl(kbId, docPath, rawSrc, cacheTagRef.current)
       try {
         return new URL(relativeRoute, window.location.href).href
       } catch (_invalidBaseHref) {
@@ -196,6 +207,8 @@ export function WysiwygEditor({
         if (title !== '') dom.title = title
         else dom.removeAttribute('title')
       }
+      const resyncCurrent = () => syncDom(currentNode)
+      imageSyncCallbacksRef.current.add(resyncCurrent)
       syncDom(currentNode)
       return {
         dom,
@@ -204,6 +217,9 @@ export function WysiwygEditor({
           currentNode = nextNode
           syncDom(nextNode)
           return true
+        },
+        destroy() {
+          imageSyncCallbacksRef.current.delete(resyncCurrent)
         },
         ignoreMutation: () => true,
       }

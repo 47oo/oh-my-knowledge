@@ -210,8 +210,16 @@ export class KnowledgeClientApi {
     return this.call(KB_RPC_METHODS.searchQuery, query, signal)
   }
 
-  reindex(kbId?: KnowledgeBaseId, signal?: AbortSignal): Promise<{ ok: true }> {
-    return this.call(KB_RPC_METHODS.searchReindex, kbId !== undefined ? { kbId } : {}, signal)
+  reindex(
+    kbId?: KnowledgeBaseId,
+    signal?: AbortSignal,
+    options?: { readonly path?: DocPath; readonly force?: boolean },
+  ): Promise<{ ok: true }> {
+    const payload: Record<string, unknown> = {}
+    if (kbId !== undefined) payload.kbId = kbId
+    if (options?.path !== undefined) payload.path = options.path
+    if (options?.force !== undefined) payload.force = options.force
+    return this.call(KB_RPC_METHODS.searchReindex, payload, signal)
   }
 
   setSessionBindings(
@@ -346,9 +354,14 @@ export class KnowledgeClientApi {
     return `${resolveFetchRoute(KB_FETCH_ROUTES.asset)}?${params.toString()}`
   }
 
-  buildSourceUrl(kbId: KnowledgeBaseId, path: DocPath, options: { download?: boolean; pdf?: boolean } = {}): string {
+  buildSourceUrl(
+    kbId: KnowledgeBaseId,
+    path: DocPath,
+    options: { download?: boolean; pdf?: boolean; cacheTag?: string } = {},
+  ): string {
     const params = new URLSearchParams({ kbId, path })
     if (options.download === true) params.set('download', '1')
+    if (options.cacheTag !== undefined) params.set('v', options.cacheTag)
     const base = options.pdf === true ? KB_FETCH_ROUTES.sourcePdf : KB_FETCH_ROUTES.source
     return `${resolveFetchRoute(base)}?${params.toString()}`
   }

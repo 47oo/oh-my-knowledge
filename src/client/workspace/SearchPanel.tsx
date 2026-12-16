@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { FileTypeIcon, Input } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SearchHit, SearchSnippet } from '../../search/seam.ts'
@@ -6,11 +6,13 @@ import type { KnowledgeBaseId, KnowledgeFileKind } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
 import type { NS } from '../locales.ts'
 import type { KnowledgeNavTarget } from '../store.ts'
+import { shouldRefreshSearchPanel, type SearchRefreshEvent } from './refresh-helpers.ts'
 import css from './SearchPanel.module.css'
 
 export interface SearchPanelProps {
   readonly api: KnowledgeClientApi
   readonly activeKbId: KnowledgeBaseId | null
+  readonly refreshEvent?: SearchRefreshEvent | null
   readonly t: TranslateNS<typeof NS>
   readonly onSelectHit: (target: KnowledgeNavTarget) => void
 }
@@ -50,12 +52,22 @@ function renderSnippet(snippet: SearchSnippet): ReactNode {
  * Full-text search box supporting single-KB and cross-all-KB search with file-type filter chips
  * and highlighted snippets that jump directly to the matched line, page, sheet, or row.
  */
-export function SearchPanel({ api, activeKbId, t, onSelectHit }: SearchPanelProps) {
+export function SearchPanel({ api, activeKbId, refreshEvent = null, t, onSelectHit }: SearchPanelProps) {
   const [query, setQuery] = useState('')
   const [scope, setScope] = useState<'current' | 'all'>('all')
   const [filter, setFilter] = useState<FilterOption>('all')
   const [hits, setHits] = useState<readonly SearchHit[]>([])
   const [searching, setSearching] = useState(false)
+  const [appliedRefreshSeq, setAppliedRefreshSeq] = useState(0)
+  const lastSeenRefreshSeqRef = useRef(refreshEvent?.seq ?? 0)
+
+  useEffect(() => {
+    if (refreshEvent === null || refreshEvent.seq <= lastSeenRefreshSeqRef.current) return
+    lastSeenRefreshSeqRef.current = refreshEvent.seq
+    if (shouldRefreshSearchPanel({ query, scope, activeKbId, event: refreshEvent })) {
+      setAppliedRefreshSeq(refreshEvent.seq)
+    }
+  }, [refreshEvent, query, scope, activeKbId])
 
   useEffect(() => {
     const trimmed = query.trim()
@@ -89,7 +101,7 @@ export function SearchPanel({ api, activeKbId, t, onSelectHit }: SearchPanelProp
       clearTimeout(timer)
       controller.abort()
     }
-  }, [api, query, scope, filter, activeKbId])
+  }, [api, query, scope, filter, activeKbId, appliedRefreshSeq])
 
   const trimmed = query.trim()
 
