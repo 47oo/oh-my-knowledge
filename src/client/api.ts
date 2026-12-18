@@ -5,9 +5,13 @@ import {
   KB_FETCH_ROUTES,
   KB_RPC_METHODS,
   pingResponseSchema,
+  pluginUpdateCheckResponseSchema,
+  pluginUpdateStatusResponseSchema,
   settingsResponseSchema,
   type PingResponse,
   type PluginSettingsSnapshot,
+  type PluginUpdateCheckResult,
+  type PluginUpdateStatus,
 } from '../shared/protocol.ts'
 import type { KbEditorContext, KbProjectionView } from '../shared/projection.ts'
 import type {
@@ -286,6 +290,24 @@ export class KnowledgeClientApi {
 
   async resetSettings(signal?: AbortSignal): Promise<PluginSettingsSnapshot> {
     return settingsResponseSchema.parse(await this.call(KB_RPC_METHODS.settingsReset, {}, signal))
+  }
+
+  async checkPluginUpdate(force = false, signal?: AbortSignal): Promise<PluginUpdateCheckResult> {
+    return pluginUpdateCheckResponseSchema.parse(
+      await this.call(KB_RPC_METHODS.pluginUpdateCheck, { force }, signal),
+    )
+  }
+
+  async startPluginUpdate(signal?: AbortSignal): Promise<PluginUpdateStatus> {
+    return pluginUpdateStatusResponseSchema.parse(
+      await this.call(KB_RPC_METHODS.pluginUpdateStart, {}, signal),
+    )
+  }
+
+  async getPluginUpdateStatus(signal?: AbortSignal): Promise<PluginUpdateStatus> {
+    return pluginUpdateStatusResponseSchema.parse(
+      await this.call(KB_RPC_METHODS.pluginUpdateStatus, {}, signal),
+    )
   }
 
   async uploadMarkdownImage(

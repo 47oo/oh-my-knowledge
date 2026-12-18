@@ -263,24 +263,27 @@ export function apply(ctx: ClientContext): void {
 
   const getSessionKbIds = (sessionId: SessionId): readonly KnowledgeBaseId[] => {
     const projection = readSessionKbProjection(getSessions(), sessionId)
-    if (projection?.mode === 'kb-editor' && projection.editorKbId !== null) {
-      return [projection.editorKbId as KnowledgeBaseId]
-    }
+    const editorKbId = projection?.mode === 'kb-editor' && projection.editorKbId !== null
+      ? (projection.editorKbId as KnowledgeBaseId)
+      : null
+    const pinEditor = (ids: readonly KnowledgeBaseId[]): readonly KnowledgeBaseId[] =>
+      editorKbId === null ? ids : [editorKbId, ...ids.filter(id => id !== editorKbId)]
+
     const override = sessionBindingsOverride.get(sessionId)
     if (override !== undefined) {
       if (projection !== undefined) {
         const liveKey = projection.kbIds.join(',')
         if (liveKey !== override.baselineKey) {
           sessionBindingsOverride.delete(sessionId)
-          return projection.kbIds as KnowledgeBaseId[]
+          return pinEditor(projection.kbIds as KnowledgeBaseId[])
         }
       }
-      return override.kbIds
+      return pinEditor(override.kbIds)
     }
     if (projection !== undefined && projection.kbIds.length > 0) {
-      return projection.kbIds as KnowledgeBaseId[]
+      return pinEditor(projection.kbIds as KnowledgeBaseId[])
     }
-    return []
+    return editorKbId !== null ? [editorKbId] : []
   }
 
   if (typeof ctx.on === 'function') {

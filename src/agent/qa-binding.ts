@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type { SourceExtractorService } from '../extract/service.ts'
@@ -102,6 +103,36 @@ export function installMainChatQaBinding(ctx: Context, deps: QaBindingDeps): voi
   })
 
   ctx.inject(['systemPrompt'], (scope) => {
+    // Suppress DSH `client-ui-sidechat`'s read-only sidechat prompt (`sidechat:policy`) for KB editor sessions,
+    // which use `origin: 'side'` only to stay out of the main sidebar and ARE intended to edit notes and run tools.
+    if (typeof scope.on === 'function') {
+      type AssembleSection = { name?: string; text?: string; replacement?: string }
+      const clearSidechatPolicy = (
+        assembly: { readonly sections?: readonly AssembleSection[] } | undefined,
+        context: { readonly session?: Session } | undefined,
+      ): void => {
+        const session = context?.session
+        if (session === undefined || !Array.isArray(assembly?.sections)) return
+        if (deps.sessionState.stateOf(session).mode !== 'kb-editor') return
+        for (const section of assembly.sections) {
+          if (section.name === 'sidechat:policy') {
+            section.text = ''
+            section.replacement = ''
+          }
+        }
+      }
+      scope.on('system-prompt/assemble' as never, (async (
+        assembly: { readonly sections?: readonly AssembleSection[] },
+        context: { readonly session?: Session } | undefined,
+        next?: () => Promise<unknown>,
+      ) => {
+        clearSidechatPolicy(assembly, context)
+        const result = typeof next === 'function' ? await next() : assembly
+        clearSidechatPolicy(assembly, context)
+        return result
+      }) as never)
+    }
+
     scope.effect(() => scope.systemPrompt.context({
       name: 'oh-my-knowledge:context',
       order: 115,
@@ -120,14 +151,30 @@ export function installMainChatQaBinding(ctx: Context, deps: QaBindingDeps): voi
           }
           const lines = [
             '## Knowledge Base Editor Mode',
-            `Active knowledge base: "${kb.name}" (id: ${kb.id}, notes: ${kb.markdownCount}, read-only references: ${kb.sourceCount}).`,
+            `Active knowledge base (writable): "${kb.name}" (id: ${kb.id}, notes: ${kb.markdownCount}, read-only references: ${kb.sourceCount}).`,
             kb.tags.length > 0 ? `Tags: ${kb.tags.join(', ')}` : '',
             kb.description ? `Description: ${kb.description}` : '',
-            `Allowed suffixes for text editing (kb_create/kb_write/kb_edit): [${formatExtensionList(policy.aiEditExtensions)}] (binary formats are never text-editable).`,
-            `Allowed suffixes for moving/deleting (kb_move/kb_delete): [${formatExtensionList(policy.aiOrganizeExtensions)}] (kb_move preserves file extension; kb_delete requires confirmation).`,
+            'Prefer `kb_read` / `kb_list` / `kb_search` and `kb_create` / `kb_write` / `kb_edit` / `kb_move` / `kb_delete` when working with files in the active knowledge base so changes include diff previews, undo support, and suffix safeguards. Other available tools (skills, MCP, external plugins, web search, etc.) may be used freely as needed.',
+            `Allowed suffixes for kb_* text editing (kb_create/kb_write/kb_edit): [${formatExtensionList(policy.aiEditExtensions)}] (binary formats are never text-editable).`,
+            `Allowed suffixes for kb_* moving/deleting (kb_move/kb_delete): [${formatExtensionList(policy.aiOrganizeExtensions)}] (kb_move preserves file extension; kb_delete requires confirmation).`,
             'Read a document with `kb_read` before editing it with `kb_edit` or `kb_write`. Reference files (PDF/Word/Excel/CSV/PPT) cannot be text-edited directly; synthesize summaries into Markdown notes.',
             KB_MENTION_PROMPT_GUIDANCE,
           ].filter(Boolean)
+
+          const extraReferenceKbs = all.filter(
+            item => item.id !== state.editorKbId && state.kbIds.includes(item.id as KnowledgeBaseId),
+          )
+          if (extraReferenceKbs.length > 0) {
+            lines.push('### Additional Attached Knowledge Bases (Read-Only Reference)')
+            for (const refKb of extraReferenceKbs) {
+              lines.push(
+                `- "${refKb.name}" (id: ${refKb.id}${refKb.tags.length > 0 ? `, tags: [${refKb.tags.join(', ')}]` : ''}, notes: ${refKb.markdownCount}, references: ${refKb.sourceCount})${refKb.description ? `: ${refKb.description}` : ''}`,
+              )
+            }
+            lines.push(
+              'Cite reference passages with clickable links: `[Title](kb://<kbId>/<encodedPath>#L<line>)` for Markdown, `#page=<N>` for PDF/Word/PPT, `#sheet=<name>` for Excel, or `#row=<N>` for CSV/TSV.',
+            )
+          }
 
           if (state.editorContext !== null) {
             lines.push(

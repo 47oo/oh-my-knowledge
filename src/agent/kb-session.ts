@@ -40,10 +40,20 @@ interface AgentDefaultModelLike {
   }
 }
 
+interface AgentPresetsLike {
+  resolve(id?: string): Promise<{ readonly id: string }>
+  mount(ctx: Context, id?: string): Promise<{ readonly id: string }>
+}
+
+interface EditorPresetComposition {
+  readonly agentPreset?: string
+  readonly mount: (agentCtx: Context) => Promise<void>
+}
+
 /**
- * Manages isolated DSH Sessions (`origin: 'side'` on DSH >=0.2.3, omitted on DSH <=0.2.2;
- * `agentPreset: 'minimal'`) for the Knowledge Base page's right-side AI editing panel,
- * scoping Markdown-only write tools onto each editor agent's `agent.ctx`.
+ * Manages Knowledge Base AI editing Sessions (`origin: 'side'` on DSH >=0.2.3, omitted on DSH <=0.2.2)
+ * using DSH's default Agent preset so external plugins, skills, MCP, and standard tools work just like
+ * a regular new conversation, with KB write tools overlaid onto `agent.ctx`.
  */
 export class KbEditorSessionService {
   private activeByKb = new Map<KnowledgeBaseId, SessionId>()
@@ -147,6 +157,30 @@ export class KbEditorSessionService {
     }
   }
 
+  /**
+   * Mirror `ApiSessionAgentController.composeAgent(undefined)` so KB editor sessions mount
+   * the same default Agent preset (skills, MCP, external plugins, standard tools) as ordinary
+   * new conversations, falling back cleanly when a deployment composes no preset roster.
+   */
+  private async composeEditorPreset(): Promise<EditorPresetComposition> {
+    const presets = this.ctx.get('agentPresets' as never) as AgentPresetsLike | undefined
+    if (presets === undefined || typeof presets.resolve !== 'function' || typeof presets.mount !== 'function') {
+      return { mount: async () => {} }
+    }
+    try {
+      const resolved = await presets.resolve(undefined)
+      return {
+        agentPreset: resolved.id,
+        mount: async (agentCtx: Context) => {
+          await presets.mount(agentCtx, resolved.id)
+        },
+      }
+    } catch (error: unknown) {
+      this.ctx.logger?.warn?.('Could not resolve default agent preset for KB editor session; continuing with root composition', error)
+      return { mount: async () => {} }
+    }
+  }
+
   private attachEditorTools(agentCtx: Context, sessionId: SessionId, kbId: KnowledgeBaseId): void {
     if (this.attachedContexts.has(agentCtx)) return
     this.attachedContexts.add(agentCtx)
@@ -179,23 +213,8 @@ export class KbEditorSessionService {
       },
     })
     agentCtx.inject(['tools'], (scope) => {
-      // Isolate KB editor agents from preset shell/filesystem tools (such as `minimal`'s persistent-bash)
-      // while keeping the 4 read-only KB tools and this scope's own `.md`-only write tools.
-      try {
-        scope.effect(
-          () => scope.tools.restrict({ allow: ['kb_list', 'kb_search', 'kb_read', 'kb_render_page'] }),
-          'oh-my-knowledge: restrict editor inherited tools',
-        )
-      } catch (_unregisteredReadOnlyTools) {
-        try {
-          scope.effect(
-            () => scope.tools.restrict({ allow: [] }),
-            'oh-my-knowledge: restrict editor inherited tools',
-          )
-        } catch (_unscopedTestCtx) {
-          // Minimal unit-test agent contexts without scope metadata skip restriction.
-        }
-      }
+      // Overlay KB write tools without restricting inherited preset/plugin/skill/MCP tools
+      // so the KB AI editor has the full capabilities of a regular conversation.
       for (const tool of tools) {
         scope.effect(() => scope.tools.register(tool), `oh-my-knowledge: editor tool ${tool.name}`)
       }
@@ -267,11 +286,15 @@ export class KbEditorSessionService {
         if (agents !== undefined) {
           try {
             const agentOptions = this.resolveDefaultAgentOptions()
+            const preset = await this.composeEditorPreset()
             const resumed = await agents.resume({
               resumeSessionId: existingId,
               ...(agentOptions !== undefined ? { agentOptions } : {}),
-              setup: (agentCtx, agent) => {
+              setup: async (agentCtx, agent) => {
                 this.installEditorModelSelection(agentCtx)
+                // Always mount the current default preset on resume so legacy `minimal`
+                // KB editor sessions immediately gain external plugins, skills, and MCP tools.
+                await preset.mount(agentCtx)
                 this.attachEditorTools(agentCtx, agent.session.id, kbId)
               },
             })
@@ -297,7 +320,7 @@ export class KbEditorSessionService {
   }
 
   /**
-   * Create a brand new isolated side Session (`origin: 'side'`, `agentPreset: 'minimal'`) for editing a KB.
+   * Create a brand new side Session (`origin: 'side'`, default Agent preset) for editing a KB.
    * @param kbId - target knowledge base ID.
    * @returns newly created session ID and updated KB session history.
    */
@@ -324,6 +347,7 @@ export class KbEditorSessionService {
 
     const sessionId = `session-${randomUUID()}` as SessionId
     const agentOptions = this.resolveDefaultAgentOptions()
+    const preset = await this.composeEditorPreset()
     const createWithOrigin = (useSideOrigin: boolean) => agents.create({
       sessionId,
       ...(agentOptions !== undefined ? { agentOptions } : {}),
@@ -331,11 +355,12 @@ export class KbEditorSessionService {
         // DSH >=0.2.3 accepts 'side' to hide KB editor sessions from the main sidebar;
         // cast bridges older prebuilt @deepseek-ai/dsh-agent declarations that narrowed origin to 'subagent'.
         ...(useSideOrigin ? { origin: 'side' as never } : {}),
-        agentPreset: 'minimal',
+        ...(preset.agentPreset !== undefined ? { agentPreset: preset.agentPreset } : {}),
         cwd: kb.rootPath,
       },
-      setup: (agentCtx, agent) => {
+      setup: async (agentCtx, agent) => {
         this.installEditorModelSelection(agentCtx)
+        await preset.mount(agentCtx)
         this.deps.sessionState.markEditorSession(agent.session, kbId)
         this.attachEditorTools(agentCtx, agent.session.id, kbId)
       },

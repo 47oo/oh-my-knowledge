@@ -23,6 +23,8 @@ import {
   kbSessionContextRequestSchema,
   kbSessionRequestSchema,
   kbUpdateRequestSchema,
+  pluginUpdateCheckRequestSchema,
+  pluginUpdateStartRequestSchema,
   searchQueryRequestSchema,
   searchReindexRequestSchema,
   settingsUpdateRequestSchema,
@@ -53,6 +55,7 @@ import type { KnowledgeBaseRegistry } from './registry.ts'
 import type { KnowledgeSettingsStore } from './settings-store.ts'
 import { saveSourceFile, serveSourceFile } from './sources.ts'
 import type { KbUndoLog } from './undo-log.ts'
+import type { PluginUpdaterService } from './updater.ts'
 import type { KnowledgeWatcher } from './watcher.ts'
 
 export interface HostTransportDeps {
@@ -66,6 +69,7 @@ export interface HostTransportDeps {
   readonly sessionState: KbSessionStateService
   readonly kbSessions: KbEditorSessionService
   readonly undoLog: KbUndoLog
+  readonly updater?: PluginUpdaterService
   readonly events: KnowledgeEventBus
   readonly watcher: KnowledgeWatcher
   readonly onRegistryChanged?: () => void
@@ -416,6 +420,28 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
             },
           }
           return { ok: true, value }
+        }
+        case KB_RPC_METHODS.pluginUpdateCheck: {
+          const req = pluginUpdateCheckRequestSchema.parse(payload)
+          if (deps.updater === undefined) {
+            throw new KbError('kb/path-unavailable', 'Plugin updater service is not initialized')
+          }
+          const result = await deps.updater.checkUpdate({ force: req.force, signal })
+          return { ok: true, value: result }
+        }
+        case KB_RPC_METHODS.pluginUpdateStart: {
+          pluginUpdateStartRequestSchema.parse(payload)
+          if (deps.updater === undefined) {
+            throw new KbError('kb/path-unavailable', 'Plugin updater service is not initialized')
+          }
+          const status = await deps.updater.startUpdate()
+          return { ok: true, value: status }
+        }
+        case KB_RPC_METHODS.pluginUpdateStatus: {
+          if (deps.updater === undefined) {
+            throw new KbError('kb/path-unavailable', 'Plugin updater service is not initialized')
+          }
+          return { ok: true, value: await deps.updater.getStatus() }
         }
         default:
           return {

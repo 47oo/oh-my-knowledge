@@ -111,14 +111,19 @@ export function foldKbRecord(
   if (record.type === KB_RECORD_TYPES.bindings) {
     const parsed = bindingsRecordSchema.safeParse(record.data)
     if (!parsed.success) return state
-    const unique = [...new Set(parsed.data.kbIds)]
+    // In kb-editor mode, always keep the primary editorKbId pinned first while allowing extra read-only KBs.
+    const unique = state.mode === 'kb-editor' && state.editorKbId !== null
+      ? [state.editorKbId, ...new Set(parsed.data.kbIds.filter(id => id !== state.editorKbId))]
+      : [...new Set(parsed.data.kbIds)]
     if (sameStringArray(state.kbIds, unique)) return state
     return { ...state, kbIds: unique }
   }
   if (record.type === KB_RECORD_TYPES.editorSession) {
     const parsed = editorSessionRecordSchema.safeParse(record.data)
     if (!parsed.success) return state
-    const nextKbIds = [parsed.data.editorKbId]
+    const nextKbIds = state.mode === 'kb-editor' && state.editorKbId === parsed.data.editorKbId
+      ? [parsed.data.editorKbId, ...state.kbIds.filter(id => id !== parsed.data.editorKbId)]
+      : [parsed.data.editorKbId]
     if (
       state.mode === 'kb-editor'
       && state.editorKbId === parsed.data.editorKbId
@@ -253,10 +258,13 @@ export class KbSessionStateService {
    * @param kbIds - ordered attached KB identifiers.
    */
   setBindings(session: Session, kbIds: readonly KnowledgeBaseId[]): KbProjectionState {
-    const unique = [...new Set(kbIds.map(id => detachString(id)))]
+    const rawUnique = [...new Set(kbIds.map(id => detachString(id)))]
     // A live update supersedes the draft even if it clears an already empty projection.
     this.pendingBindings.delete(session.id)
     const current = this.stateOf(session)
+    const unique = current.mode === 'kb-editor' && current.editorKbId !== null
+      ? [current.editorKbId, ...rawUnique.filter(id => id !== current.editorKbId)]
+      : rawUnique
     if (sameStringArray(current.kbIds, unique)) return current
     this.records.appendPluginRecord(session, KB_RECORD_TYPES.bindings, { kbIds: unique })
     return this.stateOf(session)

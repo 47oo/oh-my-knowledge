@@ -13,6 +13,7 @@ import { createFileRegistryStore, KnowledgeBaseRegistry } from './host/registry.
 import { registerHostTransport } from './host/rpc.ts'
 import { KnowledgeSettingsStore } from './host/settings-store.ts'
 import { KbUndoLog } from './host/undo-log.ts'
+import { PluginUpdaterService } from './host/updater.ts'
 import { KnowledgeWatcher } from './host/watcher.ts'
 import { LocalKnowledgeIndex } from './search/local-index.ts'
 import type { DocPath } from './shared/types.ts'
@@ -56,6 +57,7 @@ export async function apply(ctx: Context, input: Partial<KnowledgePluginConfig> 
   const extractor = new SourceExtractorService(cacheDir, config, () => resolveOptionalOfficeKit(ctx))
   const searchIndex = new LocalKnowledgeIndex(registry, extractor)
   const undoLog = new KbUndoLog(cacheDir)
+  const updater = new PluginUpdaterService(ctx, { pluginVersion: PLUGIN_VERSION, storageDir })
   const sessionState = await KbSessionStateService.register(ctx)
 
   const events = new KnowledgeEventBus()
@@ -105,6 +107,7 @@ export async function apply(ctx: Context, input: Partial<KnowledgePluginConfig> 
   // then close watcher and event bus so in-flight tool writes settle while dependencies stay usable.
   ctx.effect(() => async () => {
     disposed = true
+    await updater.dispose()
     await kbSessions.disposeAll()
     await Promise.allSettled([...backgroundTasks])
     watcher.close()
@@ -122,6 +125,7 @@ export async function apply(ctx: Context, input: Partial<KnowledgePluginConfig> 
     sessionState,
     kbSessions,
     undoLog,
+    updater,
     events,
     watcher,
     onDocumentChanged: syncPath,

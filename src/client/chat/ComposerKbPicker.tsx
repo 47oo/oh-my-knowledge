@@ -134,18 +134,24 @@ export function ComposerKbPicker({
     }
   }, [open])
 
-  if (projection?.mode === 'kb-editor') return null
-
-  const attachedIds = (optimisticIds ?? (projection?.kbIds ?? [])) as KnowledgeBaseId[]
+  const isEditorMode = projection?.mode === 'kb-editor'
+  const editorKbId = (isEditorMode ? projection?.editorKbId : null) as KnowledgeBaseId | null
+  const rawAttachedIds = (optimisticIds ?? (projection?.kbIds ?? [])) as KnowledgeBaseId[]
+  const attachedIds = editorKbId !== null
+    ? [editorKbId, ...rawAttachedIds.filter(id => id !== editorKbId)]
+    : rawAttachedIds
   const attachedSet = new Set(attachedIds)
 
   const toggleKb = async (kbId: KnowledgeBaseId) => {
-    if (busy) return
+    if (busy || kbId === editorKbId) return
     setBusy(true)
     setErrorText(null)
-    const next = attachedSet.has(kbId)
+    const toggled = attachedSet.has(kbId)
       ? attachedIds.filter(id => id !== kbId)
       : [...attachedIds, kbId]
+    const next = editorKbId !== null
+      ? [editorKbId, ...toggled.filter(id => id !== editorKbId)]
+      : toggled
     try {
       const updated = await api.setSessionBindings(sessionId, next)
       const nextIds = updated.kbIds as KnowledgeBaseId[]
@@ -159,19 +165,20 @@ export function ComposerKbPicker({
     }
   }
 
-  const label = attachedIds.length > 0
-    ? t('chatKbAttachedCount', { count: attachedIds.length })
-    : t('chatKbButton')
+  const extraRefCount = editorKbId !== null ? attachedIds.filter(id => id !== editorKbId).length : attachedIds.length
+  const label = isEditorMode
+    ? (extraRefCount > 0 ? t('chatKbAttachedCount', { count: attachedIds.length }) : t('chatKbButton'))
+    : (attachedIds.length > 0 ? t('chatKbAttachedCount', { count: attachedIds.length }) : t('chatKbButton'))
 
   return (
     <div className={css.wrapper}>
       <button
         ref={triggerRef}
         type="button"
-        className={attachedIds.length > 0 ? `${css.trigger} ${css.triggerActive}` : css.trigger}
+        className={extraRefCount > 0 ? `${css.trigger} ${css.triggerActive}` : css.trigger}
         aria-expanded={open}
         aria-haspopup="dialog"
-        title={t('chatKbPickerTitle')}
+        title={isEditorMode ? t('chatKbEditorPickerTitle') : t('chatKbPickerTitle')}
         onClick={() => setOpen(prev => !prev)}
       >
         <KnowledgeGlyph size={14} />
@@ -184,9 +191,9 @@ export function ComposerKbPicker({
           className={css.popover}
           style={popoverStyle}
           role="dialog"
-          aria-label={t('chatKbPickerTitle')}
+          aria-label={isEditorMode ? t('chatKbEditorPickerTitle') : t('chatKbPickerTitle')}
         >
-          <div className={css.header}>{t('chatKbPickerTitle')}</div>
+          <div className={css.header}>{isEditorMode ? t('chatKbEditorPickerTitle') : t('chatKbPickerTitle')}</div>
           <div className={css.list}>
             {loading && items.length === 0 && (
               <div className={css.empty}>{t('statusChecking')}</div>
@@ -198,7 +205,8 @@ export function ComposerKbPicker({
               <div className={css.empty}>{t('chatKbPickerEmpty')}</div>
             )}
             {items.map((kb) => {
-              const checked = attachedSet.has(kb.id)
+              const isPinnedEditor = kb.id === editorKbId
+              const checked = isPinnedEditor || attachedSet.has(kb.id)
               const inventory = t('kbInventoryMeta', { notes: kb.markdownCount, files: kb.sourceCount })
               const tooltip = [
                 kb.name,
@@ -210,9 +218,9 @@ export function ComposerKbPicker({
                 <button
                   key={kb.id}
                   type="button"
-                  className={css.item}
+                  className={isPinnedEditor ? `${css.item} ${css.itemPinned}` : css.item}
                   title={tooltip}
-                  disabled={busy || !kb.available}
+                  disabled={busy || isPinnedEditor || !kb.available}
                   onClick={() => void toggleKb(kb.id)}
                 >
                   <input
@@ -225,6 +233,9 @@ export function ComposerKbPicker({
                   <span className={css.itemBody}>
                     <span className={css.itemTitleRow}>
                       <span className={css.itemName}>{kb.name}</span>
+                      {isPinnedEditor && (
+                        <span className={css.itemPinnedBadge}>{t('chatKbCurrentEditorBadge')}</span>
+                      )}
                       {kb.tags.length > 0 && (
                         <span className={css.itemTags}>
                           {kb.tags.slice(0, 3).map(tag => (

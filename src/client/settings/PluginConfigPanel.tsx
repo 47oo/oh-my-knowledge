@@ -10,6 +10,7 @@ import {
 import type { PluginSettingsSnapshot } from '../../shared/protocol.ts'
 import type { KnowledgeClientApi } from '../api.ts'
 import type { NS } from '../locales.ts'
+import { PluginUpdateCard } from './PluginUpdateModal.tsx'
 import css from './PluginConfigPanel.module.css'
 
 /** Slot contract matching `@deepseek-ai/dsh-client-ui-plugin-manager`'s `plugins.bundle.config` slot. */
@@ -175,11 +176,13 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
   }
 
   return (
-    <div className={css.card} data-omk-plugin-config="">
-      <div className={css.header}>
-        <h4 className={css.title}>{t('settingsTitle')}</h4>
-        <p className={css.subtitle}>{t('settingsSubtitle')}</p>
-      </div>
+    <div className={css.stack} data-omk-plugin-config="">
+      <PluginUpdateCard api={api} t={t} />
+      <div className={css.card}>
+        <div className={css.header}>
+          <h4 className={css.title}>{t('settingsTitle')}</h4>
+          <p className={css.subtitle}>{t('settingsSubtitle')}</p>
+        </div>
 
       {loading ? (
         <p className={css.loading} role="status">{t('settingsLoading')}</p>
@@ -282,6 +285,7 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
           </div>
         </>
       )}
+      </div>
     </div>
   )
 }

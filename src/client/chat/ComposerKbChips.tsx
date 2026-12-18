@@ -15,8 +15,8 @@ type ComposerKbChipsProps =
   & InjectFace<ChatKbInjected>
 
 /**
- * Removable attached-KB chips docked above the Main Chat composer.
- * Hidden when no KBs are attached or inside isolated KB-editor sessions.
+ * Removable attached-KB chips docked above the composer.
+ * In KB-editor sessions, renders chips for additional read-only reference KBs (excluding the active writable KB).
  */
 export function ComposerKbChips({
   sessionId,
@@ -32,7 +32,12 @@ export function ComposerKbChips({
   const [detaching, setDetaching] = useState(false)
   const detachingRef = useRef(false)
 
-  const attachedIds = (projection?.mode === 'kb-editor' ? [] : (projection?.kbIds ?? [])) as KnowledgeBaseId[]
+  const editorKbId = projection?.mode === 'kb-editor' ? (projection.editorKbId as KnowledgeBaseId | null) : null
+  const attachedIds = (
+    editorKbId !== null
+      ? (projection?.kbIds ?? []).filter(id => id !== editorKbId)
+      : (projection?.kbIds ?? [])
+  ) as KnowledgeBaseId[]
   const attachedKey = attachedIds.join(',')
 
   useEffect(() => {
@@ -58,7 +63,8 @@ export function ComposerKbChips({
     if (detachingRef.current) return
     detachingRef.current = true
     setDetaching(true)
-    const next = attachedIds.filter(id => id !== kbId)
+    const remaining = attachedIds.filter(id => id !== kbId)
+    const next = editorKbId !== null ? [editorKbId, ...remaining] : remaining
     void api.setSessionBindings(sessionId, next)
       .then((updated) => {
         onSessionBindingsChanged?.(sessionId, updated.kbIds as KnowledgeBaseId[])

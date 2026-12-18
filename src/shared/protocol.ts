@@ -48,6 +48,9 @@ export const KB_RPC_METHODS = {
   settingsGet: 'settings.get',
   settingsUpdate: 'settings.update',
   settingsReset: 'settings.reset',
+  pluginUpdateCheck: 'plugin.update.check',
+  pluginUpdateStart: 'plugin.update.start',
+  pluginUpdateStatus: 'plugin.update.status',
 } as const
 
 /** Structured error codes returned across Host RPC and Fetch boundaries. */
@@ -238,3 +241,62 @@ export const settingsResponseSchema = z.object({
 })
 
 export type PluginSettingsSnapshot = z.infer<typeof settingsResponseSchema>
+
+export const pluginUpdateSourceKindSchema = z.enum(['git', 'registry', 'local', 'unavailable'])
+export type PluginUpdateSourceKind = z.infer<typeof pluginUpdateSourceKindSchema>
+
+export const pluginUpdateCheckRequestSchema = z.object({
+  force: z.boolean().optional(),
+})
+
+export const pluginUpdateCheckResponseSchema = z.object({
+  packageName: z.string(),
+  currentVersion: z.string(),
+  currentCommit: z.string().nullable(),
+  sourceKind: pluginUpdateSourceKindSchema,
+  sourceLabel: z.string(),
+  sourceSpec: z.string().nullable(),
+  updateAvailable: z.boolean(),
+  canUpdate: z.boolean(),
+  latestVersion: z.string().nullable(),
+  latestCommit: z.string().nullable(),
+  targetSpec: z.string().nullable(),
+  checkedAt: z.number().int().nonnegative(),
+  fromCache: z.boolean(),
+  error: z.string().nullable(),
+})
+
+export type PluginUpdateCheckResult = z.infer<typeof pluginUpdateCheckResponseSchema>
+
+export const pluginUpdateStepSchema = z.enum([
+  'idle',
+  'checking',
+  'removing',
+  'installing',
+  'restoring',
+  'completed',
+  'restart-required',
+  'failed',
+])
+
+export type PluginUpdateStep = z.infer<typeof pluginUpdateStepSchema>
+
+export const pluginUpdateStartRequestSchema = z.object({})
+
+export const pluginUpdateStatusResponseSchema = z.object({
+  running: z.boolean(),
+  step: pluginUpdateStepSchema,
+  sourceKind: pluginUpdateSourceKindSchema,
+  fromVersion: z.string(),
+  fromCommit: z.string().nullable(),
+  toVersion: z.string().nullable(),
+  toCommit: z.string().nullable(),
+  logs: z.array(z.string()),
+  restartRequired: z.boolean(),
+  restoredPrevious: z.boolean(),
+  error: z.string().nullable(),
+  startedAt: z.number().int().nonnegative().nullable(),
+  finishedAt: z.number().int().nonnegative().nullable(),
+})
+
+export type PluginUpdateStatus = z.infer<typeof pluginUpdateStatusResponseSchema>

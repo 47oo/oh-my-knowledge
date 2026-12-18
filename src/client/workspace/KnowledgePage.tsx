@@ -8,6 +8,7 @@ import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, KnowledgeFileKind,
 import type { KnowledgeClientApi } from '../api.ts'
 import type { PickDirectory, SourceFileSaveResult } from '../desktop.ts'
 import type { NS } from '../locales.ts'
+import { PluginUpdateSidebarBar } from '../settings/PluginUpdateModal.tsx'
 import type { ActiveEditorSelection, KnowledgeFolderReveal, KnowledgeNavigationState, KnowledgeNavTarget } from '../store.ts'
 import { EditorPane } from './EditorPane.tsx'
 import type {} from './KbAiSidebar.tsx'
@@ -647,6 +648,7 @@ export function KnowledgePage({
             onEntryRenamed={(kbId, fromPath, toPath) => navActions.renamePath(kbId, fromPath, toPath)}
             onError={setErrorMessage}
           />
+          <PluginUpdateSidebarBar api={api} t={t} />
         </div>
         <main className={css.centerColumn}>
           {activeTarget === null || targetKb === null ? (

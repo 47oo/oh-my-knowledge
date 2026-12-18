@@ -216,7 +216,7 @@ describe('Code review security & lifecycle regressions', () => {
     }
   })
 
-  it('isolates KB editor agent tools via tools.restrict and wires kb_delete to ctx.approval', async () => {
+  it('overlays KB editor write tools without restricting inherited tools and wires kb_delete to ctx.approval', async () => {
     const kb = await registry.createManaged({ name: 'Isolated', initReadme: false })
     const root = new Context()
     const restrictions: unknown[] = []
@@ -233,7 +233,7 @@ describe('Code review security & lifecycle regressions', () => {
     const liveAgents = new Map<SessionId, { session: Session; ctx: Context }>()
     root.provide('agents', {
       get: (id: SessionId) => liveAgents.get(id),
-      create: async (opts: { sessionId: SessionId; setup?: (agentCtx: Context, agent: { session: Session; ctx: Context }) => void }) => {
+      create: async (opts: { sessionId: SessionId; setup?: (agentCtx: Context, agent: { session: Session; ctx: Context }) => Promise<void> | void }) => {
         const session = await createTestSession(opts.sessionId)
         const agentCtx = new Context()
         agentCtx.provide('tools' as never, {
@@ -248,7 +248,7 @@ describe('Code review security & lifecycle regressions', () => {
         } as never)
         const agent = { session, ctx: agentCtx }
         liveAgents.set(opts.sessionId, agent)
-        opts.setup?.(agentCtx, agent)
+        await opts.setup?.(agentCtx, agent)
         return {
           agent,
           dispose: async () => { liveAgents.delete(opts.sessionId) },
@@ -275,7 +275,8 @@ describe('Code review security & lifecycle regressions', () => {
       ctx.effect(() => () => svc.disposeAll())
     })
 
-    expect(restrictions.length).toBeGreaterThan(0)
+    // External plugins, skills, MCP, and standard preset tools stay unrestricted.
+    expect(restrictions).toEqual([])
     expect(registeredTools.has('kb_delete')).toBe(true)
 
     const { writeFile } = await import('node:fs/promises')
@@ -343,7 +344,7 @@ describe('Code review security & lifecycle regressions', () => {
         const session = await createTestSession(opts.sessionId, opts.meta)
         const agentCtx = new Context()
         const agent = { session, ctx: agentCtx }
-        opts.setup?.(agentCtx, agent)
+        await opts.setup?.(agentCtx, agent)
         legacyAgents.set(opts.sessionId, agent)
         return { agent, dispose: async () => { legacyAgents.delete(opts.sessionId) } }
       },
@@ -370,7 +371,7 @@ describe('Code review security & lifecycle regressions', () => {
       const firstAgent = legacyAgents.get(first.sessionId)
       expect(firstAgent).toBeDefined()
       expect(firstAgent!.session.header.origin).toBeUndefined()
-      expect(firstAgent!.session.header.agentPreset).toBe('minimal')
+      expect(firstAgent!.session.header.agentPreset).toBeUndefined()
       expect(sessionState.stateOf(firstAgent!.session).mode).toBe('kb-editor')
 
       // Subsequent createNew remembers that side origin is unsupported and skips the throwing attempt.
