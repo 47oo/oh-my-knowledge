@@ -24,6 +24,7 @@ import {
 import { SearchPanel } from './SearchPanel.tsx'
 import { SidebarTree } from './SidebarTree.tsx'
 import { SourcePreviewPane } from './SourcePreviewPane.tsx'
+import { pruneExpandedFoldersOnDelete, rewriteExpandedFoldersOnMove } from './tree-actions.ts'
 import css from './KnowledgePage.module.css'
 
 /** Narrow navigation action callbacks passed into {@link KnowledgePage}. */
@@ -142,6 +143,7 @@ export function KnowledgePage({
   const treeReqSeqRef = useRef<Map<KnowledgeBaseId, number>>(new Map())
   const kbListReqSeqRef = useRef(0)
   const lifecycleAbortRef = useRef<AbortController | null>(null)
+  const activeEditorFlushRef = useRef<(() => Promise<boolean>) | null>(null)
 
   const settlePendingDocRefresh = useCallback((seq: number, outcome: DocumentRefreshOutcome) => {
     const pending = pendingDocRefreshRef.current
@@ -591,6 +593,39 @@ export function KnowledgePage({
     void loadKbTree(kbId)
   }, [loadKbTree, navActions])
 
+  const handleRegisterEditorFlush = useCallback((flush: () => Promise<boolean>): (() => void) => {
+    activeEditorFlushRef.current = flush
+    return () => {
+      if (activeEditorFlushRef.current === flush) {
+        activeEditorFlushRef.current = null
+      }
+    }
+  }, [])
+
+  const handleBeforeEntryMove = useCallback(async (kbId: KnowledgeBaseId, path: DocPath): Promise<boolean> => {
+    const target = latestNavRef.current.activeTarget
+    if (
+      target === null
+      || target.fileKind !== 'markdown'
+      || target.kbId !== kbId
+      || (target.path !== path && !target.path.startsWith(`${path}/`))
+    ) {
+      return true
+    }
+    if (activeEditorFlushRef.current === null) return true
+    return await activeEditorFlushRef.current()
+  }, [])
+
+  const handleEntryDeleted = useCallback((kbId: KnowledgeBaseId, path: DocPath) => {
+    navActions.clearDeletedPath(kbId, path)
+    setExpandedFolders(prev => pruneExpandedFoldersOnDelete(prev, kbId, path))
+  }, [navActions])
+
+  const handleEntryRenamed = useCallback((kbId: KnowledgeBaseId, fromPath: DocPath, toPath: DocPath) => {
+    navActions.renamePath(kbId, fromPath, toPath)
+    setExpandedFolders(prev => rewriteExpandedFoldersOnMove(prev, kbId, fromPath, toPath))
+  }, [navActions])
+
   const handleRefreshKbTree = useCallback(async (kbId: KnowledgeBaseId) => {
     await loadKbTree(kbId)
   }, [loadKbTree])
@@ -644,8 +679,9 @@ export function KnowledgePage({
             onRefreshAll={handleRefreshAll}
             onRefreshKb={handleRefreshKb}
             onKbRemoved={kbId => navActions.clearRemovedKb(kbId)}
-            onEntryDeleted={(kbId, path) => navActions.clearDeletedPath(kbId, path)}
-            onEntryRenamed={(kbId, fromPath, toPath) => navActions.renamePath(kbId, fromPath, toPath)}
+            onBeforeEntryMove={handleBeforeEntryMove}
+            onEntryDeleted={handleEntryDeleted}
+            onEntryRenamed={handleEntryRenamed}
             onError={setErrorMessage}
           />
           <PluginUpdateSidebarBar api={api} t={t} />
@@ -681,6 +717,7 @@ export function KnowledgePage({
               onRefreshDoc={() => void handleRefreshActiveDoc()}
               onRefreshSettled={settlePendingDocRefresh}
               onFileDeleted={handleTargetFileDeleted}
+              onRegisterFlushSave={handleRegisterEditorFlush}
               onSelectionChange={sel => navActions.setSelection(sel)}
               onOpenInternalLink={target => navActions.openTarget({
                 kbId: activeTarget.kbId,

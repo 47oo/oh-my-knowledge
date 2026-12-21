@@ -46,6 +46,8 @@ export interface EditorPaneProps {
   readonly onRefreshDoc?: () => void
   readonly onRefreshSettled?: (seq: number, outcome: DocumentRefreshOutcome) => void
   readonly onFileDeleted?: (kbId: KnowledgeBaseId, path: DocPath) => void
+  /** Register an async pre-move flush callback returning `true` only when no unsaved edits or conflict remain. */
+  readonly onRegisterFlushSave?: (flush: () => Promise<boolean>) => () => void
   readonly onSelectionChange: (selection: ActiveEditorSelection | null) => void
   readonly onOpenInternalLink: (target: ResolvedInternalLink) => void
   readonly onError: (message: string) => void
@@ -110,6 +112,7 @@ export function EditorPane({
   onRefreshDoc,
   onRefreshSettled,
   onFileDeleted,
+  onRegisterFlushSave,
   onSelectionChange,
   onOpenInternalLink,
   onError,
@@ -127,6 +130,7 @@ export function EditorPane({
   const mountedRef = useRef(true)
   const dirtyRef = useRef(false)
   const inFlightSaveRef = useRef(false)
+  const inFlightSavePromiseRef = useRef<Promise<boolean> | null>(null)
   const versionRef = useRef<DocVersion | undefined>(undefined)
   const contentRef = useRef('')
   const saveStateRef = useRef<EditorSaveState>(saveState)
@@ -274,65 +278,107 @@ export function EditorPane({
     }
   }, [refreshRequest, kbId, docPath, reconcileWithDisk])
 
-  const performSave = useCallback(async (forceOverwrite = false) => {
-    if ((!dirtyRef.current && !forceOverwrite) || inFlightSaveRef.current) return
+  const performSave = useCallback(async (forceOverwrite = false): Promise<boolean> => {
+    if ((!dirtyRef.current && !forceOverwrite) || inFlightSaveRef.current) {
+      return !dirtyRef.current && saveStateRef.current.status !== 'conflict'
+    }
     const submittedContent = contentRef.current
     const currentState = saveStateRef.current
     const recreateDeleted = forceOverwrite
       && currentState.status === 'conflict'
       && currentState.conflict.reason === 'deleted'
     inFlightSaveRef.current = true
-    setSaveState({ status: 'saving' })
-    try {
-      let saved
-      if (recreateDeleted) {
-        saved = await api.createMarkdown(kbId, docPath, submittedContent)
-      } else {
-        saved = await api.saveMarkdown(
-          kbId,
-          docPath,
-          submittedContent,
-          forceOverwrite ? undefined : versionRef.current,
-        )
-      }
-      versionRef.current = saved.version
-      if (!mountedRef.current) {
-        // If user edited further while this save was in flight before unmounting, persist the latest text once.
-        if (contentRef.current !== submittedContent) {
-          void api.saveMarkdown(kbId, docPath, contentRef.current, saved.version).catch(() => undefined)
+    const savingState: EditorSaveState = { status: 'saving' }
+    saveStateRef.current = savingState
+    setSaveState(savingState)
+    const runSave = async (): Promise<boolean> => {
+      try {
+        let saved
+        if (recreateDeleted) {
+          saved = await api.createMarkdown(kbId, docPath, submittedContent)
+        } else {
+          saved = await api.saveMarkdown(
+            kbId,
+            docPath,
+            submittedContent,
+            forceOverwrite ? undefined : versionRef.current,
+          )
         }
-        return
-      }
-      setVersion(saved.version)
-      if (contentRef.current === submittedContent) {
-        dirtyRef.current = false
-        setSaveState({ status: 'saved' })
-      } else {
+        versionRef.current = saved.version
+        if (!mountedRef.current) {
+          // If user edited further while this save was in flight before unmounting, persist the latest text once.
+          if (contentRef.current !== submittedContent) {
+            void api.saveMarkdown(kbId, docPath, contentRef.current, saved.version).catch(() => undefined)
+          }
+          return true
+        }
+        setVersion(saved.version)
+        if (contentRef.current === submittedContent) {
+          dirtyRef.current = false
+          const savedState: EditorSaveState = { status: 'saved' }
+          saveStateRef.current = savedState
+          setSaveState(savedState)
+          return true
+        }
         // Newer keystrokes arrived while this save was in flight; keep dirty so the next auto-save flushes them.
         dirtyRef.current = true
-        setSaveState({ status: 'dirty' })
+        const dirtyState: EditorSaveState = { status: 'dirty' }
+        saveStateRef.current = dirtyState
+        setSaveState(dirtyState)
+        return false
+      } catch (error: unknown) {
+        if (!mountedRef.current) return false
+        if (isDocNotFoundError(error)) {
+          const deletedConflict: EditorSaveState = { status: 'conflict', conflict: { reason: 'deleted' } }
+          saveStateRef.current = deletedConflict
+          setSaveState(deletedConflict)
+          return false
+        }
+        if (error instanceof KbClientError && error.code === 'doc/version-conflict') {
+          const currentContent = typeof error.details.currentContent === 'string' ? error.details.currentContent : ''
+          const currentVersion = typeof error.details.currentVersion === 'string'
+            ? (error.details.currentVersion as DocVersion)
+            : undefined
+          const disk = currentVersion !== undefined ? { content: currentContent, version: currentVersion } : null
+          const modifiedConflict: EditorSaveState = { status: 'conflict', conflict: { reason: 'modified', disk } }
+          saveStateRef.current = modifiedConflict
+          setSaveState(modifiedConflict)
+          return false
+        }
+        const retryDirty: EditorSaveState = { status: 'dirty' }
+        saveStateRef.current = retryDirty
+        setSaveState(retryDirty)
+        onErrorRef.current(error instanceof Error ? error.message : String(error))
+        return false
+      } finally {
+        inFlightSaveRef.current = false
+        inFlightSavePromiseRef.current = null
       }
-    } catch (error: unknown) {
-      if (!mountedRef.current) return
-      if (isDocNotFoundError(error)) {
-        setSaveState({ status: 'conflict', conflict: { reason: 'deleted' } })
-        return
-      }
-      if (error instanceof KbClientError && error.code === 'doc/version-conflict') {
-        const currentContent = typeof error.details.currentContent === 'string' ? error.details.currentContent : ''
-        const currentVersion = typeof error.details.currentVersion === 'string'
-          ? (error.details.currentVersion as DocVersion)
-          : undefined
-        const disk = currentVersion !== undefined ? { content: currentContent, version: currentVersion } : null
-        setSaveState({ status: 'conflict', conflict: { reason: 'modified', disk } })
-        return
-      }
-      setSaveState({ status: 'dirty' })
-      onErrorRef.current(error instanceof Error ? error.message : String(error))
-    } finally {
-      inFlightSaveRef.current = false
     }
+    const promise = runSave()
+    inFlightSavePromiseRef.current = promise
+    return await promise
   }, [api, kbId, docPath])
+
+  useEffect(() => {
+    if (onRegisterFlushSave === undefined) return
+    const isCleanlySaved = (): boolean => !dirtyRef.current && saveStateRef.current.status !== 'conflict'
+    const flush = async (): Promise<boolean> => {
+      if (inFlightSavePromiseRef.current !== null) {
+        const prevOk = await inFlightSavePromiseRef.current
+        if (!prevOk && !dirtyRef.current) return false
+      }
+      if (saveStateRef.current.status === 'conflict') {
+        return false
+      }
+      if (dirtyRef.current) {
+        const savedOk = await performSave(false)
+        if (!savedOk) return false
+      }
+      return isCleanlySaved()
+    }
+    return onRegisterFlushSave(flush)
+  }, [onRegisterFlushSave, performSave])
 
   // Debounced auto-save (800ms after last edit)
   useEffect(() => {
