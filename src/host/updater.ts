@@ -24,8 +24,6 @@ const MAX_LOG_LINES = 60
 /** Default cooldown window for background update checks (1 hour). */
 export const UPDATE_CHECK_COOLDOWN_MS = 60 * 60 * 1000
 
-const ROOT_JOB_SYMBOL = Symbol.for('oh-my-knowledge.rootActiveUpdateJob.v1')
-
 interface DshBundleInfoLike {
   readonly name: string
   readonly version?: string
@@ -127,24 +125,6 @@ interface PersistedUpdateFile {
     readonly cachedAt: number
   }
   readonly lastStatus?: PluginUpdateStatus
-}
-
-interface RootContextWithActiveJob extends Context {
-  [ROOT_JOB_SYMBOL]?: MutableUpdateJobState
-}
-
-function getRootActiveJob(ctx: Context): MutableUpdateJobState | undefined {
-  const root = ((ctx as { root?: Context }).root ?? ctx) as RootContextWithActiveJob
-  return root[ROOT_JOB_SYMBOL]
-}
-
-function setRootActiveJob(rootCtx: Context, state: MutableUpdateJobState | undefined): void {
-  const target = rootCtx as RootContextWithActiveJob
-  if (state === undefined) {
-    delete target[ROOT_JOB_SYMBOL]
-  } else {
-    target[ROOT_JOB_SYMBOL] = state
-  }
 }
 
 function cloneJobStatus(state: MutableUpdateJobState): PluginUpdateStatus {
@@ -450,7 +430,7 @@ async function defaultResolveGitHead(parsed: ParsedGitSpec, signal?: AbortSignal
 /**
  * Host service that detects how `oh-my-knowledge` was installed (Git/GitHub, npm registry, or local path),
  * checks for newer commits/versions with a 1-hour persisted cooldown cache, and orchestrates Host-authoritative
- * self-updates through DSH's built-in `pluginManager` with Cordis root-scoped lifecycle cleanup.
+ * self-updates through DSH's built-in `pluginManager` with scoped Cordis lifecycle cleanup and disk-backed status.
  */
 export class PluginUpdaterService {
   private readonly pluginVersion: string
@@ -461,6 +441,8 @@ export class PluginUpdaterService {
   private readonly readLockfileCommit: (profileDir: string) => Promise<string | null>
   private readonly pluginAbort = new AbortController()
   private readonly activeChecks = new Set<Promise<unknown>>()
+  private activeJob: MutableUpdateJobState | undefined
+  private startingUpdate: Promise<PluginUpdateStatus> | undefined
   private inflightCheck: Promise<PluginUpdateCheckResult> | undefined
   private memoryCache: { readonly result: PluginUpdateCheckResult; readonly cachedAt: number } | undefined
   private persistQueue: Promise<unknown> = Promise.resolve()
@@ -765,11 +747,10 @@ export class PluginUpdaterService {
     }
   }
 
-  /** Return the current or most recent self-update status (reading root-scoped live state or persisted record). */
+  /** Return the current or most recent self-update status (reading instance live state or persisted record). */
   async getStatus(): Promise<PluginUpdateStatus> {
-    const live = getRootActiveJob(this.ctx)
-    if (live !== undefined) {
-      return cloneJobStatus(live)
+    if (this.activeJob !== undefined) {
+      return cloneJobStatus(this.activeJob)
     }
     const persisted = await readPersistedFile(this.statePath)
     if (persisted.lastStatus !== undefined) {
@@ -798,15 +779,30 @@ export class PluginUpdaterService {
    * rather than trusted from client RPC arguments.
    */
   async startUpdate(): Promise<PluginUpdateStatus> {
-    const live = getRootActiveJob(this.ctx)
-    if (live !== undefined && live.running) {
-      return cloneJobStatus(live)
+    this.pluginAbort.signal.throwIfAborted()
+    if (this.activeJob !== undefined && this.activeJob.running) {
+      return cloneJobStatus(this.activeJob)
     }
+    if (this.startingUpdate !== undefined) {
+      return await this.startingUpdate
+    }
+    const starting = this.startUpdateOnce()
+    this.startingUpdate = starting
+    try {
+      return await starting
+    } finally {
+      if (this.startingUpdate === starting) {
+        this.startingUpdate = undefined
+      }
+    }
+  }
 
+  private async startUpdateOnce(): Promise<PluginUpdateStatus> {
     let check = await this.checkUpdate({ force: false })
     if (check.error !== null || (check.sourceKind !== 'local' && check.sourceKind !== 'unavailable' && !check.canUpdate)) {
       check = await this.checkUpdate({ force: true })
     }
+    this.pluginAbort.signal.throwIfAborted()
 
     const manager = this.getPluginManager()
     if (manager === undefined || check.sourceKind === 'unavailable' || check.sourceKind === 'local') {
@@ -875,7 +871,6 @@ export class PluginUpdaterService {
       return failedState
     }
 
-    const rootCtx = (this.ctx as { root?: Context }).root ?? this.ctx
     const state: MutableUpdateJobState = {
       running: true,
       step: 'checking',
@@ -891,11 +886,17 @@ export class PluginUpdaterService {
       startedAt: this.now(),
       finishedAt: null,
     }
-    setRootActiveJob(rootCtx, state)
+    this.pluginAbort.signal.throwIfAborted()
+    this.activeJob = state
+    const clearActiveJob = () => {
+      if (this.activeJob === state) {
+        this.activeJob = undefined
+      }
+    }
 
     const hasHmr = this.hasHmr()
     const nowFn = this.now
-    const statePath = this.statePath
+    const enqueuePersist = (update: (prev: PersistedUpdateFile) => PersistedUpdateFile) => this.enqueuePersist(update)
     const rollbackSpec = (() => {
       if (check.sourceKind !== 'git') return check.sourceSpec
       if (check.sourceSpec !== null && check.currentCommit !== null) {
@@ -906,12 +907,13 @@ export class PluginUpdaterService {
     })()
 
     this.memoryCache = undefined
-    void runRootScopedUpdate({
+    void runScopedUpdate({
       state,
       manager,
       hasHmr,
-      rootCtx,
-      statePath,
+      ctx: this.ctx,
+      clearActiveJob,
+      enqueuePersist,
       nowFn,
       targetSpec,
       targetVersion,
@@ -922,20 +924,20 @@ export class PluginUpdaterService {
   }
 }
 
-async function runRootScopedUpdate(params: {
+async function runScopedUpdate(params: {
   readonly state: MutableUpdateJobState
   readonly manager: DshPluginManagerLike
   readonly hasHmr: boolean
-  readonly rootCtx: Context
-  readonly statePath: string
+  readonly ctx: Context
+  readonly clearActiveJob: () => void
+  readonly enqueuePersist: (update: (prev: PersistedUpdateFile) => PersistedUpdateFile) => Promise<void>
   readonly nowFn: () => number
   readonly targetSpec: string | null
   readonly targetVersion: string | null
   readonly rollbackSpec: string | null
 }): Promise<void> {
-  const { state, manager, hasHmr, rootCtx, statePath, nowFn, targetSpec, targetVersion, rollbackSpec } = params
+  const { state, manager, hasHmr, ctx, clearActiveJob, enqueuePersist, nowFn, targetSpec, targetVersion, rollbackSpec } = params
 
-  let persistChain: Promise<void> = Promise.resolve()
   const persistState = (
     clearCheckCache = false,
     overrides?: Partial<PluginUpdateStatus>,
@@ -944,41 +946,25 @@ async function runRootScopedUpdate(params: {
       ...cloneJobStatus(state),
       ...overrides,
     }
-    persistChain = persistChain.then(async () => {
-      const prev = await readPersistedFile(statePath)
-      const next: PersistedUpdateFile = {
-        version: 1,
-        ...(!clearCheckCache && prev.checkCache !== undefined ? { checkCache: prev.checkCache } : {}),
-        lastStatus: snapshot,
-      }
-      await writePersistedFile(statePath, next)
-    })
-    return persistChain
+    return enqueuePersist(prev => ({
+      version: 1,
+      ...(!clearCheckCache && prev.checkCache !== undefined ? { checkCache: prev.checkCache } : {}),
+      lastStatus: snapshot,
+    }))
   }
 
-  // Bind cleanup to `rootCtx.effect` so the listener and root slot always reverse if the Host shuts down.
-  let disposeRootEffect: (() => void) | undefined
-  if (typeof rootCtx.effect === 'function') {
-    try {
-      disposeRootEffect = rootCtx.effect(() => {
-        const offLog = typeof rootCtx.on === 'function'
-          ? rootCtx.on('plugin-manager/install-log' as never, ((chunk: { readonly text?: string }) => {
-            if (typeof chunk?.text === 'string') {
-              appendLog(state, chunk.text)
-            }
-          }) as never)
-          : undefined
-        return () => {
-          offLog?.()
-          if (getRootActiveJob(rootCtx) === state) {
-            setRootActiveJob(rootCtx, undefined)
-          }
-        }
-      }, 'oh-my-knowledge: self-update observer')
-    } catch {
-      disposeRootEffect = undefined
+  // Bind cleanup to `ctx.effect` and observe host-wide install logs via `{ global: true }` without touching Cordis root.
+  const disposeObserverEffect = ctx.effect(() => {
+    const offLog = ctx.on('plugin-manager/install-log' as never, ((chunk: { readonly text?: string }) => {
+      if (typeof chunk?.text === 'string') {
+        appendLog(state, chunk.text)
+      }
+    }) as never, { global: true })
+    return () => {
+      offLog()
+      clearActiveJob()
     }
-  }
+  }, 'oh-my-knowledge: self-update observer')
 
   let clearCacheOnFinish = false
 
@@ -1094,9 +1080,7 @@ async function runRootScopedUpdate(params: {
     // so observers and teardown never race with the final atomic write.
     await persistState(clearCacheOnFinish, { running: false, finishedAt })
     state.running = false
-    disposeRootEffect?.()
-    if (getRootActiveJob(rootCtx) === state) {
-      setRootActiveJob(rootCtx, undefined)
-    }
+    disposeObserverEffect()
+    clearActiveJob()
   }
 }

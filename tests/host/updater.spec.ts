@@ -377,4 +377,65 @@ describe('PluginUpdaterService', () => {
     expect(regStatus.step).toBe('completed')
     expect(updateBundleSpy).toHaveBeenCalledWith('oh-my-knowledge', '0.1.5')
   })
+
+  it('runs status checks, deduplicates concurrent starts, and cleans up install-log listeners inside a scoped Cordis plugin context', async (t) => {
+    const root = new Context()
+    t.onTestFinished(() => root.fiber.dispose())
+    const calls: string[] = []
+    const headGate = Promise.withResolvers<{ commit: string; version: string }>()
+    const manager: DshPluginManagerLike = {
+      listBundles: async () => [{
+        name: 'oh-my-knowledge',
+        version: '0.1.2',
+        installed: true,
+        source: `github:47oo/oh-my-knowledge#${SHA_OLD}`,
+      }],
+      removeBundle: async (name) => {
+        calls.push(`remove:${name}`)
+        return { application: 'applied' }
+      },
+      installBundle: async (spec) => {
+        calls.push(`install:${spec}`)
+        root.emit('plugin-manager/install-log' as never, { text: 'installing new commit' } as never)
+        return { application: 'applied' }
+      },
+    }
+    root.provide('pluginManager' as never, manager as never)
+    root.provide('hmr' as never, {} as never)
+
+    let scopedUpdater: PluginUpdaterService | undefined
+    await root.plugin({
+      name: 'scoped-updater-test',
+      inject: [],
+      apply(ctx) {
+        scopedUpdater = new PluginUpdaterService(ctx, {
+          pluginVersion: '0.1.2',
+          storageDir: join(tmpDir, 'scoped-plugin'),
+          resolveGitHead: () => headGate.promise,
+        })
+      },
+    })
+
+    expect(scopedUpdater).toBeDefined()
+    const initialStatus = await scopedUpdater!.getStatus()
+    expect(initialStatus.step).toBe('idle')
+
+    const startA = scopedUpdater!.startUpdate()
+    const startB = scopedUpdater!.startUpdate()
+    headGate.resolve({ commit: SHA_NEW, version: '0.1.3' })
+    await Promise.all([startA, startB])
+
+    const finalStatus = await waitForIdle(scopedUpdater!)
+    expect(finalStatus.step).toBe('completed')
+    expect(finalStatus.logs.some(line => line.includes('installing new commit'))).toBe(true)
+    expect(calls).toEqual([
+      'remove:oh-my-knowledge',
+      `install:github:47oo/oh-my-knowledge#${SHA_NEW}`,
+    ])
+
+    // Verify ctx.effect reversed the global install-log listener upon completion.
+    root.emit('plugin-manager/install-log' as never, { text: 'stale log after completion' } as never)
+    const afterStatus = await scopedUpdater!.getStatus()
+    expect(afterStatus.logs.some(line => line.includes('stale log after completion'))).toBe(false)
+  })
 })
