@@ -14,6 +14,7 @@ import {
   type SourceRefreshRequest,
 } from './refresh-helpers.ts'
 import { TableViewer } from './TableViewer.tsx'
+import { VersionHistoryModal } from './VersionHistoryModal.tsx'
 import css from './SourcePreviewPane.module.css'
 
 export interface SourcePreviewPaneProps {
@@ -92,6 +93,8 @@ export function SourcePreviewPane({
   const [desktopPdfBlobUrl, setDesktopPdfBlobUrl] = useState<string | null>(null)
   const [pdfLoading, setPdfLoading] = useState<boolean>(() => desktopScheme && (isPdfNative || isOfficeDoc))
   const [saving, setSaving] = useState<boolean>(false)
+  const [showHistory, setShowHistory] = useState<boolean>(false)
+  const [restoreSeq, setRestoreSeq] = useState<number>(0)
   const saveAbortRef = useRef<AbortController | null>(null)
   const onFileDeletedRef = useRef(onFileDeleted)
   onFileDeletedRef.current = onFileDeleted
@@ -111,7 +114,8 @@ export function SourcePreviewPane({
   const matchedRefreshSeq = refreshRequest !== null && refreshRequest.kbId === kbId && refreshRequest.path === path
     ? refreshRequest.seq
     : 0
-  const cacheTag = matchedRefreshSeq > 0 ? String(matchedRefreshSeq) : undefined
+  const effectiveRefreshSeq = matchedRefreshSeq + restoreSeq
+  const cacheTag = effectiveRefreshSeq > 0 ? String(effectiveRefreshSeq) : undefined
 
   useEffect(() => {
     const controller = new AbortController()
@@ -257,7 +261,7 @@ export function SourcePreviewPane({
           path={path}
           initialSheet={targetSheet}
           highlightRow={targetRow}
-          refreshSignal={matchedRefreshSeq}
+          refreshSignal={effectiveRefreshSeq}
           t={t}
           onFileDeleted={onFileDeleted}
           onError={onError}
@@ -323,6 +327,13 @@ export function SourcePreviewPane({
             {saveButtonLabel}
           </Button>
           <Button
+            variant={showHistory ? 'outline' : 'ghost'}
+            data-omk-history-btn=""
+            onClick={() => setShowHistory(true)}
+          >
+            {t('versionHistory')}
+          </Button>
+          <Button
             variant="primary"
             onClick={() => onCreateNoteWithAi(t('sourceCreateNotePrompt', { path }))}
           >
@@ -343,6 +354,21 @@ export function SourcePreviewPane({
       )}
 
       {renderPreviewBody()}
+
+      <VersionHistoryModal
+        open={showHistory}
+        api={api}
+        kbId={kbId}
+        path={path}
+        canSaveAs={canSaveAs}
+        onSaveSourceFile={onSaveSourceFile}
+        onRestored={() => {
+          setRestoreSeq(n => n + 1)
+          onRefreshDoc?.()
+        }}
+        onClose={() => setShowHistory(false)}
+        t={t}
+      />
     </div>
   )
 }

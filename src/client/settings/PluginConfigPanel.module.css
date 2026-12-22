@@ -98,6 +98,18 @@
   font-weight: 500;
 }
 
+.sectionDivider {
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  padding-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.maxVersionsInput {
+  max-width: 140px;
+}
+
 .footer {
   display: flex;
   align-items: center;

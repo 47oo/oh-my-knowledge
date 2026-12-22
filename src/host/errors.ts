@@ -65,6 +65,7 @@ function mapKbCodeToToolCode(code: KbErrorCode): KbToolErrorCode {
     case 'doc/not-found':
     case 'asset/not-found':
     case 'edit/not-found':
+    case 'version/not-found':
       return 'KB_DOC_NOT_FOUND'
     case 'doc/already-exists':
       return 'KB_DOC_ALREADY_EXISTS'
@@ -77,6 +78,7 @@ function mapKbCodeToToolCode(code: KbErrorCode): KbToolErrorCode {
       return 'KB_INVALID_EXTENSION'
     case 'asset/too-large':
     case 'source/too-large':
+    case 'version/too-large':
       return 'KB_FILE_TOO_LARGE'
     case 'edit/backup-failed':
       return 'KB_UNDO_FAILED'
@@ -133,6 +135,7 @@ export function httpStatusForKbError(code: KbErrorCode): number {
     case 'doc/not-found':
     case 'asset/not-found':
     case 'edit/not-found':
+    case 'version/not-found':
       return 404
     case 'doc/already-exists':
     case 'doc/version-conflict':
@@ -140,6 +143,7 @@ export function httpStatusForKbError(code: KbErrorCode): number {
       return 409
     case 'asset/too-large':
     case 'source/too-large':
+    case 'version/too-large':
       return 413
     case 'asset/unsupported-type':
     case 'source/unsupported-type':

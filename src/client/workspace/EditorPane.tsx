@@ -18,6 +18,7 @@ import {
   type EditorConflictState,
   type EditorSaveState,
 } from './refresh-helpers.ts'
+import { VersionHistoryModal } from './VersionHistoryModal.tsx'
 import { WysiwygEditor } from './WysiwygEditor.tsx'
 import css from './EditorPane.module.css'
 
@@ -135,6 +136,7 @@ export function EditorPane({
     targetLine !== undefined ? { line: targetLine, seq: 1 } : undefined,
   )
   const [assetRefreshSeq, setAssetRefreshSeq] = useState(0)
+  const [showHistory, setShowHistory] = useState(false)
   const [loading, setLoading] = useState(true)
 
   const mountedRef = useRef(true)
@@ -288,8 +290,12 @@ export function EditorPane({
     }
   }, [refreshRequest, kbId, docPath, reconcileWithDisk])
 
-  const performSave = useCallback(async (forceOverwrite = false): Promise<boolean> => {
-    if ((!dirtyRef.current && !forceOverwrite) || inFlightSaveRef.current) {
+  const performSave = useCallback(async (
+    forceOverwrite = false,
+    saveOrigin: 'auto' | 'manual' = 'auto',
+  ): Promise<boolean> => {
+    const manualCheckpointOnClean = saveOrigin === 'manual' && saveStateRef.current.status !== 'conflict'
+    if ((!dirtyRef.current && !forceOverwrite && !manualCheckpointOnClean) || inFlightSaveRef.current) {
       return !dirtyRef.current && saveStateRef.current.status !== 'conflict'
     }
     const submittedContent = contentRef.current
@@ -312,13 +318,15 @@ export function EditorPane({
             docPath,
             submittedContent,
             forceOverwrite ? undefined : versionRef.current,
+            undefined,
+            { saveOrigin },
           )
         }
         versionRef.current = saved.version
         if (!mountedRef.current) {
           // If user edited further while this save was in flight before unmounting, persist the latest text once.
           if (contentRef.current !== submittedContent) {
-            void api.saveMarkdown(kbId, docPath, contentRef.current, saved.version).catch(() => undefined)
+            void api.saveMarkdown(kbId, docPath, contentRef.current, saved.version, undefined, { saveOrigin: 'auto' }).catch(() => undefined)
           }
           return true
         }
@@ -370,41 +378,47 @@ export function EditorPane({
     return await promise
   }, [api, kbId, docPath])
 
+  const flushPendingSave = useCallback(async (): Promise<boolean> => {
+    const isCleanlySaved = (): boolean => !dirtyRef.current && saveStateRef.current.status !== 'conflict'
+    if (inFlightSavePromiseRef.current !== null) {
+      const prevOk = await inFlightSavePromiseRef.current
+      if (!prevOk && !dirtyRef.current) return false
+    }
+    if (saveStateRef.current.status === 'conflict') {
+      return false
+    }
+    if (dirtyRef.current) {
+      const savedOk = await performSave(false, 'auto')
+      if (!savedOk) return false
+    }
+    return isCleanlySaved()
+  }, [performSave])
+
+  const flushBeforeVersionAction = useCallback(async (): Promise<{ readonly ok: boolean; readonly version?: string }> => {
+    const ok = await flushPendingSave()
+    return { ok, version: versionRef.current }
+  }, [flushPendingSave])
+
   useEffect(() => {
     if (onRegisterFlushSave === undefined) return
-    const isCleanlySaved = (): boolean => !dirtyRef.current && saveStateRef.current.status !== 'conflict'
-    const flush = async (): Promise<boolean> => {
-      if (inFlightSavePromiseRef.current !== null) {
-        const prevOk = await inFlightSavePromiseRef.current
-        if (!prevOk && !dirtyRef.current) return false
-      }
-      if (saveStateRef.current.status === 'conflict') {
-        return false
-      }
-      if (dirtyRef.current) {
-        const savedOk = await performSave(false)
-        if (!savedOk) return false
-      }
-      return isCleanlySaved()
-    }
-    return onRegisterFlushSave(flush)
-  }, [onRegisterFlushSave, performSave])
+    return onRegisterFlushSave(flushPendingSave)
+  }, [onRegisterFlushSave, flushPendingSave])
 
   // Debounced auto-save (800ms after last edit)
   useEffect(() => {
     if (saveState.status !== 'dirty') return
     const timer = setTimeout(() => {
-      void performSave(false)
+      void performSave(false, 'auto')
     }, 800)
     return () => clearTimeout(timer)
   }, [content, saveState.status, performSave])
 
-  // Cmd/Ctrl+S immediate save
+  // Cmd/Ctrl+S immediate manual save & version checkpoint
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
         event.preventDefault()
-        void performSave(false)
+        void performSave(false, 'manual')
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -561,6 +575,13 @@ export function EditorPane({
           <Button variant={showOutline ? 'outline' : 'ghost'} onClick={onToggleOutline}>
             {t('outline')}
           </Button>
+          <Button
+            variant={showHistory ? 'outline' : 'ghost'}
+            data-omk-history-btn=""
+            onClick={() => setShowHistory(true)}
+          >
+            {t('versionHistory')}
+          </Button>
           <Button variant={showAiPanel ? 'outline' : 'ghost'} onClick={onToggleAiPanel}>
             {t('aiAssistant')}
           </Button>
@@ -591,7 +612,7 @@ export function EditorPane({
                 {t('conflictReload')}
               </Button>
             )}
-            <Button variant="primary" onClick={() => void performSave(true)}>
+            <Button variant="primary" onClick={() => void performSave(true, 'manual')}>
               {saveState.conflict.reason === 'deleted' ? t('conflictKeepAndSave') : t('conflictOverwrite')}
             </Button>
           </div>
@@ -635,6 +656,22 @@ export function EditorPane({
           </>
         )}
       </footer>
+
+      <VersionHistoryModal
+        open={showHistory}
+        api={api}
+        kbId={kbId}
+        path={docPath}
+        currentContent={content}
+        currentVersion={version}
+        hasUnsavedChanges={saveState.status === 'dirty' || saveState.status === 'saving'}
+        onFlushBeforeAction={flushBeforeVersionAction}
+        onRestored={() => {
+          void loadFromDisk()
+        }}
+        onClose={() => setShowHistory(false)}
+        t={t}
+      />
     </div>
   )
 }

@@ -14,6 +14,7 @@ import { registerHostTransport } from './host/rpc.ts'
 import { KnowledgeSettingsStore } from './host/settings-store.ts'
 import { KbUndoLog } from './host/undo-log.ts'
 import { PluginUpdaterService } from './host/updater.ts'
+import { FileVersionStore } from './host/version-store.ts'
 import { KnowledgeWatcher } from './host/watcher.ts'
 import { LocalKnowledgeIndex } from './search/local-index.ts'
 import type { DocPath } from './shared/types.ts'
@@ -53,10 +54,19 @@ export async function apply(ctx: Context, input: Partial<KnowledgePluginConfig> 
   const settings = new KnowledgeSettingsStore(storageDir, {
     aiOrganizeExtensions: config.aiOrganizeExtensions,
     aiEditExtensions: config.aiEditExtensions,
+    versionsDir: config.versionsDir,
+    maxFileVersions: config.maxFileVersions,
+    baseDir: dshHome,
   })
   const extractor = new SourceExtractorService(cacheDir, config, () => resolveOptionalOfficeKit(ctx))
   const searchIndex = new LocalKnowledgeIndex(registry, extractor)
   const undoLog = new KbUndoLog(cacheDir)
+  const versions = new FileVersionStore({
+    getVersionsDir: async () => (await settings.load()).versionsDir,
+    getMaxVersions: async () => (await settings.load()).maxFileVersions,
+    autoCoalesceMs: config.versionAutoCoalesceMs,
+    maxFileBytes: config.maxSourceFileBytes,
+  })
   const updater = new PluginUpdaterService(ctx, { pluginVersion: PLUGIN_VERSION, storageDir })
   const sessionState = await KbSessionStateService.register(ctx)
 
@@ -84,6 +94,7 @@ export async function apply(ctx: Context, input: Partial<KnowledgePluginConfig> 
   const kbSessions = new KbEditorSessionService(ctx, storageDir, {
     registry,
     undoLog,
+    versions,
     events,
     watcher,
     sessionState,
@@ -110,6 +121,7 @@ export async function apply(ctx: Context, input: Partial<KnowledgePluginConfig> 
     await updater.dispose()
     await kbSessions.disposeAll()
     await Promise.allSettled([...backgroundTasks])
+    await versions.dispose()
     watcher.close()
     events.close()
   }, 'oh-my-knowledge: ordered host shutdown')
@@ -125,6 +137,7 @@ export async function apply(ctx: Context, input: Partial<KnowledgePluginConfig> 
     sessionState,
     kbSessions,
     undoLog,
+    versions,
     updater,
     events,
     watcher,

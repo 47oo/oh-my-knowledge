@@ -8,6 +8,14 @@ import {
   pluginUpdateCheckResponseSchema,
   pluginUpdateStatusResponseSchema,
   settingsResponseSchema,
+  versionsCreateResponseSchema,
+  versionsListResponseSchema,
+  versionsReadResponseSchema,
+  versionsRestoreResponseSchema,
+  type FileVersionCreateResult,
+  type FileVersionReadResult,
+  type FileVersionRestoreResult,
+  type FileVersionsListResult,
   type PingResponse,
   type PluginSettingsSnapshot,
   type PluginUpdateCheckResult,
@@ -162,8 +170,13 @@ export class KnowledgeClientApi {
     content: string,
     expectedVersion?: string,
     signal?: AbortSignal,
+    options?: { readonly saveOrigin?: 'auto' | 'manual' },
   ): Promise<MarkdownDocument> {
-    return this.call(KB_RPC_METHODS.docSave, { kbId, path, content, expectedVersion }, signal)
+    const payload: Record<string, unknown> = { kbId, path, content, expectedVersion }
+    if (options?.saveOrigin !== undefined) {
+      payload.saveOrigin = options.saveOrigin
+    }
+    return this.call(KB_RPC_METHODS.docSave, payload, signal)
   }
 
   createMarkdown(
@@ -306,6 +319,100 @@ export class KnowledgeClientApi {
     return this.call(KB_RPC_METHODS.editsStatus, { editId }, signal)
   }
 
+  /**
+   * List persisted historical version snapshots for a file, newest first.
+   * @param kbId - owning knowledge base ID.
+   * @param path - POSIX relative path inside the knowledge base.
+   * @param signal - optional cancellation signal.
+   * @returns ordered snapshots, configured max versions, and active storage directory.
+   */
+  async listFileVersions(
+    kbId: KnowledgeBaseId,
+    path: DocPath,
+    signal?: AbortSignal,
+  ): Promise<FileVersionsListResult> {
+    return versionsListResponseSchema.parse(
+      await this.call(KB_RPC_METHODS.versionsList, { kbId, path }, signal),
+    )
+  }
+
+  /**
+   * Read metadata and UTF-8 content (or `null` for binary files) of one historical snapshot.
+   * @param kbId - owning knowledge base ID.
+   * @param path - POSIX relative path inside the knowledge base.
+   * @param versionId - snapshot identifier.
+   * @param signal - optional cancellation signal.
+   * @returns snapshot metadata and optional UTF-8 text content.
+   */
+  async readFileVersion(
+    kbId: KnowledgeBaseId,
+    path: DocPath,
+    versionId: string,
+    signal?: AbortSignal,
+  ): Promise<FileVersionReadResult> {
+    return versionsReadResponseSchema.parse(
+      await this.call(KB_RPC_METHODS.versionsRead, { kbId, path, versionId }, signal),
+    )
+  }
+
+  /**
+   * Capture a manual historical snapshot of a file's current disk content.
+   * @param kbId - owning knowledge base ID.
+   * @param path - POSIX relative path inside the knowledge base.
+   * @param label - optional short note describing this snapshot.
+   * @param signal - optional cancellation signal.
+   * @returns created or deduplicated snapshot entry.
+   */
+  async createFileVersion(
+    kbId: KnowledgeBaseId,
+    path: DocPath,
+    label?: string,
+    signal?: AbortSignal,
+  ): Promise<FileVersionCreateResult> {
+    const payload = label !== undefined && label.trim() !== ''
+      ? { kbId, path, label: label.trim() }
+      : { kbId, path }
+    return versionsCreateResponseSchema.parse(
+      await this.call(KB_RPC_METHODS.versionsCreate, payload, signal),
+    )
+  }
+
+  /**
+   * Restore a file on disk to a specific historical version snapshot.
+   * @param kbId - owning knowledge base ID.
+   * @param path - POSIX relative path inside the knowledge base.
+   * @param versionId - target snapshot identifier.
+   * @param options - optional optimistic concurrency `expectedVersion` and `force` flag.
+   * @param signal - optional cancellation signal.
+   * @returns restored file metadata and optional pre-restore backup entry.
+   */
+  async restoreFileVersion(
+    kbId: KnowledgeBaseId,
+    path: DocPath,
+    versionId: string,
+    options: { readonly expectedVersion?: string; readonly force?: boolean } = {},
+    signal?: AbortSignal,
+  ): Promise<FileVersionRestoreResult> {
+    const payload: Record<string, unknown> = { kbId, path, versionId }
+    if (options.expectedVersion !== undefined) payload.expectedVersion = options.expectedVersion
+    if (options.force !== undefined) payload.force = options.force
+    return versionsRestoreResponseSchema.parse(
+      await this.call(KB_RPC_METHODS.versionsRestore, payload, signal),
+    )
+  }
+
+  /**
+   * Build the authenticated Fetch URL to download a historical snapshot file.
+   * @param kbId - owning knowledge base ID.
+   * @param path - POSIX relative path inside the knowledge base.
+   * @param versionId - snapshot identifier.
+   * @returns resolved Fetch URL for downloading the snapshot bytes.
+   */
+  buildVersionDownloadUrl(kbId: KnowledgeBaseId, path: DocPath, versionId: string): string {
+    const params = new URLSearchParams({ kbId, path, versionId })
+    return `${resolveFetchRoute(KB_FETCH_ROUTES.versionBlob)}?${params.toString()}`
+  }
+
   async getSettings(signal?: AbortSignal): Promise<PluginSettingsSnapshot> {
     return settingsResponseSchema.parse(await this.call(KB_RPC_METHODS.settingsGet, {}, signal))
   }
@@ -314,6 +421,8 @@ export class KnowledgeClientApi {
     patch: {
       readonly aiOrganizeExtensions?: string | readonly string[]
       readonly aiEditExtensions?: string | readonly string[]
+      readonly versionsDir?: string
+      readonly maxFileVersions?: number
     },
     signal?: AbortSignal,
   ): Promise<PluginSettingsSnapshot> {

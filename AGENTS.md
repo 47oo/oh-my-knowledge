@@ -48,7 +48,7 @@ Before finishing any code change:
 ```text
 src/index.ts        Host Cordis plugin entrypoint (name, inject, Config, apply, ordered shutdown)
 src/shared/         Cross-face branded types, Zod RPC protocol, path/Markdown/citation/mention/policy helpers
-src/host/           Registry, pure-file store + CAS, assets/sources, undo log, watcher, SSE bus, RPC/Fetch routes, settings, self-updater
+src/host/           Registry, pure-file store + CAS, assets/sources, undo log, file version store, watcher, SSE bus, RPC/Fetch routes, settings, self-updater
 src/extract/        Reference extractors (PDF, DOCX, XLSX, CSV/TSV, PPTX) and optional DSH officeKit PDF preview bridge
 src/search/         Incremental CJK-aware local search index and pluggable retriever seam
 src/agent/          Session projection, Main Chat multi-KB Q&A tools/prompt, per-file AI editor sessions, scoped write tools
@@ -61,7 +61,8 @@ cordis.patch.yml    DSH bundle patch inserting oh-my-knowledge into the Host pro
 
 - **Portable pure-file knowledge bases:** Keep user KB directories free of hidden plugin metadata, lock files, caches, or databases. Persist plugin state strictly under `$DSH_HOME/storage/oh-my-knowledge/` and caches/undo blobs under `$DSH_HOME/cache/oh-my-knowledge/`. Cross-process write locks live in the OS temp dir (`.omk-lock-*`).
 - **Strict path confinement:** Resolve every user, RPC, asset, and AI tool path through `normalizeRelativePath` and `resolveKbPath` (`realpath` verification) before touching disk; reject path traversal, symlink escapes, and AI writes/deletes inside `assetsDir`.
-- **Cordis lifecycle and quiescent teardown:** Register every tool, event listener, HTTP/RPC route, UI slot, watcher, and timer inside `ctx.effect()` or `ctx.on()` with no module-level mutable singletons. Keep Host shutdown ordered (`src/index.ts`): set `disposed`, drain `updater.dispose()` → `kbSessions.disposeAll()` → tracked background tasks, then close `watcher` and `events`. Guard post-disposal mutations (`renamePath` / `deletePath` / `getOrCreate` / `createNew`) so no disk writes start after teardown.
+- **Cordis lifecycle and quiescent teardown:** Register every tool, event listener, HTTP/RPC route, UI slot, watcher, and timer inside `ctx.effect()` or `ctx.on()` with no module-level mutable singletons. Keep Host shutdown ordered (`src/index.ts`): set `disposed`, drain `updater.dispose()` → `kbSessions.disposeAll()` → tracked background tasks → `versions.dispose()`, then close `watcher` and `events`. Guard post-disposal mutations (`renamePath` / `deletePath` / `getOrCreate` / `createNew` / `captureSnapshot`) so no disk writes start after teardown.
+- **Per-file version history (`src/host/version-store.ts`):** Store content-addressed snapshots outside KB folders (default `$DSH_HOME/storage/oh-my-knowledge/versions/`, live-configurable via `versionsDir` and `maxFileVersions` in `settings-store.ts`). Never nest the version-index lock with a document file lock; coalesce background auto-saves within `versionAutoCoalesceMs`, deduplicate identical SHA-256 hashes, back up current bytes as `'pre-restore'` before restoring, and contain post-commit version sync errors via `ctx.logger.warn`.
 - **Model-visible state is logged:** Persist session KB bindings and active editor context through `KbSessionStateService` (`SessionProjection`), never out-of-band caches.
 - **Per-file AI editor sessions (`src/agent/kb-session.ts`):**
   - Bind sessions per `(kbId, normalizedDocPath)` in `activeByKbFile` / `historyByKbFile` while preserving legacy KB-level `activeByKb` / `historyByKb` fallback when `docPath` is omitted.

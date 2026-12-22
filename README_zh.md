@@ -20,6 +20,7 @@
 - **统一跨库全文检索**：内置增量式中文/CJK 友好（`Intl.Segmenter('zh-CN')` + 二元切词）与短语检索，同时覆盖 Markdown 笔记与已提取的参考资料文本，精准定位至 `line`、`page`、`sheet` 与 `row`。
 - **主对话多知识库问答**：在主对话输入框底部一键挂载一个或多个知识库，以可移除标签展示已挂载库，并支持点击 `kb://` 引用链接直达具体行号、页码、工作表或表格行。
 - **知识库页 AI 笔记编辑（每文件独立会话、完整 DSH 对话能力与自定义后缀权限）**：右侧可折叠 AI 编辑栏（默认收起，点击「AI 编辑」展开）基于 DSH `origin: 'side'` 隔离会话（不混入主会话侧边栏），**按文件维度持久化会话**——打开时自动恢复当前文件的上一次对话（无历史则新建），切换文件时实时跟随切换，并在文件或目录重命名/移动时自动迁移绑定。会话挂载 DSH 默认 Agent 预设，因此外部插件、技能（`/skill`）、MCP 工具、联网搜索与标准工具均可像普通新对话一样使用，同时叠加 `kb_*` 写工具（`kb_edit`、`kb_write`、`kb_create`、`kb_move`、`kb_delete`）、编辑器实时热刷新、内联 `DiffBlock` 卡片与一键持久化撤销（含已删文件的二进制快照恢复）。编辑当前知识库时，还可从输入框选择器额外挂载其他知识库作为只读参考。AI 允许操作的文件后缀默认为 `.md`，可在 **插件 → oh-my-knowledge** 中热修改即时生效。
+- **单文件历史版本与一键回退（默认最多保留 5 版）**：基于纯 Node 内容寻址快照存储（默认存于 `$DSH_HOME/storage/oh-my-knowledge/versions/`，可在 `cordis.yml` 或 **插件 → oh-my-knowledge** 面板自定义路径与版本上限），同时支持 Markdown 笔记与覆盖上传的二进制资料，绝不向知识库目录写入隐藏文件。自动保存按 5 分钟窗口智能合并防刷屏，手动 `Cmd/Ctrl+S`、手动保存快照、AI 编辑前、覆盖上传前与回退前均立即留底；弹窗内支持 `DiffBlock` 差异对比、全文预览、二进制快照下载与一键安全回退。
 - **内置插件版本检查与一键原地更新**：通过 DSH `pluginManager` 自动识别 Git/GitHub、npm 仓库或本地目录安装方式，支持新提交/新版本检查（带 1 小时持久化冷却缓存及手动强制检查）、卸载前实时 Git 连通性预检、带进度日志与指数退避重试的原地更新以及失败自动回滚，入口覆盖 **插件 → oh-my-knowledge** 与知识库侧栏底部版本栏。
 
 ## 在 DeepSeek Harness 中安装
@@ -85,6 +86,9 @@ dsh plugin --profile desktop add /absolute/path/to/oh-my-knowledge-0.1.2.tgz
 | `watchDebounceMs` | `300` | 文件系统监听器变更防抖窗口（毫秒）。 |
 | `aiOrganizeExtensions` | `[".md"]` | AI `kb_move` 与 `kb_delete` 工具默认允许操作的文件后缀列表（或 `["*"]`），可在 **插件 → oh-my-knowledge** 实时覆盖。 |
 | `aiEditExtensions` | `[".md"]` | AI `kb_create`、`kb_write`、`kb_edit` 默认允许编辑的 UTF-8 文本后缀（或 `["*"]`，始终拦截已知二进制格式），可在 **插件 → oh-my-knowledge** 实时覆盖。 |
+| `versionsDir` | `<DSH_HOME>/storage/oh-my-knowledge/versions` | 单文件历史快照与去重 blob 的持久存储目录，可在 **插件 → oh-my-knowledge** 实时覆盖。 |
+| `maxFileVersions` | `5` | 单个文件最多保留的历史快照数量（`1`–`100`），可在 **插件 → oh-my-knowledge** 实时覆盖。 |
+| `versionAutoCoalesceMs` | `300000`（5 分钟） | 后台自动保存快照的合并时间窗口（毫秒），防止高频自动保存刷满版本槽位。 |
 
 ### 文件安全与恢复机制
 

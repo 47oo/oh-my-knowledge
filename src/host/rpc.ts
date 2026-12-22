@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -30,6 +31,10 @@ import {
   settingsUpdateRequestSchema,
   sourceExtractedRequestSchema,
   sourceTablePageRequestSchema,
+  versionsCreateRequestSchema,
+  versionsListRequestSchema,
+  versionsReadRequestSchema,
+  versionsRestoreRequestSchema,
   type PingResponse,
   type PluginSettingsSnapshot,
 } from '../shared/protocol.ts'
@@ -37,7 +42,7 @@ import type { KbEditorSessionService } from '../agent/kb-session.ts'
 import type { KbSessionStateService } from '../agent/projection.ts'
 import type { SourceExtractorService } from '../extract/service.ts'
 import type { LocalKnowledgeIndex } from '../search/local-index.ts'
-import type { DocPath, KnowledgeBaseId } from '../shared/types.ts'
+import type { DocPath, DocVersion, KnowledgeBaseId } from '../shared/types.ts'
 import type { ResolvedKnowledgeConfig } from './config.ts'
 import { httpStatusForKbError, KbError } from './errors.ts'
 import { saveMarkdownImage, serveMarkdownAsset } from './assets.ts'
@@ -49,6 +54,7 @@ import {
   listKnowledgeTree,
   moveEntry,
   readMarkdownDoc,
+  resolveKbPath,
   saveMarkdownDoc,
 } from './fs-store.ts'
 import type { KnowledgeBaseRegistry } from './registry.ts'
@@ -56,6 +62,7 @@ import type { KnowledgeSettingsStore } from './settings-store.ts'
 import { saveSourceFile, serveSourceFile } from './sources.ts'
 import type { KbUndoLog } from './undo-log.ts'
 import type { PluginUpdaterService } from './updater.ts'
+import type { FileVersionStore } from './version-store.ts'
 import type { KnowledgeWatcher } from './watcher.ts'
 
 export interface HostTransportDeps {
@@ -69,11 +76,20 @@ export interface HostTransportDeps {
   readonly sessionState: KbSessionStateService
   readonly kbSessions: KbEditorSessionService
   readonly undoLog: KbUndoLog
+  readonly versions?: FileVersionStore
   readonly updater?: PluginUpdaterService
   readonly events: KnowledgeEventBus
   readonly watcher: KnowledgeWatcher
   readonly onRegistryChanged?: () => void
   readonly onDocumentChanged?: (kbId: string, path?: string) => void
+}
+
+async function readTargetBytesBeforeRevert(
+  kb: Awaited<ReturnType<KnowledgeBaseRegistry['get']>>,
+  relPath: DocPath,
+): Promise<Uint8Array | null> {
+  const target = await resolveKbPath(kb, relPath, { mustExist: true })
+  return await readFile(target.absPath)
 }
 
 function errorToJsonResponse(error: unknown): Response {
@@ -134,7 +150,7 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
     deps.onRegistryChanged?.()
   }
 
-  const syncSessionBindingsAfterMutation = async (
+  const syncSecondaryState = async (
     operation: string,
     details: Record<string, unknown>,
     task: () => Promise<void>,
@@ -142,7 +158,25 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
     try {
       await task()
     } catch (error: unknown) {
-      ctx.logger?.warn?.(`Could not sync per-file AI session bindings after ${operation}`, { ...details, error })
+      ctx.logger?.warn?.(`Could not sync secondary plugin state after ${operation}`, { ...details, error })
+    }
+  }
+
+  const buildSettingsSnapshot = (
+    current: Awaited<ReturnType<KnowledgeSettingsStore['load']>>,
+  ): PluginSettingsSnapshot => {
+    const defaults = deps.settings.getDefaults()
+    return {
+      aiOrganizeExtensions: [...current.aiOrganizeExtensions],
+      aiEditExtensions: [...current.aiEditExtensions],
+      versionsDir: current.versionsDir,
+      maxFileVersions: current.maxFileVersions,
+      defaults: {
+        aiOrganizeExtensions: [...defaults.aiOrganizeExtensions],
+        aiEditExtensions: [...defaults.aiEditExtensions],
+        versionsDir: defaults.versionsDir,
+        maxFileVersions: defaults.maxFileVersions,
+      },
     }
   }
 
@@ -214,6 +248,13 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
           const removed = await registry.remove(req.kbId, { deleteFiles: req.deleteFiles })
           await deps.searchIndex.removeKnowledgeBase(removed.record.id)
           await deps.kbSessions.disposeForKnowledgeBase(removed.record.id)
+          if (deps.versions !== undefined) {
+            await syncSecondaryState(
+              'kb.remove (versions)',
+              { kbId: removed.record.id },
+              () => deps.versions!.removeKnowledgeBase(removed.record.id),
+            )
+          }
           await syncWatchers()
           events.emit({ type: 'kb/changed', reason: 'removed', kbId: removed.record.id })
           return { ok: true, value: removed }
@@ -233,8 +274,42 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
         case KB_RPC_METHODS.docSave: {
           const req = docSaveRequestSchema.parse(payload)
           const kb = await registry.get(req.kbId)
+          let previousContent: string | null = null
+          if (deps.versions !== undefined) {
+            try {
+              previousContent = (await readMarkdownDoc(kb, req.path)).content
+            } catch (_unreadablePriorDoc) {
+              // Missing or unreadable prior file; saveMarkdownDoc enforces existence/conflict rules next.
+            }
+          }
           watcher.markInternalWrite(kb.id, req.path)
           const saved = await saveMarkdownDoc(kb, req.path, req.content, req.expectedVersion)
+          if (deps.versions !== undefined) {
+            const versionsStore = deps.versions
+            const saveOrigin = req.saveOrigin ?? 'manual'
+            await syncSecondaryState(
+              'doc.save (versions)',
+              { kbId: kb.id, path: saved.path, saveOrigin },
+              async () => {
+                if (previousContent !== null && previousContent !== saved.content) {
+                  await versionsStore.captureSnapshot({
+                    kbId: kb.id,
+                    path: saved.path,
+                    bytes: Buffer.from(previousContent, 'utf8'),
+                    source: 'auto-save',
+                  })
+                }
+                if (saveOrigin === 'manual') {
+                  await versionsStore.captureSnapshot({
+                    kbId: kb.id,
+                    path: saved.path,
+                    bytes: Buffer.from(saved.content, 'utf8'),
+                    source: 'manual-save',
+                  })
+                }
+              },
+            )
+          }
           events.emit({ type: 'doc/changed', kbId: kb.id, path: saved.path, origin: 'self', version: saved.version })
           deps.onDocumentChanged?.(kb.id, saved.path)
           return { ok: true, value: saved }
@@ -261,11 +336,18 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
           watcher.markInternalWrite(kb.id, req.fromPath)
           watcher.markInternalWrite(kb.id, req.toPath)
           const moved = await moveEntry(kb, req.fromPath, req.toPath, { allowSource: true })
-          await syncSessionBindingsAfterMutation(
-            'doc.move',
+          await syncSecondaryState(
+            'doc.move (sessions)',
             { kbId: kb.id, fromPath: moved.fromPath, toPath: moved.toPath },
             () => deps.kbSessions.renamePath(kb.id, moved.fromPath, moved.toPath),
           )
+          if (deps.versions !== undefined) {
+            await syncSecondaryState(
+              'doc.move (versions)',
+              { kbId: kb.id, fromPath: moved.fromPath, toPath: moved.toPath },
+              () => deps.versions!.renamePath(kb.id, moved.fromPath, moved.toPath),
+            )
+          }
           events.emit({ type: 'tree/changed', kbId: kb.id, path: moved.toPath })
           deps.onDocumentChanged?.(kb.id)
           return { ok: true, value: moved }
@@ -275,11 +357,18 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
           const kb = await registry.get(req.kbId)
           watcher.markInternalWrite(kb.id, req.path)
           const deleted = await deleteEntry(kb, req.path, { allowSource: true, recursive: req.recursive })
-          await syncSessionBindingsAfterMutation(
-            'doc.delete',
+          await syncSecondaryState(
+            'doc.delete (sessions)',
             { kbId: kb.id, path: deleted.path },
             () => deps.kbSessions.deletePath(kb.id, deleted.path),
           )
+          if (deps.versions !== undefined) {
+            await syncSecondaryState(
+              'doc.delete (versions)',
+              { kbId: kb.id, path: deleted.path },
+              () => deps.versions!.deletePath(kb.id, deleted.path),
+            )
+          }
           events.emit({ type: 'tree/changed', kbId: kb.id, path: deleted.path })
           deps.onDocumentChanged?.(kb.id)
           return { ok: true, value: deleted }
@@ -383,14 +472,43 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
           const req = editsRevertRequestSchema.parse(payload)
           const entry = await deps.undoLog.get(req.editId)
           const kb = await registry.get(entry.kbId)
+          let beforeRevertBytes: Uint8Array | null = null
+          if (deps.versions !== undefined && (entry.op === 'edit' || entry.op === 'write')) {
+            try {
+              beforeRevertBytes = await readTargetBytesBeforeRevert(kb, entry.path)
+            } catch (_unreadableRevertTarget) {
+              // Missing or unreadable target; undoLog.revert enforces conflict checks next.
+            }
+          }
           watcher.markInternalWrite(kb.id, entry.path)
           if (entry.fromPath !== undefined) watcher.markInternalWrite(kb.id, entry.fromPath)
           const reverted = await deps.undoLog.revert(req.editId, kb, { force: req.force })
           if (entry.op === 'move' && entry.fromPath !== undefined) {
-            await syncSessionBindingsAfterMutation(
-              'edits.revert',
+            await syncSecondaryState(
+              'edits.revert (sessions)',
               { kbId: kb.id, fromPath: entry.path, toPath: reverted.restoredPath },
               () => deps.kbSessions.renamePath(kb.id, entry.path, reverted.restoredPath),
+            )
+            if (deps.versions !== undefined) {
+              await syncSecondaryState(
+                'edits.revert (versions)',
+                { kbId: kb.id, fromPath: entry.path, toPath: reverted.restoredPath },
+                () => deps.versions!.renamePath(kb.id, entry.path, reverted.restoredPath),
+              )
+            }
+          } else if (deps.versions !== undefined && beforeRevertBytes !== null) {
+            const bytesToSave = beforeRevertBytes
+            await syncSecondaryState(
+              'edits.revert (versions backup)',
+              { kbId: kb.id, path: reverted.restoredPath },
+              async () => {
+                await deps.versions!.captureSnapshot({
+                  kbId: kb.id,
+                  path: reverted.restoredPath,
+                  bytes: bytesToSave,
+                  source: 'pre-restore',
+                })
+              },
             )
           }
           events.emit({ type: 'doc/changed', kbId: kb.id, path: reverted.restoredPath, origin: 'ai' })
@@ -410,45 +528,67 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
             throw error
           }
         }
+        case KB_RPC_METHODS.versionsList: {
+          const req = versionsListRequestSchema.parse(payload)
+          if (deps.versions === undefined) {
+            throw new KbError('kb/path-unavailable', 'File version store is not initialized')
+          }
+          const kb = await registry.get(req.kbId)
+          const value = await deps.versions.listVersions(kb.id, req.path)
+          return { ok: true, value }
+        }
+        case KB_RPC_METHODS.versionsRead: {
+          const req = versionsReadRequestSchema.parse(payload)
+          if (deps.versions === undefined) {
+            throw new KbError('kb/path-unavailable', 'File version store is not initialized')
+          }
+          const kb = await registry.get(req.kbId)
+          const value = await deps.versions.readVersion(kb.id, req.path, req.versionId)
+          return { ok: true, value }
+        }
+        case KB_RPC_METHODS.versionsCreate: {
+          const req = versionsCreateRequestSchema.parse(payload)
+          if (deps.versions === undefined) {
+            throw new KbError('kb/path-unavailable', 'File version store is not initialized')
+          }
+          const kb = await registry.get(req.kbId)
+          const value = await deps.versions.createManualSnapshot(kb, req.path, req.label)
+          return { ok: true, value }
+        }
+        case KB_RPC_METHODS.versionsRestore: {
+          const req = versionsRestoreRequestSchema.parse(payload)
+          if (deps.versions === undefined) {
+            throw new KbError('kb/path-unavailable', 'File version store is not initialized')
+          }
+          const kb = await registry.get(req.kbId)
+          const restored = await deps.versions.restoreVersion(kb, req.path, req.versionId, {
+            expectedVersion: req.expectedVersion as DocVersion | undefined,
+            force: req.force,
+            beforeWrite: relPath => watcher.markInternalWrite(kb.id, relPath),
+          })
+          events.emit({
+            type: 'doc/changed',
+            kbId: kb.id,
+            path: restored.restoredPath as DocPath,
+            origin: 'self',
+            version: restored.version as DocVersion,
+          })
+          events.emit({ type: 'tree/changed', kbId: kb.id, path: restored.restoredPath as DocPath })
+          deps.onDocumentChanged?.(kb.id, restored.restoredPath)
+          return { ok: true, value: restored }
+        }
         case KB_RPC_METHODS.settingsGet: {
           const current = await deps.settings.load()
-          const defaults = deps.settings.getDefaults()
-          const value: PluginSettingsSnapshot = {
-            aiOrganizeExtensions: [...current.aiOrganizeExtensions],
-            aiEditExtensions: [...current.aiEditExtensions],
-            defaults: {
-              aiOrganizeExtensions: [...defaults.aiOrganizeExtensions],
-              aiEditExtensions: [...defaults.aiEditExtensions],
-            },
-          }
-          return { ok: true, value }
+          return { ok: true, value: buildSettingsSnapshot(current) }
         }
         case KB_RPC_METHODS.settingsUpdate: {
           const req = settingsUpdateRequestSchema.parse(payload)
           const updated = await deps.settings.update(req)
-          const defaults = deps.settings.getDefaults()
-          const value: PluginSettingsSnapshot = {
-            aiOrganizeExtensions: [...updated.aiOrganizeExtensions],
-            aiEditExtensions: [...updated.aiEditExtensions],
-            defaults: {
-              aiOrganizeExtensions: [...defaults.aiOrganizeExtensions],
-              aiEditExtensions: [...defaults.aiEditExtensions],
-            },
-          }
-          return { ok: true, value }
+          return { ok: true, value: buildSettingsSnapshot(updated) }
         }
         case KB_RPC_METHODS.settingsReset: {
           const reset = await deps.settings.reset()
-          const defaults = deps.settings.getDefaults()
-          const value: PluginSettingsSnapshot = {
-            aiOrganizeExtensions: [...reset.aiOrganizeExtensions],
-            aiEditExtensions: [...reset.aiEditExtensions],
-            defaults: {
-              aiOrganizeExtensions: [...defaults.aiOrganizeExtensions],
-              aiEditExtensions: [...defaults.aiEditExtensions],
-            },
-          }
-          return { ok: true, value }
+          return { ok: true, value: buildSettingsSnapshot(reset) }
         }
         case KB_RPC_METHODS.pluginUpdateCheck: {
           const req = pluginUpdateCheckRequestSchema.parse(payload)
@@ -624,6 +764,22 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
             filename: payload.filename,
             bytes: payload.bytes,
             overwrite,
+            beforeOverwrite: deps.versions === undefined
+              ? undefined
+              : async (existingPath, existingBytes) => {
+                  await syncSecondaryState(
+                    'source.upload (versions)',
+                    { kbId: kb.id, path: existingPath },
+                    async () => {
+                      await deps.versions!.captureSnapshot({
+                        kbId: kb.id,
+                        path: existingPath,
+                        bytes: existingBytes,
+                        source: 'upload-overwrite',
+                      })
+                    },
+                  )
+                },
           })
           watcher.markInternalWrite(kb.id, saved.path)
           events.emit({ type: 'tree/changed', kbId: kb.id, path: saved.path })
@@ -679,6 +835,28 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
         }
       },
     }), 'oh-my-knowledge: source pdf preview route')
+
+    // 5c. Authenticated historical version snapshot download route
+    scope.effect(() => scope.connection.fetch.register({
+      path: KB_FETCH_ROUTES.versionBlob,
+      methods: ['GET', 'HEAD'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          if (deps.versions === undefined) {
+            throw new KbError('kb/path-unavailable', 'File version store is not initialized')
+          }
+          const url = new URL(request.url)
+          const kbId = url.searchParams.get('kbId') ?? ''
+          const path = url.searchParams.get('path') ?? ''
+          const versionId = url.searchParams.get('versionId') ?? ''
+          const kb = await registry.get(kbId)
+          return await deps.versions.serveVersionBlob(kb, path, versionId, request)
+        } catch (error: unknown) {
+          return errorToJsonResponse(error)
+        }
+      },
+    }), 'oh-my-knowledge: version blob download route')
 
     // 6. Authenticated SSE live change stream
     scope.effect(() => scope.connection.fetch.register({

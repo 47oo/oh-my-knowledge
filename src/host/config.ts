@@ -25,6 +25,12 @@ export interface KnowledgePluginConfig {
   readonly aiOrganizeExtensions: string[]
   /** File extensions (or `*`) AI text-editing tools (`kb_create`, `kb_write`, `kb_edit`) may operate on. Defaults to `['.md']`. */
   readonly aiEditExtensions: string[]
+  /** Directory storing durable per-file version snapshots. Defaults to `<dshHome>/storage/oh-my-knowledge/versions`. */
+  readonly versionsDir?: string
+  /** Maximum number of historical version snapshots retained per file. Defaults to `5`. */
+  readonly maxFileVersions: number
+  /** Coalescing window in milliseconds for debounced auto-save snapshots. Defaults to `300000` (5 minutes). */
+  readonly versionAutoCoalesceMs: number
 }
 
 /** Resolved runtime configuration with concrete filesystem paths. */
@@ -37,12 +43,17 @@ export interface ResolvedKnowledgeConfig {
   readonly watchDebounceMs: number
   readonly aiOrganizeExtensions: readonly string[]
   readonly aiEditExtensions: readonly string[]
+  readonly versionsDir: string
+  readonly maxFileVersions: number
+  readonly versionAutoCoalesceMs: number
 }
 
 const DEFAULT_MAX_IMAGE_BYTES = 15 * 1024 * 1024
 const DEFAULT_MAX_SOURCE_FILE_BYTES = 50 * 1024 * 1024
 const DEFAULT_MAX_INDEXED_TABLE_ROWS = 10_000
 const DEFAULT_WATCH_DEBOUNCE_MS = 300
+const DEFAULT_MAX_FILE_VERSIONS = 5
+const DEFAULT_VERSION_AUTO_COALESCE_MS = 5 * 60 * 1000
 
 /** Cordis schema validating plugin configuration at load time. */
 export const Config: Schema<Partial<KnowledgePluginConfig>, KnowledgePluginConfig> = Schema.object({
@@ -72,6 +83,17 @@ export const Config: Schema<Partial<KnowledgePluginConfig>, KnowledgePluginConfi
   aiEditExtensions: Schema.array(Schema.string())
     .default([...DEFAULT_AI_EDIT_EXTENSIONS])
     .description('Allowed text file extensions (or "*") for AI text-editing tools (kb_create, kb_write, kb_edit).'),
+  versionsDir: Schema.string()
+    .description('Directory storing durable per-file version snapshots. Defaults to <dshHome>/storage/oh-my-knowledge/versions.'),
+  maxFileVersions: Schema.natural()
+    .min(1)
+    .max(100)
+    .default(DEFAULT_MAX_FILE_VERSIONS)
+    .description('Maximum number of historical version snapshots retained per file.'),
+  versionAutoCoalesceMs: Schema.natural()
+    .min(0)
+    .default(DEFAULT_VERSION_AUTO_COALESCE_MS)
+    .description('Coalescing window in milliseconds for debounced auto-save snapshots.'),
 })
 
 /**
@@ -105,11 +127,18 @@ export function resolveKnowledgeConfig(
     ? (isAbsolute(rawRoot) ? normalize(rawRoot) : resolve(dshHome, rawRoot))
     : join(dshHome, 'knowledge')
 
+  const rawVersionsDir = input.versionsDir?.trim()
+  const versionsDir = rawVersionsDir && rawVersionsDir !== ''
+    ? (isAbsolute(rawVersionsDir) ? normalize(rawVersionsDir) : resolve(dshHome, rawVersionsDir))
+    : join(dshHome, 'storage', 'oh-my-knowledge', 'versions')
+
   const defaultAssetsDir = resolveAssetsDir(input.defaultAssetsDir ?? 'assets')
   const maxImageBytes = input.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES
   const maxSourceFileBytes = input.maxSourceFileBytes ?? DEFAULT_MAX_SOURCE_FILE_BYTES
   const maxIndexedTableRows = input.maxIndexedTableRows ?? DEFAULT_MAX_INDEXED_TABLE_ROWS
   const watchDebounceMs = input.watchDebounceMs ?? DEFAULT_WATCH_DEBOUNCE_MS
+  const maxFileVersions = input.maxFileVersions ?? DEFAULT_MAX_FILE_VERSIONS
+  const versionAutoCoalesceMs = input.versionAutoCoalesceMs ?? DEFAULT_VERSION_AUTO_COALESCE_MS
 
   if (!Number.isInteger(maxImageBytes) || maxImageBytes < 1024) {
     throw new Error(`oh-my-knowledge: invalid maxImageBytes "${String(maxImageBytes)}"`)
@@ -122,6 +151,12 @@ export function resolveKnowledgeConfig(
   }
   if (!Number.isInteger(watchDebounceMs) || watchDebounceMs < 50) {
     throw new Error(`oh-my-knowledge: invalid watchDebounceMs "${String(watchDebounceMs)}"`)
+  }
+  if (!Number.isInteger(maxFileVersions) || maxFileVersions < 1 || maxFileVersions > 100) {
+    throw new Error(`oh-my-knowledge: invalid maxFileVersions "${String(maxFileVersions)}"`)
+  }
+  if (!Number.isInteger(versionAutoCoalesceMs) || versionAutoCoalesceMs < 0) {
+    throw new Error(`oh-my-knowledge: invalid versionAutoCoalesceMs "${String(versionAutoCoalesceMs)}"`)
   }
 
   const aiOrganizeExtensions = input.aiOrganizeExtensions !== undefined
@@ -140,5 +175,8 @@ export function resolveKnowledgeConfig(
     watchDebounceMs,
     aiOrganizeExtensions,
     aiEditExtensions,
+    versionsDir,
+    maxFileVersions,
+    versionAutoCoalesceMs,
   }
 }

@@ -89,18 +89,26 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
   })
 
   it('persists settings updates across reloads and resets cleanly to defaults', async () => {
+    const defaultVersionsDir = join(tmpRoot, 'storage', 'versions')
     expect(await settings.load()).toEqual({
       aiOrganizeExtensions: ['.md'],
       aiEditExtensions: ['.md'],
+      versionsDir: defaultVersionsDir,
+      maxFileVersions: 5,
     })
 
+    const customVersionsDir = join(tmpRoot, 'custom-versions')
     const updated = await settings.update({
       aiOrganizeExtensions: 'md, pdf, docx',
       aiEditExtensions: 'md txt json',
+      versionsDir: customVersionsDir,
+      maxFileVersions: 8,
     })
     expect(updated).toEqual({
       aiOrganizeExtensions: ['.md', '.pdf', '.docx'],
       aiEditExtensions: ['.md', '.txt', '.json'],
+      versionsDir: customVersionsDir,
+      maxFileVersions: 8,
     })
 
     const reloaded = new KnowledgeSettingsStore(join(tmpRoot, 'storage'), {
@@ -110,11 +118,14 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
     expect(await reloaded.load()).toEqual(updated)
 
     await expect(settings.update({ aiEditExtensions: 'md, pdf' })).rejects.toMatchObject({ code: 'kb/bad-request' })
+    await expect(settings.update({ maxFileVersions: 0 })).rejects.toMatchObject({ code: 'kb/bad-request' })
 
     const reset = await reloaded.reset()
     expect(reset).toEqual({
       aiOrganizeExtensions: ['.md'],
       aiEditExtensions: ['.md'],
+      versionsDir: defaultVersionsDir,
+      maxFileVersions: 5,
     })
   })
 

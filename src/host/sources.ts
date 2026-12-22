@@ -7,7 +7,7 @@ import {
   sanitizeSegment,
   sourceMimeTypeForPath,
 } from '../shared/path.ts'
-import type { KnowledgeBaseRecord, SourceUploadResult } from '../shared/types.ts'
+import type { DocPath, KnowledgeBaseRecord, SourceUploadResult } from '../shared/types.ts'
 import type { ResolvedKnowledgeConfig } from './config.ts'
 import { KbError } from './errors.ts'
 import { atomicWriteFile, createExclusive, resolveKbPath, withFileLock } from './fs-store.ts'
@@ -54,6 +54,18 @@ export function verifySourceMagicBytes(bytes: Uint8Array, ext: string): boolean 
   }
 }
 
+async function readPriorFileBytesForOverwrite(absPath: string, maxBytes: number): Promise<Buffer | undefined> {
+  let existingInfo
+  try {
+    existingInfo = await stat(absPath)
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+  if (!existingInfo.isFile() || existingInfo.size > maxBytes) return undefined
+  return await readFile(absPath)
+}
+
 /**
  * Save an uploaded reference document (PDF, Word, Excel, CSV/TSV, PPT) as a pure file inside the KB directory.
  * @param kb - target knowledge base.
@@ -69,6 +81,8 @@ export async function saveSourceFile(
     readonly filename: string
     readonly bytes: Uint8Array
     readonly overwrite?: boolean
+    /** Optional hook called with the existing file bytes immediately before an overwrite replaces the target. */
+    readonly beforeOverwrite?: (path: DocPath, existingBytes: Uint8Array) => Promise<void>
   },
 ): Promise<SourceUploadResult> {
   if (input.bytes.byteLength === 0) {
@@ -123,6 +137,17 @@ export async function saveSourceFile(
     try {
       let info
       if (input.overwrite === true) {
+        if (input.beforeOverwrite !== undefined) {
+          let existingBytes: Buffer | undefined
+          try {
+            existingBytes = await readPriorFileBytesForOverwrite(target.absPath, config.maxSourceFileBytes)
+          } catch (_unreadablePriorTarget) {
+            // Unreadable prior file should not block an explicit overwrite upload.
+          }
+          if (existingBytes !== undefined) {
+            await input.beforeOverwrite(target.relPath, existingBytes)
+          }
+        }
         info = await withFileLock(target.absPath, () => atomicWriteFile(target.absPath, input.bytes, { existingBaseAbs: target.realRoot }))
       } else {
         info = await createExclusive(target.absPath, input.bytes, { existingBaseAbs: target.realRoot })

@@ -76,6 +76,8 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
   const [snapshot, setSnapshot] = useState<PluginSettingsSnapshot | null>(null)
   const [organizeDraft, setOrganizeDraft] = useState('')
   const [editDraft, setEditDraft] = useState('')
+  const [versionsDirDraft, setVersionsDirDraft] = useState('')
+  const [maxVersionsDraft, setMaxVersionsDraft] = useState('5')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [savedNotice, setSavedNotice] = useState(false)
@@ -85,6 +87,8 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
     setSnapshot(next)
     setOrganizeDraft(next.aiOrganizeExtensions.join(', '))
     setEditDraft(next.aiEditExtensions.join(', '))
+    setVersionsDirDraft(next.versionsDir === next.defaults.versionsDir ? '' : next.versionsDir)
+    setMaxVersionsDraft(String(next.maxFileVersions))
   }, [])
 
   useEffect(() => {
@@ -111,11 +115,18 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
   const activeOrganizeSet = useMemo(() => safeParseSet(organizeDraft), [organizeDraft])
   const activeEditSet = useMemo(() => safeParseSet(editDraft), [editDraft])
 
+  const parsedMaxVersions = useMemo(() => {
+    const trimmed = maxVersionsDraft.trim()
+    if (!/^\d+$/.test(trimmed)) return null
+    const value = Number(trimmed)
+    if (!Number.isInteger(value) || value < 1 || value > 100) return null
+    return value
+  }, [maxVersionsDraft])
+
   const validationError = useMemo(() => {
     try {
       parseExtensionList(organizeDraft)
       parseExtensionList(editDraft, { rejectBinary: true })
-      return null
     } catch (error: unknown) {
       if (error instanceof ExtensionValidationError) {
         return error.kind === 'binary-not-editable'
@@ -124,10 +135,19 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
       }
       return error instanceof Error ? error.message : String(error)
     }
-  }, [organizeDraft, editDraft, t])
+    if (parsedMaxVersions === null) {
+      return t('settingsErrorInvalidMaxVersions')
+    }
+    return null
+  }, [organizeDraft, editDraft, parsedMaxVersions, t])
 
   const isDirty = useMemo(() => {
     if (snapshot === null) return false
+    const effectiveVersionsDir = versionsDirDraft.trim() === ''
+      ? snapshot.defaults.versionsDir
+      : versionsDirDraft.trim()
+    if (effectiveVersionsDir !== snapshot.versionsDir) return true
+    if (parsedMaxVersions === null || parsedMaxVersions !== snapshot.maxFileVersions) return true
     try {
       const nextOrg = parseExtensionList(organizeDraft)
       const nextEdit = parseExtensionList(editDraft, { rejectBinary: true })
@@ -138,10 +158,10 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
     } catch (_invalidDraft) {
       return true
     }
-  }, [snapshot, organizeDraft, editDraft])
+  }, [snapshot, organizeDraft, editDraft, versionsDirDraft, parsedMaxVersions])
 
   const handleSave = async () => {
-    if (saving || validationError !== null) return
+    if (saving || validationError !== null || parsedMaxVersions === null) return
     setSaving(true)
     setSavedNotice(false)
     setErrorMessage(null)
@@ -149,6 +169,8 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
       const updated = await api.updateSettings({
         aiOrganizeExtensions: organizeDraft,
         aiEditExtensions: editDraft,
+        versionsDir: versionsDirDraft.trim(),
+        maxFileVersions: parsedMaxVersions,
       })
       applySnapshot(updated)
       setSavedNotice(true)
@@ -258,6 +280,48 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
               })}
             </div>
             <p className={css.hint}>{t('settingsEditHint')}</p>
+          </div>
+
+          <div className={css.sectionDivider} data-omk-version-settings="">
+            <div className={css.header}>
+              <h4 className={css.title}>{t('settingsVersionsTitle')}</h4>
+              <p className={css.subtitle}>{t('settingsVersionsSubtitle')}</p>
+            </div>
+
+            <div className={css.field}>
+              <label className={css.label} htmlFor="omk-versions-dir">{t('settingsVersionsDirLabel')}</label>
+              <Input
+                id="omk-versions-dir"
+                value={versionsDirDraft}
+                placeholder={t('settingsVersionsDirPlaceholder', {
+                  path: snapshot?.defaults.versionsDir ?? '',
+                })}
+                onChange={(event) => {
+                  setVersionsDirDraft(event.target.value)
+                  setSavedNotice(false)
+                  setErrorMessage(null)
+                }}
+              />
+              <p className={css.hint}>{t('settingsVersionsDirHint')}</p>
+            </div>
+
+            <div className={css.field}>
+              <label className={css.label} htmlFor="omk-max-versions">{t('settingsMaxVersionsLabel')}</label>
+              <Input
+                id="omk-max-versions"
+                className={css.maxVersionsInput}
+                type="number"
+                min={1}
+                max={100}
+                value={maxVersionsDraft}
+                onChange={(event) => {
+                  setMaxVersionsDraft(event.target.value)
+                  setSavedNotice(false)
+                  setErrorMessage(null)
+                }}
+              />
+              <p className={css.hint}>{t('settingsMaxVersionsHint')}</p>
+            </div>
           </div>
 
           {(validationError !== null || errorMessage !== null) && (

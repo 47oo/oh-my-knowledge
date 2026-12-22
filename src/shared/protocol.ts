@@ -11,6 +11,7 @@ export const KB_FETCH_ROUTES = {
   uploadSource: '/api/oh-my-knowledge/source-upload',
   source: '/api/oh-my-knowledge/source',
   sourcePdf: '/api/oh-my-knowledge/source-pdf',
+  versionBlob: '/api/oh-my-knowledge/version-blob',
   events: '/api/oh-my-knowledge/events',
 } as const
 
@@ -45,6 +46,10 @@ export const KB_RPC_METHODS = {
   kbSessionSetEditorContext: 'kbSession.setEditorContext',
   editsRevert: 'edits.revert',
   editsStatus: 'edits.status',
+  versionsList: 'versions.list',
+  versionsRead: 'versions.read',
+  versionsCreate: 'versions.create',
+  versionsRestore: 'versions.restore',
   settingsGet: 'settings.get',
   settingsUpdate: 'settings.update',
   settingsReset: 'settings.reset',
@@ -78,6 +83,8 @@ export type KbErrorCode =
   | 'edit/commit-failed'
   | 'edit/not-found'
   | 'edit/revert-conflict'
+  | 'version/not-found'
+  | 'version/too-large'
 
 export const pingResponseSchema = z.object({
   plugin: z.literal('oh-my-knowledge'),
@@ -141,6 +148,7 @@ export const docSaveRequestSchema = z.object({
   path: z.string().min(1),
   content: z.string(),
   expectedVersion: z.string().optional(),
+  saveOrigin: z.enum(['auto', 'manual']).optional(),
 })
 
 export const docCreateRequestSchema = z.object({
@@ -227,17 +235,109 @@ export const editsStatusRequestSchema = z.object({
   editId: z.string().min(1),
 })
 
+export const fileVersionSourceSchema = z.enum([
+  'auto-save',
+  'manual-save',
+  'snapshot',
+  'ai-edit',
+  'upload-overwrite',
+  'pre-restore',
+])
+
+export type FileVersionSource = z.infer<typeof fileVersionSourceSchema>
+
+export const fileVersionEncodingSchema = z.enum(['utf8', 'binary'])
+
+export type FileVersionEncoding = z.infer<typeof fileVersionEncodingSchema>
+
+export const fileVersionEntrySchema = z.object({
+  versionId: z.string().min(1),
+  hash: z.string().min(1),
+  size: z.number().int().nonnegative(),
+  encoding: fileVersionEncodingSchema,
+  createdAt: z.number().int().nonnegative(),
+  source: fileVersionSourceSchema,
+  words: z.number().int().nonnegative().optional(),
+  lines: z.number().int().nonnegative().optional(),
+  label: z.string().max(120).optional(),
+})
+
+export type FileVersionEntry = z.infer<typeof fileVersionEntrySchema>
+
+export const versionsListRequestSchema = z.object({
+  kbId: z.string().min(1),
+  path: z.string().min(1),
+})
+
+export const versionsListResponseSchema = z.object({
+  versions: z.array(fileVersionEntrySchema),
+  maxVersions: z.number().int().positive(),
+  versionsDir: z.string(),
+})
+
+export type FileVersionsListResult = z.infer<typeof versionsListResponseSchema>
+
+export const versionsReadRequestSchema = z.object({
+  kbId: z.string().min(1),
+  path: z.string().min(1),
+  versionId: z.string().min(1),
+})
+
+export const versionsReadResponseSchema = z.object({
+  entry: fileVersionEntrySchema,
+  content: z.string().nullable(),
+})
+
+export type FileVersionReadResult = z.infer<typeof versionsReadResponseSchema>
+
+export const versionsCreateRequestSchema = z.object({
+  kbId: z.string().min(1),
+  path: z.string().min(1),
+  label: z.string().trim().max(120).optional(),
+})
+
+export const versionsCreateResponseSchema = z.object({
+  entry: fileVersionEntrySchema,
+  created: z.boolean(),
+})
+
+export type FileVersionCreateResult = z.infer<typeof versionsCreateResponseSchema>
+
+export const versionsRestoreRequestSchema = z.object({
+  kbId: z.string().min(1),
+  path: z.string().min(1),
+  versionId: z.string().min(1),
+  expectedVersion: z.string().optional(),
+  force: z.boolean().optional(),
+})
+
+export const versionsRestoreResponseSchema = z.object({
+  restoredPath: z.string(),
+  version: z.string(),
+  size: z.number().int().nonnegative(),
+  mtimeMs: z.number(),
+  backupEntry: fileVersionEntrySchema.nullable(),
+})
+
+export type FileVersionRestoreResult = z.infer<typeof versionsRestoreResponseSchema>
+
 export const settingsUpdateRequestSchema = z.object({
   aiOrganizeExtensions: z.union([z.string().max(1000), z.array(z.string().max(64)).max(200)]).optional(),
   aiEditExtensions: z.union([z.string().max(1000), z.array(z.string().max(64)).max(200)]).optional(),
+  versionsDir: z.string().max(1000).optional(),
+  maxFileVersions: z.number().int().min(1).max(100).optional(),
 })
 
 export const settingsResponseSchema = z.object({
   aiOrganizeExtensions: z.array(z.string()),
   aiEditExtensions: z.array(z.string()),
+  versionsDir: z.string(),
+  maxFileVersions: z.number().int().positive(),
   defaults: z.object({
     aiOrganizeExtensions: z.array(z.string()),
     aiEditExtensions: z.array(z.string()),
+    versionsDir: z.string(),
+    maxFileVersions: z.number().int().positive(),
   }),
 })
 

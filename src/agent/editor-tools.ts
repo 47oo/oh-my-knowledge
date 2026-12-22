@@ -118,6 +118,8 @@ export interface EditorWriteToolDeps {
   /** Maximum file size backed up into `<cacheDir>/undo-blobs/` before `kb_delete`. */
   readonly maxDeleteBackupBytes?: number
   readonly onDocumentChanged?: (kbId: KnowledgeBaseId, path?: DocPath) => void
+  /** Optional post-commit hook invoked after `kb_edit` or `kb_write` saves updated text, passing the pre-edit text. */
+  readonly onContentUpdated?: (kbId: KnowledgeBaseId, path: DocPath, beforeContent: string) => Promise<void>
   readonly onPathMoved?: (kbId: KnowledgeBaseId, fromPath: DocPath, toPath: DocPath) => Promise<void> | void
   readonly onPathDeleted?: (kbId: KnowledgeBaseId, path: DocPath) => Promise<void> | void
   /**
@@ -225,6 +227,7 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
           return saveTextDoc(kb, current.path, nextContent, current.version, { allowAnyText: true })
         })
 
+        await deps.onContentUpdated?.(kb.id, saved.path, current.content)
         events.emit({ type: 'doc/changed', kbId: kb.id, path: saved.path, origin: 'ai', version: saved.version })
         deps.onDocumentChanged?.(kb.id, saved.path)
 
@@ -283,6 +286,7 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
           return saveTextDoc(kb, current.path, args.content, current.version, { allowAnyText: true })
         })
 
+        await deps.onContentUpdated?.(kb.id, saved.path, current.content)
         events.emit({ type: 'doc/changed', kbId: kb.id, path: saved.path, origin: 'ai', version: saved.version })
         deps.onDocumentChanged?.(kb.id, saved.path)
 

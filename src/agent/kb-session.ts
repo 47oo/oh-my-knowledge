@@ -11,6 +11,7 @@ import { KbError } from '../host/errors.ts'
 import { atomicWriteFile } from '../host/fs-store.ts'
 import type { KnowledgeBaseRegistry } from '../host/registry.ts'
 import type { KbUndoLog } from '../host/undo-log.ts'
+import type { FileVersionStore } from '../host/version-store.ts'
 import type { KnowledgeWatcher } from '../host/watcher.ts'
 import type { KnowledgeAiPolicy } from '../shared/extension-policy.ts'
 import { normalizeRelativePath } from '../shared/path.ts'
@@ -126,6 +127,7 @@ export class KbEditorSessionService {
     private readonly deps: {
       readonly registry: KnowledgeBaseRegistry
       readonly undoLog: KbUndoLog
+      readonly versions?: FileVersionStore
       readonly events: KnowledgeEventBus
       readonly watcher: KnowledgeWatcher
       readonly sessionState: KbSessionStateService
@@ -477,6 +479,23 @@ export class KbEditorSessionService {
       getAiPolicy: this.deps.getAiPolicy,
       maxDeleteBackupBytes: this.deps.maxDeleteBackupBytes,
       onDocumentChanged: this.deps.onDocumentChanged,
+      onContentUpdated: async (targetKbId, updatedPath, beforeContent) => {
+        if (this.deps.versions === undefined) return
+        try {
+          await this.deps.versions.captureSnapshot({
+            kbId: targetKbId,
+            path: updatedPath,
+            bytes: Buffer.from(beforeContent, 'utf8'),
+            source: 'ai-edit',
+          })
+        } catch (error: unknown) {
+          this.ctx.logger?.warn?.('Could not capture file version snapshot after AI edit', {
+            kbId: targetKbId,
+            path: updatedPath,
+            error,
+          })
+        }
+      },
       onPathMoved: async (targetKbId, fromPath, toPath) => {
         try {
           await this.renamePath(targetKbId, fromPath, toPath)
@@ -488,6 +507,18 @@ export class KbEditorSessionService {
             error,
           })
         }
+        if (this.deps.versions !== undefined) {
+          try {
+            await this.deps.versions.renamePath(targetKbId, fromPath, toPath)
+          } catch (error: unknown) {
+            this.ctx.logger?.warn?.('Could not migrate file version history after kb_move', {
+              kbId: targetKbId,
+              fromPath,
+              toPath,
+              error,
+            })
+          }
+        }
       },
       onPathDeleted: async (targetKbId, deletedPath) => {
         try {
@@ -498,6 +529,17 @@ export class KbEditorSessionService {
             path: deletedPath,
             error,
           })
+        }
+        if (this.deps.versions !== undefined) {
+          try {
+            await this.deps.versions.deletePath(targetKbId, deletedPath)
+          } catch (error: unknown) {
+            this.ctx.logger?.warn?.('Could not clean up file version history after kb_delete', {
+              kbId: targetKbId,
+              path: deletedPath,
+              error,
+            })
+          }
         }
       },
       confirmDelete: async ({ path, preview, signal, agent, callId }) => {
