@@ -134,6 +134,18 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
     deps.onRegistryChanged?.()
   }
 
+  const syncSessionBindingsAfterMutation = async (
+    operation: string,
+    details: Record<string, unknown>,
+    task: () => Promise<void>,
+  ): Promise<void> => {
+    try {
+      await task()
+    } catch (error: unknown) {
+      ctx.logger?.warn?.(`Could not sync per-file AI session bindings after ${operation}`, { ...details, error })
+    }
+  }
+
   const dispatchRpc = async (
     method: string,
     payload: unknown,
@@ -249,6 +261,11 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
           watcher.markInternalWrite(kb.id, req.fromPath)
           watcher.markInternalWrite(kb.id, req.toPath)
           const moved = await moveEntry(kb, req.fromPath, req.toPath, { allowSource: true })
+          await syncSessionBindingsAfterMutation(
+            'doc.move',
+            { kbId: kb.id, fromPath: moved.fromPath, toPath: moved.toPath },
+            () => deps.kbSessions.renamePath(kb.id, moved.fromPath, moved.toPath),
+          )
           events.emit({ type: 'tree/changed', kbId: kb.id, path: moved.toPath })
           deps.onDocumentChanged?.(kb.id)
           return { ok: true, value: moved }
@@ -258,6 +275,11 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
           const kb = await registry.get(req.kbId)
           watcher.markInternalWrite(kb.id, req.path)
           const deleted = await deleteEntry(kb, req.path, { allowSource: true, recursive: req.recursive })
+          await syncSessionBindingsAfterMutation(
+            'doc.delete',
+            { kbId: kb.id, path: deleted.path },
+            () => deps.kbSessions.deletePath(kb.id, deleted.path),
+          )
           events.emit({ type: 'tree/changed', kbId: kb.id, path: deleted.path })
           deps.onDocumentChanged?.(kb.id)
           return { ok: true, value: deleted }
@@ -344,12 +366,12 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
         }
         case KB_RPC_METHODS.kbSessionGetOrCreate: {
           const req = kbSessionRequestSchema.parse(payload)
-          const result = await deps.kbSessions.getOrCreate(req.kbId as KnowledgeBaseId)
+          const result = await deps.kbSessions.getOrCreate(req.kbId as KnowledgeBaseId, req.docPath as DocPath | undefined)
           return { ok: true, value: result }
         }
         case KB_RPC_METHODS.kbSessionCreateNew: {
           const req = kbSessionRequestSchema.parse(payload)
-          const result = await deps.kbSessions.createNew(req.kbId as KnowledgeBaseId)
+          const result = await deps.kbSessions.createNew(req.kbId as KnowledgeBaseId, req.docPath as DocPath | undefined)
           return { ok: true, value: result }
         }
         case KB_RPC_METHODS.kbSessionSetEditorContext: {
@@ -364,6 +386,13 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
           watcher.markInternalWrite(kb.id, entry.path)
           if (entry.fromPath !== undefined) watcher.markInternalWrite(kb.id, entry.fromPath)
           const reverted = await deps.undoLog.revert(req.editId, kb, { force: req.force })
+          if (entry.op === 'move' && entry.fromPath !== undefined) {
+            await syncSessionBindingsAfterMutation(
+              'edits.revert',
+              { kbId: kb.id, fromPath: entry.path, toPath: reverted.restoredPath },
+              () => deps.kbSessions.renamePath(kb.id, entry.path, reverted.restoredPath),
+            )
+          }
           events.emit({ type: 'doc/changed', kbId: kb.id, path: reverted.restoredPath, origin: 'ai' })
           events.emit({ type: 'tree/changed', kbId: kb.id, path: reverted.restoredPath })
           deps.onDocumentChanged?.(kb.id, reverted.restoredPath)

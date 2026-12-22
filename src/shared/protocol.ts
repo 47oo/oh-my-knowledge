@@ -202,6 +202,7 @@ export const bindingsSetRequestSchema = z.object({
 
 export const kbSessionRequestSchema = z.object({
   kbId: z.string().min(1),
+  docPath: z.string().min(1).optional(),
 })
 
 export const kbSessionContextRequestSchema = z.object({

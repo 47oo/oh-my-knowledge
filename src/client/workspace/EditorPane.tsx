@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
 import { Button, SegmentedControl } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
-import { extractHeadings, type ResolvedInternalLink } from '../../shared/markdown-utils.ts'
+import { countMarkdownStats, extractHeadings, type ResolvedInternalLink } from '../../shared/markdown-utils.ts'
 import type { DocPath, DocVersion, KnowledgeBaseId } from '../../shared/types.ts'
 import { KbClientError, type KnowledgeClientApi } from '../api.ts'
 import type { NS } from '../locales.ts'
@@ -62,6 +62,16 @@ function getConflictBannerText(conflict: EditorConflictState, t: TranslateNS<typ
     case 'modified':
       return t('conflictNotice')
   }
+}
+
+function formatDocStatCount(
+  count: number,
+  singularKey: 'docStatsWordSingular' | 'docStatsLineSingular',
+  pluralKey: 'docStatsWords' | 'docStatsLines',
+  t: TranslateNS<typeof NS>,
+): string {
+  if (count === 1) return t(singularKey)
+  return t(pluralKey, { count })
 }
 
 function getEditorStatusLabel(
@@ -434,6 +444,9 @@ export function EditorPane({
   }
 
   const headings = useMemo(() => extractHeadings(content), [content])
+  const docStats = useMemo(() => countMarkdownStats(content), [content])
+  const wordsLabel = formatDocStatCount(docStats.words, 'docStatsWordSingular', 'docStatsWords', t)
+  const linesLabel = formatDocStatCount(docStats.lines, 'docStatsLineSingular', 'docStatsLines', t)
 
   const assetCacheTag = assetRefreshSeq > 0
     ? `${version ?? ''}:${assetRefreshSeq}`
@@ -612,6 +625,16 @@ export function EditorPane({
           </aside>
         )}
       </div>
+
+      <footer className={css.statusBar} data-omk-doc-stats="" aria-label={t('docStatsAriaLabel')}>
+        {!loading && (
+          <>
+            <span className={css.statusMetric} data-omk-word-count="">{wordsLabel}</span>
+            <span className={css.statusSeparator} aria-hidden="true">·</span>
+            <span className={css.statusMetric} data-omk-line-count="">{linesLabel}</span>
+          </>
+        )}
+      </footer>
     </div>
   )
 }

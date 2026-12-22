@@ -234,12 +234,44 @@ export class KnowledgeClientApi {
     return this.call(KB_RPC_METHODS.bindingsSet, { sessionId, kbIds }, signal)
   }
 
-  getOrCreateKbSession(kbId: KnowledgeBaseId, signal?: AbortSignal): Promise<{ sessionId: string; history: readonly string[] }> {
-    return this.call(KB_RPC_METHODS.kbSessionGetOrCreate, { kbId }, signal)
+  /**
+   * Return the active AI editor session for a knowledge base or a specific file within it.
+   * When `docPath` is omitted, resolves the knowledge-base-level fallback session.
+   * @param kbId - target knowledge base ID.
+   * @param docPath - optional POSIX relative path of the active file.
+   * @param signal - optional request cancellation signal.
+   * @returns active session ID and session history list for the scope.
+   */
+  getOrCreateKbSession(
+    kbId: KnowledgeBaseId,
+    docPath?: DocPath,
+    signal?: AbortSignal,
+  ): Promise<{ sessionId: string; history: readonly string[] }> {
+    return this.call(
+      KB_RPC_METHODS.kbSessionGetOrCreate,
+      docPath !== undefined ? { kbId, docPath } : { kbId },
+      signal,
+    )
   }
 
-  createNewKbSession(kbId: KnowledgeBaseId, signal?: AbortSignal): Promise<{ sessionId: string; history: readonly string[] }> {
-    return this.call(KB_RPC_METHODS.kbSessionCreateNew, { kbId }, signal)
+  /**
+   * Create a brand new AI editor session for a knowledge base or a specific file within it.
+   * When `docPath` is omitted, creates a knowledge-base-level fallback session.
+   * @param kbId - target knowledge base ID.
+   * @param docPath - optional POSIX relative path of the active file.
+   * @param signal - optional request cancellation signal.
+   * @returns newly created session ID and updated session history list for the scope.
+   */
+  createNewKbSession(
+    kbId: KnowledgeBaseId,
+    docPath?: DocPath,
+    signal?: AbortSignal,
+  ): Promise<{ sessionId: string; history: readonly string[] }> {
+    return this.call(
+      KB_RPC_METHODS.kbSessionCreateNew,
+      docPath !== undefined ? { kbId, docPath } : { kbId },
+      signal,
+    )
   }
 
   setKbEditorContext(

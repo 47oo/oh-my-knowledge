@@ -27,6 +27,43 @@ export interface ResolvedInternalLink {
   readonly line?: number
 }
 
+/** Word and physical source-line counts for a Markdown document. */
+export interface MarkdownStats {
+  /** Writing word count in the body (excluding YAML frontmatter, whitespace, and punctuation): CJK characters + non-CJK words. */
+  readonly words: number
+  /** Physical line count of the raw Markdown file (0 for an empty file), matching Mirror and AI tool line numbers. */
+  readonly lines: number
+}
+
+const CJK_CHAR_PATTERN = '[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]'
+const NON_CJK_WORD_CHAR = `(?:(?!${CJK_CHAR_PATTERN})[\\p{L}\\p{N}])`
+const MARKDOWN_WORD_TOKEN_RE = new RegExp(
+  `${CJK_CHAR_PATTERN}|${NON_CJK_WORD_CHAR}+(?:['’]${NON_CJK_WORD_CHAR}+)*`,
+  'gu',
+)
+
+/**
+ * Count writing words and physical source lines for a Markdown document.
+ * Words are counted on the Markdown body after stripping valid leading YAML frontmatter, counting each CJK
+ * character as 1 word and each contiguous non-CJK alphanumeric run as 1 word while ignoring whitespace and punctuation.
+ * Lines count raw source lines (0 when empty) so the total matches Mirror editor and AI tool line numbers.
+ * @param source - raw Markdown file content.
+ * @returns writing word count and raw source line count.
+ */
+export function countMarkdownStats(source: string): MarkdownStats {
+  if (source === '') {
+    return { words: 0, lines: 0 }
+  }
+  const normalized = source.replace(/\r\n/g, '\n')
+  const lines = normalized.split('\n').length
+  const { body } = parseFrontmatter(normalized)
+  let words = 0
+  for (const _ of body.matchAll(MARKDOWN_WORD_TOKEN_RE)) {
+    words += 1
+  }
+  return { words, lines }
+}
+
 /**
  * Split leading YAML frontmatter (`--- ... ---`) from a Markdown document without mutating the body.
  * Invalid YAML leaves the original document intact as body text.

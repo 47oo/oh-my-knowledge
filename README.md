@@ -1,5 +1,7 @@
 # oh-my-knowledge
 
+English | [中文](README_zh.md)
+
 Portable local Markdown and reference-document knowledge base plugin for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness).
 
 ## Features
@@ -10,15 +12,15 @@ Portable local Markdown and reference-document knowledge base plugin for [DeepSe
   - **WYSIWYG** (default, powered by Milkdown v7)
   - **Mirror** (CodeMirror 6 source + synchronized live preview with bidirectional scroll sync)
   - **Read** (clean reading view + collapsible TOC outline)
-  - Supports GFM tables/task lists, Shiki code highlighting, KaTeX math, lazy Mermaid diagrams, YAML Frontmatter cards, lightbox image preview, paste/drop/upload images into portable `<kb>/assets/` relative paths, internal link navigation, back/forward history, debounced auto-save, and CAS conflict protection.
+  - Supports GFM tables/task lists, Shiki code highlighting, KaTeX math, lazy Mermaid diagrams, YAML Frontmatter cards, a fixed bottom status bar with live word and line counts across all modes, lightbox image preview, paste/drop/upload images into portable `<kb>/assets/` relative paths, internal link navigation, back/forward history, debounced auto-save, and CAS conflict protection.
 - **Read-only reference document library**: Upload and browse `.pdf`, `.doc`, `.docx`, `.xls`, `.xlsx`, `.csv`, `.tsv`, `.ppt`, and `.pptx` files alongside Markdown notes.
   - Automatic text & structure extraction (PDF page-by-page with scanned-page detection, Word `.docx`, PowerPoint `.pptx`, Excel `.xlsx`, CSV/TSV with UTF-8/UTF-16/GB18030·GBK auto-detection, and legacy Office via optional DSH `officeKit`).
   - Built-in PDF viewer, Office visual preview with automatic extracted-text fallback, and paginated virtual `TableViewer` for Excel & CSV/TSV (sheet switcher, encoding badge, first-row-header toggle, raw view).
   - Reference files cannot be text-edited directly—they can be searched, cited, visually inspected (`kb_render_page`), and summarized into new Markdown notes. If enabled in plugin settings (`aiOrganizeExtensions`), AI tools can also move/rename or delete them (with confirmation and binary undo backup).
 - **Unified full-text search**: Incremental CJK-aware (`Intl.Segmenter('zh-CN')` + bigrams) & phrase search across Markdown notes and extracted reference documents with exact `line`, `page`, `sheet`, and `row` locators.
 - **Main Chat multi-KB Q&A**: Attach one or more knowledge bases to any conversation from the composer toolbar, inspect mounted KBs via removable chips, and jump straight to cited lines/pages/sheets/rows via clickable `kb://` links.
-- **KB-page AI note editing with full DSH conversation parity & customizable extension permissions**: Collapsible right-hand AI editor sidebar backed by a DSH `origin: 'side'` session (hidden from the main chat sidebar) mounted with DSH's default Agent preset—so external plugins, skills (`/skill`), MCP tools, web search, and standard tools work just like a regular new conversation alongside `kb_*` write tools (`kb_edit`, `kb_write`, `kb_create`, `kb_move`, `kb_delete`), live editor reload, inline `DiffBlock` tool cards, and one-click persistent revert (including binary blob recovery for deleted files). You can also attach additional knowledge bases from the composer picker as read-only references while editing the active KB. Allowed file suffixes default to `.md` and can be customized live in **Plugins → oh-my-knowledge** without restarting.
-- **Built-in plugin update checker & one-click updater**: Auto-detects Git/GitHub, npm registry, or local path installs via DSH `pluginManager`, checks for new commits or releases (with a 1-hour persisted cooldown cache and manual force-check), and updates in place with progress logs and automatic rollback on failure from both **Plugins → oh-my-knowledge** and the Knowledge Base sidebar footer.
+- **KB-page AI note editing with per-file conversations, full DSH parity & customizable extension permissions**: Collapsible right-hand AI editor sidebar (collapsed by default; opens on **AI editor**) with per-file persistent DSH `origin: 'side'` sessions (hidden from the main chat sidebar)—automatically resuming each file's last conversation or starting a new one, switching live as you navigate between files, and migrating bindings when files or folders are moved or renamed. Mounted with DSH's default Agent preset—so external plugins, skills (`/skill`), MCP tools, web search, and standard tools work just like a regular new conversation alongside `kb_*` write tools (`kb_edit`, `kb_write`, `kb_create`, `kb_move`, `kb_delete`), live editor reload, inline `DiffBlock` tool cards, and one-click persistent revert (including binary blob recovery for deleted files). You can also attach additional knowledge bases from the composer picker as read-only references while editing the active KB. Allowed file suffixes default to `.md` and can be customized live in **Plugins → oh-my-knowledge** without restarting.
+- **Built-in plugin update checker & one-click updater**: Auto-detects Git/GitHub, npm registry, or local path installs via DSH `pluginManager`, checks for new commits or releases (with a 1-hour persisted cooldown cache and manual force-check), verifies live Git connectivity before uninstalling, and updates in place with progress logs, exponential-backoff network retries, and automatic rollback on failure from both **Plugins → oh-my-knowledge** and the Knowledge Base sidebar footer.
 
 ## Installation in DeepSeek Harness
 
@@ -88,7 +90,7 @@ Optional settings can be customized in your DSH profile's `cordis.yml` under `oh
 
 AI deletion requires one-time approval from DSH. If approval is unavailable, the file exceeds `maxSourceFileBytes`, or the path or version changes after the preview, the plugin refuses the deletion.
 
-The plugin stores settings, session mappings and caches under `$DSH_HOME/storage/oh-my-knowledge/` and `$DSH_HOME/cache/oh-my-knowledge/`. It keeps up to 20 editor sessions per knowledge base and the latest 200 AI undo records across knowledge bases.
+The plugin stores settings, session mappings and caches under `$DSH_HOME/storage/oh-my-knowledge/` and `$DSH_HOME/cache/oh-my-knowledge/`. It keeps up to 20 editor sessions per file (plus up to 20 fallback knowledge-base sessions), retains up to 8 idle editor agents warm in memory (resuming evicted sessions transparently on demand), and keeps the latest 200 AI undo records across knowledge bases.
 
 Before an AI change, the plugin saves a recovery record in the cache under `undo-pending/`. Binary snapshots live in `undo-blobs/`. If the file changes but history cannot be saved, check the file before retrying. The error identifies the recovery record. Compare its `beforeContent` or referenced blob with the file before manually restoring it.
 
@@ -107,4 +109,4 @@ pnpm run clean       # Remove build outputs
 
 The picker test uses the built CLI and Web app in `../deepseek-harness` and that workspace's Playwright Chromium installation.
 
-Architecture & design specification: [docs/design.md](docs/design.md).
+Contributor & agent development guide: [AGENTS.md](AGENTS.md). Architecture & design specification: [docs/design.md](docs/design.md).

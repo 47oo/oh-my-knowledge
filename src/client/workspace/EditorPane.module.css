@@ -136,3 +136,28 @@
 .hiddenInput {
   display: none;
 }
+
+.statusBar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  box-sizing: border-box;
+  height: 38px;
+  padding: 0 12px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.statusMetric {
+  white-space: nowrap;
+}
+
+.statusSeparator {
+  opacity: 0.6;
+}

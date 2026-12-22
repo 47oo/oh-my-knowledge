@@ -116,7 +116,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 10px;
+  box-sizing: border-box;
+  height: 38px;
+  padding: 4px 10px;
   border-top: 0.5px solid var(--dsw-alias-border-l2);
   border-right: 0.5px solid var(--dsw-alias-border-l2);
   background: var(--dsw-alias-bg-base);

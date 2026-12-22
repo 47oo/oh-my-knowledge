@@ -19,10 +19,44 @@ const DEFAULT_GIT_REPO_URL = 'https://github.com/47oo/oh-my-knowledge.git'
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i
 const EXTRACT_SHA_RE = /([0-9a-f]{40})/i
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g
+const URL_USER_INFO_RE = /((?:git\+)?https?:\/\/)[^/\s@]+@/gi
+const SENSITIVE_ENV_KEY_RE = /KEY|PASSWORD|SECRET|TOKEN/i
 const MAX_LOG_LINES = 60
 
 /** Default cooldown window for background update checks (1 hour). */
 export const UPDATE_CHECK_COOLDOWN_MS = 60 * 60 * 1000
+
+/** Default backoff delays (ms) between pre-removal Git connectivity checks. */
+export const DEFAULT_PREFLIGHT_RETRY_DELAYS_MS: readonly number[] = [1_000]
+
+/** Default exponential backoff delays (ms) between transient network install/restore retries. */
+export const DEFAULT_INSTALL_RETRY_DELAYS_MS: readonly number[] = [1_500, 3_000, 6_000]
+
+const NON_RETRYABLE_ERROR_CODES = new Set([
+  'invalid-spec',
+  'not-bundle',
+  'incompatible-version',
+  'unsupported-platform',
+  'already-installed',
+  'ambiguous-install',
+  'unexpected-package',
+  'not-removable',
+  'stop-profile',
+  'bundle-in-use',
+  'management-required',
+])
+
+const NON_RETRYABLE_PACKAGE_KINDS = new Set([
+  'build-blocked',
+  'not-found',
+  'no-matching-version',
+  'disk-full',
+  'permission',
+  'pnpm-missing',
+])
+
+const TRANSIENT_NETWORK_DIAG_RE =
+  /\b(?:ENOTFOUND|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|EPIPE|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_SOCKET|ERR_PNPM_META_FETCH_FAIL|ERR_PNPM_FETCH_5\d\d|ERR_PNPM_FETCH_TIMEOUT|FETCH_ERROR)\b|timed?\s*out|network|socket hang up|TLS handshake|SSL_ERROR_SYSCALL|gnutls_handshake|Could not resolve host|unable to access|Connection reset|Failed to connect|early EOF/i
 
 interface DshBundleInfoLike {
   readonly name: string
@@ -38,9 +72,14 @@ interface DshBundleInfoLike {
 interface DshChangeResultLike {
   readonly application?: 'applied' | 'restart-required' | 'failed' | 'cancelled' | 'overridden'
   readonly stage?: string
+  readonly failedAt?: 'registry' | 'spec-host'
   readonly restartReason?: string
   readonly error?: { readonly code?: string; readonly diagnostic?: string }
-  readonly packageResult?: { readonly output?: string }
+  readonly packageResult?: {
+    readonly output?: string
+    readonly kind?: string
+    readonly timedOut?: boolean
+  }
 }
 
 interface DshUpdateResultLike {
@@ -99,7 +138,11 @@ export interface PluginUpdaterDeps {
   readonly now?: () => number
   readonly cooldownMs?: number
   readonly resolveGitHead?: (parsed: ParsedGitSpec, signal?: AbortSignal) => Promise<RemoteGitHead>
+  readonly verifyGitReachable?: (parsed: ParsedGitSpec, signal?: AbortSignal) => Promise<void>
   readonly readLockfileCommit?: (profileDir: string) => Promise<string | null>
+  readonly preflightRetryDelaysMs?: readonly number[]
+  readonly retryDelaysMs?: readonly number[]
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
 }
 
 interface MutableUpdateJobState {
@@ -134,12 +177,16 @@ function cloneJobStatus(state: MutableUpdateJobState): PluginUpdateStatus {
   }
 }
 
-function stripAnsi(text: string): string {
-  return text.replace(ANSI_ESCAPE_RE, '')
+function stripHttpUrlCredentials(text: string): string {
+  return text.replace(URL_USER_INFO_RE, '$1')
+}
+
+function sanitizeDiagnosticText(text: string): string {
+  return stripHttpUrlCredentials(text.replace(ANSI_ESCAPE_RE, ''))
 }
 
 function appendLog(state: MutableUpdateJobState, line: string): void {
-  const cleaned = stripAnsi(line).trim()
+  const cleaned = sanitizeDiagnosticText(line).trim()
   if (cleaned === '') return
   for (const part of cleaned.split(/\r?\n/u)) {
     const trimmed = part.trim()
@@ -154,9 +201,9 @@ function appendLog(state: MutableUpdateJobState, line: string): void {
 function formatChangeError(result: DshChangeResultLike | undefined, fallback: string): string {
   if (result === undefined) return fallback
   const diag = result.error?.diagnostic?.trim()
-  if (diag) return stripAnsi(diag)
+  if (diag) return sanitizeDiagnosticText(diag)
   const code = result.error?.code?.trim()
-  const output = result.packageResult?.output ? stripAnsi(result.packageResult.output).trim() : ''
+  const output = result.packageResult?.output ? sanitizeDiagnosticText(result.packageResult.output).trim() : ''
   if (code && output) return `${code}: ${output.slice(-400)}`
   if (code) return code
   if (output) return output.slice(-400)
@@ -211,7 +258,7 @@ export function isLocalPathSpec(spec: string): boolean {
 
 /** Parse a Git/GitHub install spec into normalized repo URL, ref/commit, and GitHub slug. */
 export function parseGitInstallSpec(rawSpec: string): ParsedGitSpec | null {
-  const spec = rawSpec.trim()
+  const spec = stripHttpUrlCredentials(rawSpec.trim())
   if (spec === '' || /\.(?:tgz|tar\.gz)(?:#.*)?$/i.test(spec)) return null
 
   const isShorthand = /^(?:github|gitlab|bitbucket|gist):/i.test(spec)
@@ -363,6 +410,28 @@ async function fetchRemoteGithubPackageVersion(
   }
 }
 
+/**
+ * Build a non-interactive child environment for `git ls-remote` with credential-shaped and `DSH_*` variables
+ * removed so Host API keys and harness secrets are not inherited by spawned Git processes or helpers.
+ * @param baseEnv - Source environment map (defaults to `process.env`).
+ * @returns Sanitized child environment map.
+ */
+export function buildScrubbedGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue
+    if (SENSITIVE_ENV_KEY_RE.test(key)) continue
+    if (key.toUpperCase().startsWith('DSH_')) continue
+    env[key] = value
+  }
+  env.GIT_TERMINAL_PROMPT = '0'
+  env.GCM_INTERACTIVE = 'never'
+  env.GIT_ASKPASS = ''
+  env.SSH_ASKPASS = ''
+  env.SSH_ASKPASS_REQUIRE = 'never'
+  return env
+}
+
 async function defaultResolveGitHead(parsed: ParsedGitSpec, signal?: AbortSignal): Promise<RemoteGitHead> {
   const refArg = parsed.ref ?? 'HEAD'
   let commit: string | null = null
@@ -371,12 +440,12 @@ async function defaultResolveGitHead(parsed: ParsedGitSpec, signal?: AbortSignal
   try {
     const { stdout } = await execFileAsync(
       'git',
-      ['ls-remote', parsed.lsRemoteUrl, refArg],
+      ['ls-remote', '--', parsed.lsRemoteUrl, refArg],
       {
         timeout: 15_000,
         windowsHide: true,
         signal,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+        env: buildScrubbedGitEnv(),
       },
     )
     const firstLine = stdout.split(/\r?\n/u).map(l => l.trim()).find(Boolean)
@@ -388,7 +457,7 @@ async function defaultResolveGitHead(parsed: ParsedGitSpec, signal?: AbortSignal
     }
   } catch (error: unknown) {
     if (signal?.aborted) throw error
-    gitError = error instanceof Error ? error.message : String(error)
+    gitError = sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
   }
 
   // Fallback to GitHub REST API when `git` is unavailable or blocked; `HEAD` resolves any default branch.
@@ -428,6 +497,115 @@ async function defaultResolveGitHead(parsed: ParsedGitSpec, signal?: AbortSignal
 }
 
 /**
+ * Verify live Git transport reachability to `parsed.lsRemoteUrl` via non-interactive `git ls-remote` before
+ * removing an installed HMR bundle. Unlike `defaultResolveGitHead`, this check omits the GitHub REST API
+ * fallback so updates do not uninstall the active bundle when Git itself cannot reach the repository.
+ * @param parsed - Normalized Git install spec.
+ * @param signal - Optional cancellation signal used before removal starts.
+ * @throws {Error} When `git ls-remote` exits non-zero, times out, is aborted via `signal`, or prints no commit hash.
+ */
+export async function verifyGitRepositoryReachable(parsed: ParsedGitSpec, signal?: AbortSignal): Promise<void> {
+  const { stdout } = await execFileAsync(
+    'git',
+    ['ls-remote', '--', parsed.lsRemoteUrl, 'HEAD'],
+    {
+      timeout: 8_000,
+      windowsHide: true,
+      signal,
+      env: buildScrubbedGitEnv(),
+    },
+  )
+  const firstLine = stdout.split(/\r?\n/u).map(l => l.trim()).find(Boolean)
+  const sha = firstLine?.split(/\s+/u)[0]
+  if (sha === undefined || !FULL_SHA_RE.test(sha)) {
+    throw new Error(`git ls-remote returned no commit from ${sanitizeDiagnosticText(parsed.lsRemoteUrl)}`)
+  }
+}
+
+function toAbortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason
+  return reason instanceof Error ? reason : new DOMException('Aborted', 'AbortError')
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(toAbortError(signal))
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(toAbortError(signal!))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function abortableSleep(
+  sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>,
+  ms: number,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(toAbortError(signal))
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reject(toAbortError(signal))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    sleepFn(ms, signal).then(
+      () => {
+        signal.removeEventListener('abort', onAbort)
+        resolve()
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
+function resolveVerifyGitReachable(
+  deps: PluginUpdaterDeps,
+): (parsed: ParsedGitSpec, signal?: AbortSignal) => Promise<void> {
+  if (deps.verifyGitReachable !== undefined) {
+    return deps.verifyGitReachable
+  }
+  const resolveHead = deps.resolveGitHead
+  if (resolveHead !== undefined) {
+    return async (parsed, signal) => {
+      await resolveHead(parsed, signal)
+    }
+  }
+  return verifyGitRepositoryReachable
+}
+
+function formatDelaySeconds(ms: number): string {
+  const seconds = ms / 1000
+  return Number.isInteger(seconds) ? `${seconds}s` : `${seconds.toFixed(1)}s`
+}
+
+function isRetryableInstallFailure(result: DshChangeResultLike): boolean {
+  if (result.application !== 'failed') return false
+  // `stage === 'enable'` means pnpm finished installing files and Cordis activation failed; do not retry install.
+  if (result.stage === 'enable') return false
+  const code = result.error?.code
+  if (code !== undefined && NON_RETRYABLE_ERROR_CODES.has(code)) return false
+  const pkgKind = result.packageResult?.kind
+  if (pkgKind !== undefined && NON_RETRYABLE_PACKAGE_KINDS.has(pkgKind)) return false
+  if (result.failedAt === 'spec-host' || result.failedAt === 'registry') return true
+  if (result.packageResult?.timedOut === true) return true
+  if (pkgKind === 'network' || pkgKind === 'timeout') return true
+  const diagnostic = [result.error?.diagnostic ?? '', result.packageResult?.output ?? ''].join('\n')
+  return TRANSIENT_NETWORK_DIAG_RE.test(diagnostic)
+}
+
+/**
  * Host service that detects how `oh-my-knowledge` was installed (Git/GitHub, npm registry, or local path),
  * checks for newer commits/versions with a 1-hour persisted cooldown cache, and orchestrates Host-authoritative
  * self-updates through DSH's built-in `pluginManager` with scoped Cordis lifecycle cleanup and disk-backed status.
@@ -438,9 +616,14 @@ export class PluginUpdaterService {
   private readonly now: () => number
   private readonly cooldownMs: number
   private readonly resolveGitHead: (parsed: ParsedGitSpec, signal?: AbortSignal) => Promise<RemoteGitHead>
+  private readonly verifyGitReachable: (parsed: ParsedGitSpec, signal?: AbortSignal) => Promise<void>
   private readonly readLockfileCommit: (profileDir: string) => Promise<string | null>
+  private readonly preflightRetryDelaysMs: readonly number[]
+  private readonly retryDelaysMs: readonly number[]
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>
   private readonly pluginAbort = new AbortController()
   private readonly activeChecks = new Set<Promise<unknown>>()
+  private readonly preRemovalJobs = new Set<Promise<void>>()
   private activeJob: MutableUpdateJobState | undefined
   private startingUpdate: Promise<PluginUpdateStatus> | undefined
   private inflightCheck: Promise<PluginUpdateCheckResult> | undefined
@@ -453,13 +636,21 @@ export class PluginUpdaterService {
     this.now = deps.now ?? (() => Date.now())
     this.cooldownMs = deps.cooldownMs ?? UPDATE_CHECK_COOLDOWN_MS
     this.resolveGitHead = deps.resolveGitHead ?? defaultResolveGitHead
+    this.verifyGitReachable = resolveVerifyGitReachable(deps)
     this.readLockfileCommit = deps.readLockfileCommit ?? readInstalledGitCommitFromLockfile
+    this.preflightRetryDelaysMs = deps.preflightRetryDelaysMs ?? DEFAULT_PREFLIGHT_RETRY_DELAYS_MS
+    this.retryDelaysMs = deps.retryDelaysMs ?? DEFAULT_INSTALL_RETRY_DELAYS_MS
+    this.sleep = deps.sleep ?? defaultSleep
   }
 
-  /** Abort any in-flight update checks owned by this plugin instance and await settlement. */
+  /**
+   * Abort any in-flight update checks and pre-removal update preflights owned by this plugin instance,
+   * then await child exit, timer cleanup, and final state persistence before returning.
+   */
   async dispose(): Promise<void> {
     this.pluginAbort.abort()
-    await Promise.allSettled([...this.activeChecks, this.persistQueue])
+    await Promise.allSettled([...this.activeChecks, ...this.preRemovalJobs])
+    await Promise.allSettled([this.persistQueue])
   }
 
   private getPluginManager(): DshPluginManagerLike | undefined {
@@ -518,7 +709,8 @@ export class PluginUpdaterService {
         bundle = undefined
       }
     }
-    const sourceSpec = bundle?.source ?? await this.readProfileDepSpec(profileDir)
+    const rawSourceSpec = bundle?.source ?? await this.readProfileDepSpec(profileDir)
+    const sourceSpec = rawSourceSpec !== undefined ? stripHttpUrlCredentials(rawSourceSpec) : undefined
     const currentVersion = bundle?.version ?? this.pluginVersion
     return { manager, profileDir, bundle, sourceSpec, currentVersion }
   }
@@ -663,7 +855,7 @@ export class PluginUpdaterService {
           targetSpec: null,
           checkedAt,
           fromCache: false,
-          error: error instanceof Error ? error.message : String(error),
+          error: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
         }
       }
     }
@@ -686,7 +878,7 @@ export class PluginUpdaterService {
             targetSpec: null,
             checkedAt,
             fromCache: false,
-            error: listed.reason,
+            error: sanitizeDiagnosticText(listed.reason),
           }
         }
         const candidate = listed.versions.find(
@@ -724,7 +916,7 @@ export class PluginUpdaterService {
           targetSpec: null,
           checkedAt,
           fromCache: false,
-          error: error instanceof Error ? error.message : String(error),
+          error: sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)),
         }
       }
     }
@@ -907,11 +1099,27 @@ export class PluginUpdaterService {
     })()
 
     this.memoryCache = undefined
+    const preRemovalGate = Promise.withResolvers<void>()
+    let preRemovalReleased = false
+    const releasePreRemovalHold = () => {
+      if (preRemovalReleased) return
+      preRemovalReleased = true
+      this.preRemovalJobs.delete(preRemovalGate.promise)
+      preRemovalGate.resolve()
+    }
+    this.preRemovalJobs.add(preRemovalGate.promise)
+
     void runScopedUpdate({
       state,
       manager,
       hasHmr,
       ctx: this.ctx,
+      preflightSignal: this.pluginAbort.signal,
+      verifyGitReachable: this.verifyGitReachable,
+      preflightRetryDelaysMs: this.preflightRetryDelaysMs,
+      retryDelaysMs: this.retryDelaysMs,
+      sleepFn: this.sleep,
+      releasePreRemovalHold,
       clearActiveJob,
       enqueuePersist,
       nowFn,
@@ -929,6 +1137,12 @@ async function runScopedUpdate(params: {
   readonly manager: DshPluginManagerLike
   readonly hasHmr: boolean
   readonly ctx: Context
+  readonly preflightSignal: AbortSignal
+  readonly verifyGitReachable: (parsed: ParsedGitSpec, signal?: AbortSignal) => Promise<void>
+  readonly preflightRetryDelaysMs: readonly number[]
+  readonly retryDelaysMs: readonly number[]
+  readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>
+  readonly releasePreRemovalHold: () => void
   readonly clearActiveJob: () => void
   readonly enqueuePersist: (update: (prev: PersistedUpdateFile) => PersistedUpdateFile) => Promise<void>
   readonly nowFn: () => number
@@ -936,7 +1150,24 @@ async function runScopedUpdate(params: {
   readonly targetVersion: string | null
   readonly rollbackSpec: string | null
 }): Promise<void> {
-  const { state, manager, hasHmr, ctx, clearActiveJob, enqueuePersist, nowFn, targetSpec, targetVersion, rollbackSpec } = params
+  const {
+    state,
+    manager,
+    hasHmr,
+    ctx,
+    preflightSignal,
+    verifyGitReachable,
+    preflightRetryDelaysMs,
+    retryDelaysMs,
+    sleepFn,
+    releasePreRemovalHold,
+    clearActiveJob,
+    enqueuePersist,
+    nowFn,
+    targetSpec,
+    targetVersion,
+    rollbackSpec,
+  } = params
 
   const persistState = (
     clearCheckCache = false,
@@ -953,7 +1184,9 @@ async function runScopedUpdate(params: {
     }))
   }
 
-  // Bind cleanup to `ctx.effect` and observe host-wide install logs via `{ global: true }` without touching Cordis root.
+  // Bind log-listener cleanup to `ctx.effect` and observe host-wide install logs via `{ global: true }` without
+  // touching Cordis root. Do NOT clear `activeJob` here: during HMR self-update `removeBundle` disposes this fiber
+  // while `installBundle` and any backoff retries continue running until `finally` settles below.
   const disposeObserverEffect = ctx.effect(() => {
     const offLog = ctx.on('plugin-manager/install-log' as never, ((chunk: { readonly text?: string }) => {
       if (typeof chunk?.text === 'string') {
@@ -962,7 +1195,6 @@ async function runScopedUpdate(params: {
     }) as never, { global: true })
     return () => {
       offLog()
-      clearActiveJob()
     }
   }, 'oh-my-knowledge: self-update observer')
 
@@ -970,9 +1202,16 @@ async function runScopedUpdate(params: {
 
   try {
     if (state.sourceKind === 'registry' && targetVersion !== null && typeof manager.updateBundle === 'function') {
+      preflightSignal.throwIfAborted()
       state.step = 'installing'
       appendLog(state, `Updating ${PACKAGE_NAME} from ${state.fromVersion} to ${targetVersion}...`)
-      void persistState()
+      await persistState()
+      preflightSignal.throwIfAborted()
+      // Under HMR, DSH's `updateBundle` internally unloads this plugin fiber via `removeBundle`, so release the
+      // pre-removal hold right before delegating to avoid `dispose()` awaiting the call that triggered it.
+      if (hasHmr) {
+        releasePreRemovalHold()
+      }
       const res = await manager.updateBundle(PACKAGE_NAME, targetVersion)
       const outcome = res.result?.application
       if (outcome === 'applied') {
@@ -994,16 +1233,104 @@ async function runScopedUpdate(params: {
       return
     }
 
-    if (targetSpec === null || typeof manager.installBundle !== 'function') {
+    const installBundleFn = manager.installBundle
+    if (targetSpec === null || typeof installBundleFn !== 'function') {
       state.step = 'failed'
       state.error = 'DSH pluginManager.installBundle is unavailable.'
       return
     }
 
+    const invokeInstallBundle = async (spec: string): Promise<DshChangeResultLike> => {
+      try {
+        return await installBundleFn(spec, { enabled: true })
+      } catch (error: unknown) {
+        const diagnostic = sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
+        return {
+          application: 'failed',
+          stage: 'install',
+          error: { code: 'operation-error', diagnostic },
+        }
+      }
+    }
+
+    // Retry transient network/timeout failures with exponential backoff. Post-removal sleeps intentionally do NOT
+    // listen to `preflightSignal` because `removeBundle` disposes the outgoing plugin fiber mid-update.
+    const installWithRetry = async (spec: string, label: 'Install' | 'Restore'): Promise<DshChangeResultLike> => {
+      const totalAttempts = 1 + retryDelaysMs.length
+      let lastResult: DshChangeResultLike = { application: 'failed', stage: 'install' }
+      for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
+        lastResult = await invokeInstallBundle(spec)
+        if (lastResult.application === 'applied' || lastResult.application === 'restart-required') {
+          return lastResult
+        }
+        const delayMs = retryDelaysMs[attempt]
+        if (delayMs !== undefined && isRetryableInstallFailure(lastResult)) {
+          const reason = formatChangeError(lastResult, 'transient network error')
+          appendLog(
+            state,
+            `${label} attempt ${attempt + 1}/${totalAttempts} hit a transient network/timeout error (${reason}); retrying in ${formatDelaySeconds(delayMs)}...`,
+          )
+          void persistState()
+          await sleepFn(delayMs)
+          continue
+        }
+        return lastResult
+      }
+      return lastResult
+    }
+
     if (hasHmr && typeof manager.removeBundle === 'function') {
+      if (state.sourceKind === 'git') {
+        const parsedTarget = parseGitInstallSpec(targetSpec)
+        if (parsedTarget === null) {
+          state.step = 'failed'
+          state.error = `Invalid Git update target specification: ${sanitizeDiagnosticText(targetSpec)}`
+          appendLog(state, state.error)
+          return
+        }
+        state.step = 'checking'
+        appendLog(state, `Verifying Git repository connectivity (${parsedTarget.displayLabel}) before removing current version...`)
+        await persistState()
+
+        const totalPreflightAttempts = 1 + preflightRetryDelaysMs.length
+        let preflightError: string | null = null
+        for (let attempt = 0; attempt < totalPreflightAttempts; attempt += 1) {
+          preflightSignal.throwIfAborted()
+          try {
+            await verifyGitReachable(parsedTarget, preflightSignal)
+            preflightError = null
+            break
+          } catch (error: unknown) {
+            if (preflightSignal.aborted) throw error
+            preflightError = sanitizeDiagnosticText(error instanceof Error ? error.message : String(error)).trim()
+            const delayMs = preflightRetryDelaysMs[attempt]
+            if (delayMs !== undefined) {
+              appendLog(
+                state,
+                `Git connectivity check ${attempt + 1}/${totalPreflightAttempts} failed (${preflightError}); retrying in ${formatDelaySeconds(delayMs)}...`,
+              )
+              void persistState()
+              await abortableSleep(sleepFn, delayMs, preflightSignal)
+            }
+          }
+        }
+
+        if (preflightError !== null) {
+          state.step = 'failed'
+          state.error = preflightError
+          appendLog(state, `Aborted before uninstall because Git repository is unreachable: ${preflightError}`)
+          return
+        }
+      }
+
+      preflightSignal.throwIfAborted()
       state.step = 'removing'
       appendLog(state, `Removing installed ${PACKAGE_NAME} before installing update...`)
-      void persistState()
+      await persistState()
+      preflightSignal.throwIfAborted()
+      // Release the pre-removal hold immediately before `removeBundle`: unloading the outgoing fiber triggers
+      // `updater.dispose()`, which must not deadlock waiting on the continuation that persists the new install.
+      releasePreRemovalHold()
       const removed = await manager.removeBundle(PACKAGE_NAME)
       if (removed.application === 'failed' || removed.application === 'cancelled') {
         state.step = 'failed'
@@ -1014,8 +1341,8 @@ async function runScopedUpdate(params: {
 
       state.step = 'installing'
       appendLog(state, `Installing ${targetSpec}...`)
-      void persistState()
-      const installed = await manager.installBundle(targetSpec, { enabled: true })
+      await persistState()
+      const installed = await installWithRetry(targetSpec, 'Install')
       if (installed.application === 'applied') {
         state.step = 'completed'
         state.restartRequired = false
@@ -1034,15 +1361,15 @@ async function runScopedUpdate(params: {
       const installError = formatChangeError(installed, 'Failed to install updated plugin.')
       appendLog(state, `Install failed: ${installError}`)
       state.step = 'restoring'
-      void persistState()
+      await persistState()
       if (installed.stage === 'enable') {
         appendLog(state, 'Removing partially installed update before rollback...')
         await manager.removeBundle(PACKAGE_NAME).catch(() => undefined)
       }
       if (rollbackSpec !== null) {
         appendLog(state, `Restoring previous version (${rollbackSpec})...`)
-        const restored = await manager.installBundle(rollbackSpec, { enabled: true }).catch(() => undefined)
-        state.restoredPrevious = restored?.application === 'applied' || restored?.application === 'restart-required'
+        const restored = await installWithRetry(rollbackSpec, 'Restore')
+        state.restoredPrevious = restored.application === 'applied' || restored.application === 'restart-required'
         appendLog(state, state.restoredPrevious ? 'Previous version restored.' : 'Could not automatically restore previous version.')
       }
       state.step = 'failed'
@@ -1050,10 +1377,12 @@ async function runScopedUpdate(params: {
       return
     }
 
+    preflightSignal.throwIfAborted()
     state.step = 'installing'
     appendLog(state, `Installing ${targetSpec}...`)
-    void persistState()
-    const installed = await manager.installBundle(targetSpec, { enabled: true })
+    await persistState()
+    preflightSignal.throwIfAborted()
+    const installed = await installWithRetry(targetSpec, 'Install')
     if (installed.application === 'applied') {
       state.step = 'completed'
       state.restartRequired = false
@@ -1071,7 +1400,7 @@ async function runScopedUpdate(params: {
     }
   } catch (error: unknown) {
     state.step = 'failed'
-    state.error = error instanceof Error ? error.message : String(error)
+    state.error = sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
     appendLog(state, `Unexpected error: ${state.error}`)
   } finally {
     const finishedAt = nowFn()
@@ -1082,5 +1411,6 @@ async function runScopedUpdate(params: {
     state.running = false
     disposeObserverEffect()
     clearActiveJob()
+    releasePreRemovalHold()
   }
 }

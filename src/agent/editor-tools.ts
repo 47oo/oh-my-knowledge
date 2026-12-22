@@ -118,6 +118,8 @@ export interface EditorWriteToolDeps {
   /** Maximum file size backed up into `<cacheDir>/undo-blobs/` before `kb_delete`. */
   readonly maxDeleteBackupBytes?: number
   readonly onDocumentChanged?: (kbId: KnowledgeBaseId, path?: DocPath) => void
+  readonly onPathMoved?: (kbId: KnowledgeBaseId, fromPath: DocPath, toPath: DocPath) => Promise<void> | void
+  readonly onPathDeleted?: (kbId: KnowledgeBaseId, path: DocPath) => Promise<void> | void
   /**
    * Optional confirmation callback for `kb_delete` (wired to DSH `ctx.approval` when available).
    * Only an explicit one-shot approval permits deletion.
@@ -403,6 +405,7 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
           return moveEntry(kb, from.relPath, to.relPath, { allowedExtensions: policy.aiOrganizeExtensions })
         })
 
+        await deps.onPathMoved?.(kb.id, moved.fromPath, moved.toPath)
         events.emit({ type: 'tree/changed', kbId: kb.id, path: moved.toPath })
         deps.onDocumentChanged?.(kb.id)
 
@@ -501,6 +504,7 @@ export function createKbEditorWriteTools(deps: EditorWriteToolDeps) {
           })
         })
 
+        await deps.onPathDeleted?.(kb.id, resolved.relPath)
         events.emit({ type: 'tree/changed', kbId: kb.id, path: resolved.relPath })
         deps.onDocumentChanged?.(kb.id, resolved.relPath)
 

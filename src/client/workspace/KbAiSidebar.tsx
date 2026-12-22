@@ -13,6 +13,7 @@ import type { DocPath, KnowledgeBaseId, KnowledgeFileKind } from '../../shared/t
 import type { KnowledgeClientApi } from '../api.ts'
 import type { NS } from '../locales.ts'
 import type { ActiveEditorSelection } from '../store.ts'
+import { isAbortError } from './refresh-helpers.ts'
 import css from './KbAiSidebar.module.css'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
@@ -75,9 +76,20 @@ type KbAiSidebarProps =
   & InjectFace<KbAiSidebarInjected>
   & PropsLocale<typeof NS>
 
+interface MountedEditorSession {
+  readonly scopeKey: string
+  readonly sessionId: string
+  readonly ref: SessionReference
+}
+
+function sessionScopeKey(kbId: KnowledgeBaseId, docPath: DocPath | null): string {
+  return docPath === null ? `${kbId}\0` : `${kbId}\0${docPath}`
+}
+
 /**
  * Collapsible right-side AI editing sidebar inside the Knowledge Base workspace.
  * Registered on `oh-my-knowledge.editor.sidebar` so `SessionProvider` and `renderSlot` arrive via Slot injection.
+ * Automatically resumes or creates an isolated session per `(kbId, activeDocPath)` and switches live when the open file changes.
  */
 export function KbAiSidebar({
   kbId,
@@ -94,106 +106,144 @@ export function KbAiSidebar({
   renderSlot,
   t,
 }: KbAiSidebarProps) {
-  const [sessionRef, setSessionRef] = useState<SessionReference | null>(null)
-  const [sessionId, setSessionId] = useState<string | null>(null)
+  const [mountedSession, setMountedSession] = useState<MountedEditorSession | null>(null)
   const [loading, setLoading] = useState(true)
   const [errorText, setErrorText] = useState<string | null>(null)
   const [creatingNew, setCreatingNew] = useState(false)
   const activeRef = useRef<SessionReference | null>(null)
   const mountedRef = useRef(true)
   const requestSeqRef = useRef(0)
+  const newSessionAbortRef = useRef<AbortController | null>(null)
 
-  const mountSession = useCallback(async (id: string, seq: number) => {
+  const targetScopeKey = sessionScopeKey(kbId, activeDocPath)
+  const activeSession = mountedSession !== null && mountedSession.scopeKey === targetScopeKey
+    ? mountedSession
+    : null
+
+  const releaseActiveSession = useCallback(() => {
+    const previous = activeRef.current
+    activeRef.current = null
+    setMountedSession(null)
+    previous?.release()
+  }, [])
+
+  const mountSession = useCallback(async (scopeKey: string, id: string, seq: number) => {
     const next = await retainSession(id as SessionId)
     if (!mountedRef.current || requestSeqRef.current !== seq) {
       next?.release()
       return
     }
     if (next === undefined) {
+      releaseActiveSession()
       setErrorText(t('kbAiUnavailable'))
       setLoading(false)
       return
     }
     const previous = activeRef.current
     activeRef.current = next
-    setSessionRef(next)
-    setSessionId(id)
+    setMountedSession({ scopeKey, sessionId: id, ref: next })
     setErrorText(null)
     setLoading(false)
     previous?.release()
-  }, [retainSession, t])
+  }, [releaseActiveSession, retainSession, t])
 
-  useEffect(() => {
-    const seq = ++requestSeqRef.current
-    setLoading(true)
-    setErrorText(null)
-
-    void (async () => {
-      try {
-        const res = await api.getOrCreateKbSession(kbId)
-        if (!mountedRef.current || requestSeqRef.current !== seq) return
-        await mountSession(res.sessionId, seq)
-      } catch (error: unknown) {
-        if (!mountedRef.current || requestSeqRef.current !== seq) return
-        setLoading(false)
-        setErrorText(error instanceof Error ? error.message : String(error))
-      }
-    })()
-  }, [api, kbId, mountSession])
-
-  // Release retained SessionReference cleanly on unmount.
+  // Release retained SessionReference and abort pending requests cleanly on unmount.
+  // Declared before the session loader effect so React StrictMode re-mounts restore mountedRef before loading.
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
       requestSeqRef.current += 1
+      newSessionAbortRef.current?.abort()
+      newSessionAbortRef.current = null
       activeRef.current?.release()
       activeRef.current = null
     }
   }, [])
 
+  useEffect(() => {
+    newSessionAbortRef.current?.abort()
+    newSessionAbortRef.current = null
+    let cancelled = false
+    const seq = ++requestSeqRef.current
+    const controller = new AbortController()
+    const scopeKey = sessionScopeKey(kbId, activeDocPath)
+    setLoading(true)
+    setCreatingNew(false)
+    setErrorText(null)
+
+    void (async () => {
+      try {
+        const res = await api.getOrCreateKbSession(kbId, activeDocPath ?? undefined, controller.signal)
+        if (cancelled || !mountedRef.current || requestSeqRef.current !== seq) return
+        await mountSession(scopeKey, res.sessionId, seq)
+      } catch (error: unknown) {
+        if (cancelled || !mountedRef.current || requestSeqRef.current !== seq || isAbortError(error)) return
+        releaseActiveSession()
+        setLoading(false)
+        setErrorText(error instanceof Error ? error.message : String(error))
+      }
+    })()
+
+    return () => {
+      cancelled = true
+      controller.abort()
+    }
+  }, [api, kbId, activeDocPath, mountSession, releaseActiveSession])
+
   // Debounce syncing active open document/reference & editor selection to the Host session log
   // so mouse-drag selection updates never spam RPCs or bloat durable session records.
+  // Guard on `activeSession` so a previous file's session never receives the next file's context mid-switch.
   useEffect(() => {
-    if (sessionId === null) return
+    if (activeSession === null) return
     const controller = new AbortController()
     const timer = setTimeout(() => {
       const context = activeDocPath !== null && activeFileKind !== null
         ? { path: activeDocPath, fileKind: activeFileKind, selection }
         : null
-      void api.setKbEditorContext(sessionId, context, controller.signal).catch(() => undefined)
+      void api.setKbEditorContext(activeSession.sessionId, context, controller.signal).catch(() => undefined)
     }, 400)
     return () => {
       clearTimeout(timer)
       controller.abort()
     }
-  }, [api, sessionId, activeDocPath, activeFileKind, selection])
+  }, [api, activeSession, activeDocPath, activeFileKind, selection])
 
-  // Dispatch any one-shot prompt queued by SourcePreviewPane ("Create note with AI").
+  // Dispatch any one-shot prompt queued by SourcePreviewPane ("Create note with AI")
+  // only once the active file's own session is mounted.
   useEffect(() => {
-    if (pendingAiPrompt === null || sessionRef === null) return
+    if (pendingAiPrompt === null || activeSession === null) return
     const prompt = consumePendingAiPrompt()
     if (prompt === null) return
-    void sessionRef.ready.then(
+    void activeSession.ref.ready.then(
       binding => binding.session.prompt([{ type: 'text', text: prompt }], 'queue'),
       () => undefined,
     )
-  }, [consumePendingAiPrompt, pendingAiPrompt, sessionRef])
+  }, [consumePendingAiPrompt, pendingAiPrompt, activeSession])
 
   const handleNewSession = async () => {
-    if (creatingNew) return
+    if (creatingNew || loading) return
+    newSessionAbortRef.current?.abort()
+    const controller = new AbortController()
+    newSessionAbortRef.current = controller
     const seq = ++requestSeqRef.current
+    const scopeKey = sessionScopeKey(kbId, activeDocPath)
     setCreatingNew(true)
     setErrorText(null)
     try {
-      const res = await api.createNewKbSession(kbId)
+      const res = await api.createNewKbSession(kbId, activeDocPath ?? undefined, controller.signal)
       if (!mountedRef.current || requestSeqRef.current !== seq) return
-      await mountSession(res.sessionId, seq)
+      await mountSession(scopeKey, res.sessionId, seq)
     } catch (error: unknown) {
-      if (!mountedRef.current || requestSeqRef.current !== seq) return
+      if (!mountedRef.current || requestSeqRef.current !== seq || isAbortError(error)) return
       setErrorText(error instanceof Error ? error.message : String(error))
     } finally {
-      if (mountedRef.current) setCreatingNew(false)
+      if (newSessionAbortRef.current === controller) {
+        newSessionAbortRef.current = null
+      }
+      if (mountedRef.current && requestSeqRef.current === seq) {
+        setCreatingNew(false)
+      }
     }
   }
 
@@ -205,7 +255,7 @@ export function KbAiSidebar({
           <button
             type="button"
             className={css.iconBtn}
-            disabled={creatingNew}
+            disabled={creatingNew || loading}
             onClick={() => void handleNewSession()}
           >
             {t('kbAiNewSession')}
@@ -249,14 +299,28 @@ export function KbAiSidebar({
       )}
 
       <div className={css.body} data-sidebar-chat="">
-        {loading && sessionRef === null && (
+        {errorText !== null && activeSession !== null && (
+          <div className={css.inlineError} role="alert" data-omk-ai-inline-error="">
+            <span className={css.inlineErrorText}>{errorText}</span>
+            <button
+              type="button"
+              className={css.clearBtn}
+              aria-label={t('mdClose')}
+              title={t('mdClose')}
+              onClick={() => setErrorText(null)}
+            >
+              ×
+            </button>
+          </div>
+        )}
+        {loading && activeSession === null && (
           <p className={css.notice} role="status">{t('kbAiLoading')}</p>
         )}
-        {errorText !== null && sessionRef === null && (
+        {errorText !== null && activeSession === null && (
           <p className={css.notice} role="alert">{errorText}</p>
         )}
-        {sessionRef !== null && (
-          <SessionProvider session={sessionRef}>
+        {activeSession !== null && (
+          <SessionProvider session={activeSession.ref}>
             {renderSlot('oh-my-knowledge.editor.conversation', {})}
           </SessionProvider>
         )}

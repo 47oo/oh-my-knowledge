@@ -54,7 +54,7 @@ export class KnowledgeNavigationStore {
       historyIndex: -1,
       editorMode: 'wysiwyg',
       showOutline: false,
-      showAiPanel: true,
+      showAiPanel: false,
       selection: null,
       pendingAiPrompt: null,
       pendingRevealFolder: null,

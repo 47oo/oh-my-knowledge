@@ -43,13 +43,15 @@ describe('KnowledgeNavigationStore', () => {
   it('manages editor modes, selection, and one-shot AI prompt handoff', () => {
     const nav = new KnowledgeNavigationStore()
     expect(nav.getSnapshot().editorMode).toBe('wysiwyg')
-    expect(nav.getSnapshot().showAiPanel).toBe(true)
+    expect(nav.getSnapshot().showAiPanel).toBe(false)
 
     nav.setEditorMode('mirror')
     expect(nav.getSnapshot().editorMode).toBe('mirror')
     nav.toggleOutline()
     expect(nav.getSnapshot().showOutline).toBe(true)
 
+    nav.toggleAiPanel()
+    expect(nav.getSnapshot().showAiPanel).toBe(true)
     nav.toggleAiPanel(false)
     expect(nav.getSnapshot().showAiPanel).toBe(false)
 

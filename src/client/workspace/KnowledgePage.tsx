@@ -633,6 +633,7 @@ export function KnowledgePage({
   const activeKb = kbs.find(item => item.id === navState.activeKbId) ?? null
   const activeTarget = navState.activeTarget
   const targetKb = activeTarget !== null ? (kbs.find(item => item.id === activeTarget.kbId) ?? null) : null
+  const aiKb = targetKb ?? activeKb
   const canGoBack = navState.historyIndex > 0
   const canGoForward = navState.historyIndex >= 0 && navState.historyIndex < navState.history.length - 1
 
@@ -644,7 +645,7 @@ export function KnowledgePage({
           <Button variant="ghost" onClick={() => setErrorMessage(null)}>×</Button>
         </div>
       )}
-      <div className={navState.showAiPanel && activeKb !== null ? `${css.workspace} ${css.workspaceWithAi}` : css.workspace}>
+      <div className={navState.showAiPanel && aiKb !== null ? `${css.workspace} ${css.workspaceWithAi}` : css.workspace}>
         <div className={css.leftColumn}>
           <SearchPanel
             api={api}
@@ -758,12 +759,12 @@ export function KnowledgePage({
             />
           )}
         </main>
-        {navState.showAiPanel && activeKb !== null && (
+        {navState.showAiPanel && aiKb !== null && (
           <aside className={css.rightColumn}>
             {renderSlot('oh-my-knowledge.editor.sidebar', {
-              kbId: activeKb.id,
-              activeDocPath: activeTarget?.kbId === activeKb.id ? activeTarget.path : null,
-              activeFileKind: activeTarget?.kbId === activeKb.id ? activeTarget.fileKind : null,
+              kbId: aiKb.id,
+              activeDocPath: activeTarget !== null && activeTarget.kbId === aiKb.id ? activeTarget.path : null,
+              activeFileKind: activeTarget !== null && activeTarget.kbId === aiKb.id ? activeTarget.fileKind : null,
               selection: navState.selection,
               pendingAiPrompt: navState.pendingAiPrompt,
               onClose: () => navActions.toggleAiPanel(false),
