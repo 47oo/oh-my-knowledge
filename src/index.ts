@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -28,7 +29,31 @@ export const name = 'oh-my-knowledge'
 /** Services required before activating Host plugin logic. */
 export const inject = ['sessionProjections']
 
-const PLUGIN_VERSION = '0.1.2'
+/**
+ * Read the plugin version from this package's own `package.json` so Host diagnostics and update checks
+ * stay synchronized with release bumps across both source (`src/index.ts`) and bundled (`lib/index.js`) runs.
+ * @returns Package semver string, or `'0.0.0'` if the manifest cannot be read.
+ */
+export function readPluginPackageVersion(): string {
+  let raw: string
+  try {
+    raw = readFileSync(new URL('../package.json', import.meta.url), 'utf8')
+  } catch (_readError) {
+    return '0.0.0'
+  }
+  let parsed: { version?: unknown }
+  try {
+    parsed = JSON.parse(raw) as { version?: unknown }
+  } catch (_parseError) {
+    return '0.0.0'
+  }
+  if (typeof parsed.version === 'string' && parsed.version.trim() !== '') {
+    return parsed.version.trim()
+  }
+  return '0.0.0'
+}
+
+const PLUGIN_VERSION = readPluginPackageVersion()
 
 function resolveDshHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.DSH_HOME && env.DSH_HOME.trim() !== ''
@@ -69,7 +94,7 @@ export async function apply(ctx: Context, input: Partial<KnowledgePluginConfig> 
     autoCoalesceMs: config.versionAutoCoalesceMs,
     maxFileBytes: config.maxSourceFileBytes,
   })
-  const updater = new PluginUpdaterService(ctx, { pluginVersion: PLUGIN_VERSION, storageDir })
+  const updater = new PluginUpdaterService(ctx, { pluginVersion: PLUGIN_VERSION, storageDir, cacheDir })
   const sessionState = await KbSessionStateService.register(ctx)
 
   const events = new KnowledgeEventBus()

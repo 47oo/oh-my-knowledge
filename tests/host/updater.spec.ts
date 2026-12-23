@@ -11,12 +11,14 @@ import {
   buildPinnedGitSpec,
   buildScrubbedGitEnv,
   DEFAULT_INSTALL_RETRY_DELAYS_MS,
+  DEFAULT_PREFLIGHT_GIT_TIMEOUT_MS,
   parseGitInstallSpec,
   PluginUpdaterService,
   readInstalledGitCommitFromLockfile,
   verifyGitRepositoryReachable,
   type DshPluginManagerLike,
 } from '../../src/host/updater.ts'
+import { readPluginPackageVersion } from '../../src/index.ts'
 
 const SHA_OLD = '1111111111111111111111111111111111111111'
 const SHA_NEW = '2222222222222222222222222222222222222222'
@@ -940,5 +942,408 @@ describe('PluginUpdaterService', () => {
     } finally {
       restoreEnv()
     }
+  })
+
+  it('invalidates stale checkCache when installed commit/version changes externally or during HMR reload startup race', async (t) => {
+    const rootOld = new Context()
+    t.onTestFinished(() => rootOld.fiber.dispose())
+    const profileDir = join(tmpDir, 'stale-cache-profile')
+    const storageDir = join(tmpDir, 'stale-cache-storage')
+    await mkdir(profileDir, { recursive: true })
+    await mkdir(storageDir, { recursive: true })
+
+    let nowMs = 1_700_000_000_000
+    let lockfileSha = SHA_OLD
+    let installedVersion = '0.1.2'
+    let remoteAvailable = true
+    const resolveGitHead = vi.fn(async () => {
+      if (!remoteAvailable) throw new Error('network down')
+      return { commit: SHA_NEW, version: '0.1.3' }
+    })
+
+    const makeManager = (): DshPluginManagerLike => ({
+      listBundles: async () => [{
+        name: 'oh-my-knowledge',
+        version: installedVersion,
+        installed: true,
+        enabled: true,
+        source: 'https://github.com/47oo/oh-my-knowledge',
+      }],
+    })
+    rootOld.provide('pluginManager' as never, makeManager() as never)
+    rootOld.provide('profileContext' as never, { dir: profileDir, name: 'desktop' } as never)
+
+    const updaterOld = new PluginUpdaterService(rootOld, {
+      pluginVersion: installedVersion,
+      storageDir,
+      now: () => nowMs,
+      resolveGitHead,
+      readLockfileCommit: async () => lockfileSha,
+    })
+    const cachedOld = await updaterOld.checkUpdate({ force: false })
+    expect(cachedOld.currentCommit).toBe(SHA_OLD)
+    expect(cachedOld.updateAvailable).toBe(true)
+    await updaterOld.dispose()
+
+    // Case A: User uninstalls and manually installs SHA_NEW (v0.1.3) 2 minutes later (within 1h cooldown).
+    nowMs += 2 * 60 * 1000
+    lockfileSha = SHA_NEW
+    installedVersion = '0.1.3'
+
+    const rootNew = new Context()
+    t.onTestFinished(() => rootNew.fiber.dispose())
+    rootNew.provide('pluginManager' as never, makeManager() as never)
+    rootNew.provide('profileContext' as never, { dir: profileDir, name: 'desktop' } as never)
+
+    // Even when network is temporarily unavailable right after reinstall, stale SHA_OLD cache must be evicted
+    // and never resurrected on subsequent force=false checks.
+    remoteAvailable = false
+    const updaterOffline = new PluginUpdaterService(rootNew, {
+      pluginVersion: installedVersion,
+      storageDir,
+      now: () => nowMs,
+      resolveGitHead,
+      readLockfileCommit: async () => lockfileSha,
+    })
+    const offlineCheck = await updaterOffline.checkUpdate({ force: false })
+    expect(offlineCheck.currentCommit).toBe(SHA_NEW)
+    expect(offlineCheck.currentVersion).toBe('0.1.3')
+    expect(offlineCheck.fromCache).toBe(false)
+    expect(offlineCheck.error).toContain('network down')
+
+    remoteAvailable = true
+    const onlineCheck = await updaterOffline.checkUpdate({ force: false })
+    expect(onlineCheck.currentCommit).toBe(SHA_NEW)
+    expect(onlineCheck.currentVersion).toBe('0.1.3')
+    expect(onlineCheck.updateAvailable).toBe(false)
+    expect(onlineCheck.fromCache).toBe(false)
+    await updaterOffline.dispose()
+
+    // Case B: HMR self-update race where new plugin instance boots inside installBundle BEFORE old finally writes.
+    const raceStorage = join(tmpDir, 'hmr-race-storage')
+    let raceSha = SHA_OLD
+    let newInstanceCheck: Awaited<ReturnType<PluginUpdaterService['checkUpdate']>> | undefined
+    const raceRoot = new Context()
+    t.onTestFinished(() => raceRoot.fiber.dispose())
+    raceRoot.provide('hmr' as never, {} as never)
+    raceRoot.provide('profileContext' as never, { dir: profileDir, name: 'desktop' } as never)
+
+    let raceOld!: PluginUpdaterService
+    const raceManager: DshPluginManagerLike = {
+      listBundles: async () => [{
+        name: 'oh-my-knowledge',
+        version: '0.1.2',
+        installed: true,
+        enabled: true,
+        source: 'https://github.com/47oo/oh-my-knowledge',
+      }],
+      removeBundle: async () => {
+        await raceOld.dispose()
+        return { application: 'applied' }
+      },
+      installBundle: async () => {
+        raceSha = SHA_NEW
+        const bootedCtx = new Context()
+        bootedCtx.provide('pluginManager' as never, {
+          listBundles: async () => [{
+            name: 'oh-my-knowledge',
+            version: '0.1.3',
+            installed: true,
+            enabled: true,
+            source: `https://github.com/47oo/oh-my-knowledge#${SHA_NEW}`,
+          }],
+        } as never)
+        bootedCtx.provide('profileContext' as never, { dir: profileDir, name: 'desktop' } as never)
+        const bootedUpdater = new PluginUpdaterService(bootedCtx, {
+          pluginVersion: '0.1.3',
+          storageDir: raceStorage,
+          now: () => nowMs + 5_000,
+          resolveGitHead: async () => ({ commit: SHA_NEW, version: '0.1.3' }),
+          readLockfileCommit: async () => raceSha,
+        })
+        newInstanceCheck = await bootedUpdater.checkUpdate({ force: false })
+        await bootedUpdater.dispose()
+        return { application: 'applied' }
+      },
+    }
+    raceRoot.provide('pluginManager' as never, raceManager as never)
+    raceOld = new PluginUpdaterService(raceRoot, {
+      pluginVersion: '0.1.2',
+      storageDir: raceStorage,
+      now: () => nowMs,
+      resolveGitHead: async () => ({ commit: SHA_NEW, version: '0.1.3' }),
+      verifyGitReachable: async () => undefined,
+      readLockfileCommit: async () => raceSha,
+    })
+
+    await raceOld.checkUpdate({ force: false })
+    await raceOld.startUpdate()
+    await waitForIdle(raceOld)
+    expect(newInstanceCheck?.currentCommit).toBe(SHA_NEW)
+    expect(newInstanceCheck?.updateAvailable).toBe(false)
+    expect(newInstanceCheck?.fromCache).toBe(false)
+  })
+
+  it('yields background retries and skips rollback when user manually reinstalls the plugin mid-update', async (t) => {
+    const root = new Context()
+    t.onTestFinished(() => root.fiber.dispose())
+    let installedSpec: string | null = `https://github.com/47oo/oh-my-knowledge#${SHA_OLD}`
+    const calls: string[] = []
+
+    const manager: DshPluginManagerLike = {
+      listBundles: async () => (installedSpec === null
+        ? []
+        : [{ name: 'oh-my-knowledge', version: '0.1.2', installed: true, enabled: true, source: installedSpec }]),
+      removeBundle: async (name) => {
+        calls.push(`remove:${name}`)
+        installedSpec = null
+        return { application: 'applied' }
+      },
+      installBundle: async (spec) => {
+        calls.push(`install:${spec}`)
+        return {
+          application: 'failed',
+          stage: 'install',
+          failedAt: 'spec-host',
+          packageResult: { kind: 'timeout', timedOut: true, output: 'dsh: connection to github.com timed out after 5000ms' },
+          error: { code: 'operation-error', diagnostic: 'dsh: connection to github.com timed out after 5000ms' },
+        }
+      },
+    }
+    root.provide('pluginManager' as never, manager as never)
+    root.provide('hmr' as never, {} as never)
+
+    const updater = new PluginUpdaterService(root, {
+      pluginVersion: '0.1.2',
+      storageDir: join(tmpDir, 'yield-manual'),
+      resolveGitHead: async () => ({ commit: SHA_NEW, version: '0.1.3' }),
+      verifyGitReachable: async () => undefined,
+      retryDelaysMs: [100, 200],
+      sleep: async () => {
+        // Simulate user manually reinstalling the plugin via DSH UI while updater is in retry backoff.
+        installedSpec = 'https://github.com/47oo/oh-my-knowledge'
+      },
+    })
+
+    await updater.startUpdate()
+    const status = await waitForIdle(updater)
+    expect(status.step).toBe('completed')
+    // Must stop immediately after attempt #1 without firing retry #2 or rollback!
+    expect(calls).toEqual([
+      'remove:oh-my-knowledge',
+      `install:https://github.com/47oo/oh-my-knowledge#${SHA_NEW}`,
+    ])
+  })
+
+  it('falls back to a pre-removal local offline backup when both remote install and remote rollback fail, while preserving Git update origin', async (t) => {
+    const root = new Context()
+    t.onTestFinished(() => root.fiber.dispose())
+    const profileDir = join(tmpDir, 'offline-profile')
+    const storageDir = join(tmpDir, 'offline-storage')
+    const cacheDir = join(tmpDir, 'offline-cache')
+    const realPkgDir = join(profileDir, 'node_modules', '.pnpm', 'oh-my-knowledge@0.1.2', 'node_modules', 'oh-my-knowledge')
+    await mkdir(join(realPkgDir, 'lib'), { recursive: true })
+    await mkdir(join(realPkgDir, 'locale'), { recursive: true })
+    await writeFile(join(realPkgDir, 'package.json'), JSON.stringify({ name: 'oh-my-knowledge', version: '0.1.2' }, null, 2))
+    await writeFile(join(realPkgDir, 'cordis.patch.yml'), '- id: oh-my-knowledge\n')
+    await writeFile(join(realPkgDir, 'lib', 'index.js'), 'export const name = "oh-my-knowledge"\n')
+    await writeFile(join(realPkgDir, 'locale', 'en.json'), '{"title":"Knowledge base"}\n')
+    // Create symlink matching pnpm's node_modules layout (use junction on Windows to avoid admin privilege EPERM).
+    const { symlink } = await import('node:fs/promises')
+    await symlink(realPkgDir, join(profileDir, 'node_modules', 'oh-my-knowledge'), process.platform === 'win32' ? 'junction' : 'dir')
+
+    let installedSpec: string | null = `https://github.com/47oo/oh-my-knowledge#${SHA_OLD}`
+    const calls: string[] = []
+    let hmrBootCheckDuringOfflineInstall: Awaited<ReturnType<PluginUpdaterService['checkUpdate']>> | undefined
+    const manager: DshPluginManagerLike = {
+      listBundles: async () => (installedSpec === null
+        ? []
+        : [{ name: 'oh-my-knowledge', version: '0.1.2', installed: true, enabled: true, source: installedSpec }]),
+      removeBundle: async (name) => {
+        calls.push(`remove:${name}`)
+        installedSpec = null
+        // Simulate pnpm remove deleting node_modules/oh-my-knowledge
+        await rm(join(profileDir, 'node_modules', 'oh-my-knowledge'), { recursive: true, force: true })
+        return { application: 'applied' }
+      },
+      installBundle: async (spec) => {
+        calls.push(`install:${spec}`)
+        if (spec.startsWith('file:')) {
+          const localDir = spec.slice('file:'.length)
+          expect(existsSync(join(localDir, 'package.json'))).toBe(true)
+          expect(existsSync(join(localDir, 'lib', 'index.js'))).toBe(true)
+          installedSpec = spec
+          // Under HMR, the restored plugin boots and runs `checkUpdate({ force: false })` BEFORE `installBundle` resolves:
+          // `rollbackOrigin` must already be durable on disk so the restored instance never caches `sourceKind: 'local'`.
+          const hmrRestoredUpdater = new PluginUpdaterService(root, {
+            pluginVersion: '0.1.2',
+            storageDir,
+            cacheDir,
+            resolveGitHead: async () => ({ commit: SHA_NEW, version: '0.1.3' }),
+          })
+          hmrBootCheckDuringOfflineInstall = await hmrRestoredUpdater.checkUpdate({ force: false })
+          await hmrRestoredUpdater.dispose()
+          return { application: 'applied' }
+        }
+        return {
+          application: 'failed',
+          stage: 'install',
+          failedAt: 'spec-host',
+          packageResult: { kind: 'timeout', timedOut: true, output: 'dsh: connection to github.com timed out after 5000ms' },
+          error: { code: 'operation-error', diagnostic: 'dsh: connection to github.com timed out after 5000ms' },
+        }
+      },
+    }
+    root.provide('pluginManager' as never, manager as never)
+    root.provide('hmr' as never, {} as never)
+    root.provide('profileContext' as never, { dir: profileDir, name: 'desktop' } as never)
+
+    const updater = new PluginUpdaterService(root, {
+      pluginVersion: '0.1.2',
+      storageDir,
+      cacheDir,
+      resolveGitHead: async () => ({ commit: SHA_NEW, version: '0.1.3' }),
+      verifyGitReachable: async () => undefined,
+      retryDelaysMs: [10],
+      sleep: async () => undefined,
+    })
+
+    await updater.startUpdate()
+    const status = await waitForIdle(updater)
+    expect(status.step).toBe('failed')
+    expect(status.restoredPrevious).toBe(true)
+    expect(installedSpec?.startsWith('file:')).toBe(true)
+    expect(calls.some(c => c.startsWith('install:file:'))).toBe(true)
+    // Verify HMR boot inside installBundle('file:...') immediately saw the preserved Git origin (not 'local').
+    expect(hmrBootCheckDuringOfflineInstall?.sourceKind).toBe('git')
+    expect(hmrBootCheckDuringOfflineInstall?.canUpdate).toBe(true)
+    expect(hmrBootCheckDuringOfflineInstall?.currentCommit).toBe(SHA_OLD)
+    expect(hmrBootCheckDuringOfflineInstall?.targetSpec).toBe(`https://github.com/47oo/oh-my-knowledge#${SHA_NEW}`)
+
+    // After offline local backup recovery, a fresh updater instance must still recognize the original Git
+    // origin so the user can retry updating once VPN recovers (instead of staying stuck in sourceKind: 'local').
+    const updaterAfterRecovery = new PluginUpdaterService(root, {
+      pluginVersion: '0.1.2',
+      storageDir,
+      cacheDir,
+      resolveGitHead: async () => ({ commit: SHA_NEW, version: '0.1.3' }),
+    })
+    const checkAfterRecovery = await updaterAfterRecovery.checkUpdate({ force: true })
+    expect(checkAfterRecovery.sourceKind).toBe('git')
+    expect(checkAfterRecovery.canUpdate).toBe(true)
+    expect(checkAfterRecovery.currentCommit).toBe(SHA_OLD)
+    expect(checkAfterRecovery.targetSpec).toBe(`https://github.com/47oo/oh-my-knowledge#${SHA_NEW}`)
+    await updaterAfterRecovery.dispose()
+  })
+
+  it('enforces a preflight Git timeout strictly below DSH 5000ms and reads plugin version from package.json', async (t) => {
+    expect(DEFAULT_PREFLIGHT_GIT_TIMEOUT_MS).toBeLessThan(5_000)
+
+    const pkg = JSON.parse(await readFile(join(import.meta.dirname, '../../package.json'), 'utf8')) as { version: string }
+    expect(readPluginPackageVersion()).toBe(pkg.version)
+
+    // Verify verifyGitRepositoryReachable aborts promptly on a silent stalling proxy within its timeout bound.
+    const openSockets = new Set<Socket>()
+    const stallingServer = createServer((req) => {
+      openSockets.add(req.socket)
+      req.socket.once('close', () => openSockets.delete(req.socket))
+      // Intentionally never respond so git ls-remote hits timeoutMs.
+    })
+    await new Promise<void>(resolve => stallingServer.listen(0, '127.0.0.1', resolve))
+    t.onTestFinished(() => new Promise<void>((resolve) => {
+      for (const s of openSockets) s.destroy()
+      stallingServer.close(() => resolve())
+    }))
+
+    const port = (stallingServer.address() as AddressInfo).port
+    const emptyGitConfig = join(tmpDir, 'stall.gitconfig')
+    await writeFile(emptyGitConfig, '')
+    const saved = new Map<string, { present: boolean; value: string | undefined }>()
+    for (const key of ['NO_PROXY', 'no_proxy', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL']) {
+      saved.set(key, { present: Object.hasOwn(process.env, key), value: process.env[key] })
+    }
+    const restore = () => {
+      for (const [key, entry] of saved) {
+        if (!entry.present || entry.value === undefined) Reflect.deleteProperty(process.env, key)
+        else process.env[key] = entry.value
+      }
+    }
+    t.onTestFinished(restore)
+
+    try {
+      process.env.NO_PROXY = '127.0.0.1,localhost'
+      process.env.no_proxy = '127.0.0.1,localhost'
+      process.env.GIT_CONFIG_NOSYSTEM = '1'
+      process.env.GIT_CONFIG_GLOBAL = emptyGitConfig
+
+      const spec = parseGitInstallSpec(`http://127.0.0.1:${port}/47oo/oh-my-knowledge.git`)!
+      let caughtError: unknown
+      try {
+        await verifyGitRepositoryReachable(spec, undefined, 400)
+      } catch (err: unknown) {
+        caughtError = err
+      }
+      expect(caughtError).toBeDefined()
+      const procErr = caughtError as { killed?: boolean; signal?: string | null }
+      expect(procErr.killed === true || (typeof procErr.signal === 'string' && procErr.signal !== '')).toBe(true)
+    } finally {
+      restore()
+    }
+  })
+
+  it('removes and rolls back a broken stage=enable install instead of misclassifying it as an external reinstall', async (t) => {
+    const root = new Context()
+    t.onTestFinished(() => root.fiber.dispose())
+    let installedSpec: string | null = `https://github.com/47oo/oh-my-knowledge#${SHA_OLD}`
+    const calls: string[] = []
+
+    const manager: DshPluginManagerLike = {
+      listBundles: async () => (installedSpec === null
+        ? []
+        : [{ name: 'oh-my-knowledge', version: '0.1.2', installed: true, enabled: true, source: installedSpec }]),
+      removeBundle: async (name) => {
+        calls.push(`remove:${name}`)
+        installedSpec = null
+        return { application: 'applied' }
+      },
+      installBundle: async (spec) => {
+        calls.push(`install:${spec}`)
+        if (spec.includes(SHA_NEW)) {
+          // Simulate pnpm installing the new bundle into package.json before Cordis activation fails.
+          installedSpec = spec
+          return {
+            application: 'failed',
+            stage: 'enable',
+            error: { code: 'operation-error', diagnostic: 'plugin activation failed' },
+          }
+        }
+        installedSpec = spec
+        return { application: 'applied' }
+      },
+    }
+    root.provide('pluginManager' as never, manager as never)
+    root.provide('hmr' as never, {} as never)
+
+    const updater = new PluginUpdaterService(root, {
+      pluginVersion: '0.1.2',
+      storageDir: join(tmpDir, 'enable-fail-rollback'),
+      resolveGitHead: async () => ({ commit: SHA_NEW, version: '0.1.3' }),
+      verifyGitReachable: async () => undefined,
+      retryDelaysMs: [10],
+      sleep: async () => undefined,
+    })
+
+    await updater.startUpdate()
+    const status = await waitForIdle(updater)
+    expect(status.step).toBe('failed')
+    expect(status.restoredPrevious).toBe(true)
+    expect(status.error).toContain('plugin activation failed')
+    expect(installedSpec).toBe(`https://github.com/47oo/oh-my-knowledge#${SHA_OLD}`)
+    expect(calls).toEqual([
+      'remove:oh-my-knowledge',
+      `install:https://github.com/47oo/oh-my-knowledge#${SHA_NEW}`,
+      'remove:oh-my-knowledge',
+      `install:https://github.com/47oo/oh-my-knowledge#${SHA_OLD}`,
+    ])
   })
 })

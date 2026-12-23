@@ -1,6 +1,6 @@
 {
   "name": "oh-my-knowledge",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Portable local Markdown and reference-document knowledge base plugin for DeepSeek Harness",
   "license": "MIT",
   "type": "module",

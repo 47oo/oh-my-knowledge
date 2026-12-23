@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process'
-import { mkdir, readFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { cp, mkdir, readFile, realpath, rename, rm } from 'node:fs/promises'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import yaml from 'js-yaml'
@@ -26,11 +28,21 @@ const MAX_LOG_LINES = 60
 /** Default cooldown window for background update checks (1 hour). */
 export const UPDATE_CHECK_COOLDOWN_MS = 60 * 60 * 1000
 
+/**
+ * Default timeout (ms) for pre-removal Git connectivity verification.
+ * Kept strictly below DSH's 5000ms `githubConnectionTimeoutMs` so slow/unstable proxies abort before
+ * uninstalling the running bundle instead of passing preflight and failing immediately inside `installBundle`.
+ */
+export const DEFAULT_PREFLIGHT_GIT_TIMEOUT_MS = 4_000
+
 /** Default backoff delays (ms) between pre-removal Git connectivity checks. */
 export const DEFAULT_PREFLIGHT_RETRY_DELAYS_MS: readonly number[] = [1_000]
 
 /** Default exponential backoff delays (ms) between transient network install/restore retries. */
 export const DEFAULT_INSTALL_RETRY_DELAYS_MS: readonly number[] = [1_500, 3_000, 6_000]
+
+/** Git auth refusals prove the remote Git host answered within the deadline rather than timing out. */
+const GIT_AUTH_REFUSAL_RE = /The requested URL returned error:\s*40[13]\b|Authentication failed|could not read Username/i
 
 const NON_RETRYABLE_ERROR_CODES = new Set([
   'invalid-spec',
@@ -135,11 +147,14 @@ export interface RemoteGitHead {
 export interface PluginUpdaterDeps {
   readonly pluginVersion: string
   readonly storageDir: string
+  /** Optional cache directory for temporary pre-removal offline rollback backups. */
+  readonly cacheDir?: string
   readonly now?: () => number
   readonly cooldownMs?: number
   readonly resolveGitHead?: (parsed: ParsedGitSpec, signal?: AbortSignal) => Promise<RemoteGitHead>
   readonly verifyGitReachable?: (parsed: ParsedGitSpec, signal?: AbortSignal) => Promise<void>
   readonly readLockfileCommit?: (profileDir: string) => Promise<string | null>
+  readonly createRollbackBackup?: (profileDir: string) => Promise<string | null>
   readonly preflightRetryDelaysMs?: readonly number[]
   readonly retryDelaysMs?: readonly number[]
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
@@ -161,6 +176,12 @@ interface MutableUpdateJobState {
   finishedAt: number | null
 }
 
+interface PersistedRollbackOrigin {
+  readonly backupDir: string
+  readonly sourceSpec: string
+  readonly commit: string | null
+}
+
 interface PersistedUpdateFile {
   readonly version: 1
   readonly checkCache?: {
@@ -168,6 +189,7 @@ interface PersistedUpdateFile {
     readonly cachedAt: number
   }
   readonly lastStatus?: PluginUpdateStatus
+  readonly rollbackOrigin?: PersistedRollbackOrigin
 }
 
 function cloneJobStatus(state: MutableUpdateJobState): PluginUpdateStatus {
@@ -225,18 +247,32 @@ function compareSimpleSemver(a: string, b: string): number {
 }
 
 async function readPersistedFile(statePath: string): Promise<PersistedUpdateFile> {
+  let raw: string
   try {
-    const raw = await readFile(statePath, 'utf8')
-    const parsed = JSON.parse(raw) as Partial<PersistedUpdateFile>
-    if (parsed.version === 1) {
-      return {
-        version: 1,
-        ...(parsed.checkCache !== undefined ? { checkCache: parsed.checkCache } : {}),
-        ...(parsed.lastStatus !== undefined ? { lastStatus: parsed.lastStatus } : {}),
-      }
+    raw = await readFile(statePath, 'utf8')
+  } catch (_readError) {
+    return { version: 1 }
+  }
+  let parsed: Partial<PersistedUpdateFile>
+  try {
+    parsed = JSON.parse(raw) as Partial<PersistedUpdateFile>
+  } catch (_parseError) {
+    return { version: 1 }
+  }
+  if (parsed.version === 1) {
+    const origin = parsed.rollbackOrigin
+    const validOrigin = origin !== undefined
+      && typeof origin.backupDir === 'string' && origin.backupDir.trim() !== ''
+      && typeof origin.sourceSpec === 'string' && origin.sourceSpec.trim() !== ''
+      && (origin.commit === null || typeof origin.commit === 'string')
+      ? origin
+      : undefined
+    return {
+      version: 1,
+      ...(parsed.checkCache !== undefined ? { checkCache: parsed.checkCache } : {}),
+      ...(parsed.lastStatus !== undefined ? { lastStatus: parsed.lastStatus } : {}),
+      ...(validOrigin !== undefined ? { rollbackOrigin: validOrigin } : {}),
     }
-  } catch {
-    // Missing or unreadable state file resets cleanly to an empty record.
   }
   return { version: 1 }
 }
@@ -244,9 +280,78 @@ async function readPersistedFile(statePath: string): Promise<PersistedUpdateFile
 async function writePersistedFile(statePath: string, data: PersistedUpdateFile): Promise<void> {
   try {
     await mkdir(dirname(statePath), { recursive: true })
+  } catch (_mkdirError) {
+    return
+  }
+  try {
     await atomicWriteFile(statePath, JSON.stringify(data, null, 2) + '\n')
-  } catch {
+  } catch (_writeError) {
     // Best-effort status/cache persistence must not abort an update operation.
+  }
+}
+
+function normalizeLocalSpecPath(spec: string): string {
+  const stripped = spec.trim().replace(/^(?:file|link):/i, '')
+  const resolved = resolve(stripped)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function matchesManagedBackupSpec(sourceSpec: string | undefined, origin: PersistedRollbackOrigin | undefined): boolean {
+  if (sourceSpec === undefined || origin === undefined || !isLocalPathSpec(sourceSpec)) return false
+  return normalizeLocalSpecPath(sourceSpec) === normalizeLocalSpecPath(origin.backupDir)
+}
+
+/**
+ * Snapshot the currently installed `oh-my-knowledge` bundle files into an isolated cache directory
+ * before HMR `removeBundle` deletes `node_modules/oh-my-knowledge`, enabling offline fallback rollback
+ * if remote GitHub install and remote rollback both fail over an unstable network.
+ * @param profileDir - DSH profile directory containing `node_modules/oh-my-knowledge`.
+ * @param backupDir - Destination directory under the plugin cache for the offline backup copy.
+ * @returns The resolved backup directory path when created, or `null` if no installed package exists.
+ */
+export async function createLocalRollbackBackup(profileDir: string, backupDir: string): Promise<string | null> {
+  const installedLink = join(profileDir, 'node_modules', PACKAGE_NAME)
+  let sourceDir: string
+  try {
+    sourceDir = await realpath(installedLink)
+  } catch (_error) {
+    // Missing or unreadable node_modules package (e.g., mocked profile) skips offline backup safely.
+    return null
+  }
+  if (!existsSync(join(sourceDir, 'package.json'))) return null
+
+  const targetDir = resolve(backupDir)
+  // When recovering from a previous offline backup install, node_modules/oh-my-knowledge may already resolve to targetDir.
+  if (normalizeLocalSpecPath(sourceDir) === normalizeLocalSpecPath(targetDir)) {
+    return targetDir
+  }
+  const parentDir = dirname(targetDir)
+  let stagingDir: string | undefined
+  try {
+    await mkdir(parentDir, { recursive: true, mode: 0o700 })
+    stagingDir = join(parentDir, `.rollback-staging-${randomBytes(6).toString('hex')}`)
+    await cp(sourceDir, stagingDir, {
+      recursive: true,
+      dereference: true,
+      filter: (entryPath: string) => {
+        const rel = relative(sourceDir, entryPath)
+        if (rel === '') return true
+        const firstSeg = rel.split(/[\\/]/u)[0]
+        return firstSeg !== 'node_modules' && firstSeg !== '.git'
+      },
+    })
+    if (!existsSync(join(stagingDir, 'package.json'))) {
+      await rm(stagingDir, { recursive: true, force: true })
+      return null
+    }
+    await rm(targetDir, { recursive: true, force: true })
+    await rename(stagingDir, targetDir)
+    return targetDir
+  } catch (_backupError) {
+    if (stagingDir !== undefined) {
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
+    }
+    return null
   }
 }
 
@@ -424,6 +529,7 @@ export function buildScrubbedGitEnv(baseEnv: NodeJS.ProcessEnv = process.env): N
     if (key.toUpperCase().startsWith('DSH_')) continue
     env[key] = value
   }
+  env.LC_ALL = 'C'
   env.GIT_TERMINAL_PROMPT = '0'
   env.GCM_INTERACTIVE = 'never'
   env.GIT_ASKPASS = ''
@@ -497,28 +603,47 @@ async function defaultResolveGitHead(parsed: ParsedGitSpec, signal?: AbortSignal
 }
 
 /**
- * Verify live Git transport reachability to `parsed.lsRemoteUrl` via non-interactive `git ls-remote` before
- * removing an installed HMR bundle. Unlike `defaultResolveGitHead`, this check omits the GitHub REST API
- * fallback so updates do not uninstall the active bundle when Git itself cannot reach the repository.
+ * Verify live Git transport reachability to `parsed.lsRemoteUrl` via non-interactive
+ * `git -c credential.helper= ls-remote` before removing an installed HMR bundle.
+ * Matches DSH's `checkGithubConnection` probe and enforces a stricter timeout (`DEFAULT_PREFLIGHT_GIT_TIMEOUT_MS`)
+ * so unstable/slow connections abort safely before uninstalling the running plugin.
  * @param parsed - Normalized Git install spec.
  * @param signal - Optional cancellation signal used before removal starts.
- * @throws {Error} When `git ls-remote` exits non-zero, times out, is aborted via `signal`, or prints no commit hash.
+ * @param timeoutMs - Optional reachability deadline in milliseconds (defaults to `DEFAULT_PREFLIGHT_GIT_TIMEOUT_MS`).
+ * @throws {Error} When `git ls-remote` fails with a network/timeout error, is aborted via `signal`, or prints no commit hash.
  */
-export async function verifyGitRepositoryReachable(parsed: ParsedGitSpec, signal?: AbortSignal): Promise<void> {
-  const { stdout } = await execFileAsync(
-    'git',
-    ['ls-remote', '--', parsed.lsRemoteUrl, 'HEAD'],
-    {
-      timeout: 8_000,
-      windowsHide: true,
-      signal,
-      env: buildScrubbedGitEnv(),
-    },
-  )
-  const firstLine = stdout.split(/\r?\n/u).map(l => l.trim()).find(Boolean)
-  const sha = firstLine?.split(/\s+/u)[0]
-  if (sha === undefined || !FULL_SHA_RE.test(sha)) {
-    throw new Error(`git ls-remote returned no commit from ${sanitizeDiagnosticText(parsed.lsRemoteUrl)}`)
+export async function verifyGitRepositoryReachable(
+  parsed: ParsedGitSpec,
+  signal?: AbortSignal,
+  timeoutMs = DEFAULT_PREFLIGHT_GIT_TIMEOUT_MS,
+): Promise<void> {
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['-c', 'credential.helper=', 'ls-remote', '--', parsed.lsRemoteUrl, 'HEAD'],
+      {
+        timeout: timeoutMs,
+        windowsHide: true,
+        signal,
+        env: buildScrubbedGitEnv(),
+      },
+    )
+    const firstLine = stdout.split(/\r?\n/u).map(l => l.trim()).find(Boolean)
+    const sha = firstLine?.split(/\s+/u)[0]
+    if (sha === undefined || !FULL_SHA_RE.test(sha)) {
+      throw new Error(`git ls-remote returned no commit from ${sanitizeDiagnosticText(parsed.lsRemoteUrl)}`)
+    }
+  } catch (error: unknown) {
+    if (signal?.aborted) throw error
+    const stderr = typeof (error as { stderr?: unknown })?.stderr === 'string'
+      ? (error as { stderr: string }).stderr
+      : ''
+    const message = error instanceof Error ? error.message : String(error)
+    // An HTTP 401/403 authentication refusal proves the host answered within the deadline; leave auth to pnpm.
+    if (GIT_AUTH_REFUSAL_RE.test(`${message}\n${stderr}`)) {
+      return
+    }
+    throw error
   }
 }
 
@@ -605,6 +730,35 @@ function isRetryableInstallFailure(result: DshChangeResultLike): boolean {
   return TRANSIENT_NETWORK_DIAG_RE.test(diagnostic)
 }
 
+interface InstalledIdentity {
+  readonly currentVersion: string
+  readonly currentCommit: string | null
+  readonly sourceSpec: string | null
+  readonly installed: boolean
+}
+
+function matchesCachedIdentity(cached: PluginUpdateCheckResult, identity: InstalledIdentity): boolean {
+  if (cached.currentVersion !== identity.currentVersion) return false
+  const cachedCommit = cached.currentCommit !== null ? cached.currentCommit.toLowerCase() : null
+  const currentCommit = identity.currentCommit !== null ? identity.currentCommit.toLowerCase() : null
+  if (cachedCommit !== currentCommit) return false
+  const cachedSource = cached.sourceSpec ?? null
+  if (cachedSource !== identity.sourceSpec) return false
+  if (identity.installed && cached.sourceKind === 'unavailable') return false
+  if (!identity.installed && cached.sourceKind !== 'unavailable' && cached.sourceKind !== 'local') return false
+  return true
+}
+
+async function isBundleInstalled(manager: DshPluginManagerLike): Promise<boolean> {
+  try {
+    const list = await manager.listBundles()
+    return list.some(item => item.name === PACKAGE_NAME && item.installed === true)
+  } catch (_error) {
+    // Transient manager read errors must not falsely claim external reinstallation.
+    return false
+  }
+}
+
 /**
  * Host service that detects how `oh-my-knowledge` was installed (Git/GitHub, npm registry, or local path),
  * checks for newer commits/versions with a 1-hour persisted cooldown cache, and orchestrates Host-authoritative
@@ -613,11 +767,13 @@ function isRetryableInstallFailure(result: DshChangeResultLike): boolean {
 export class PluginUpdaterService {
   private readonly pluginVersion: string
   private readonly statePath: string
+  private readonly backupDir: string
   private readonly now: () => number
   private readonly cooldownMs: number
   private readonly resolveGitHead: (parsed: ParsedGitSpec, signal?: AbortSignal) => Promise<RemoteGitHead>
   private readonly verifyGitReachable: (parsed: ParsedGitSpec, signal?: AbortSignal) => Promise<void>
   private readonly readLockfileCommit: (profileDir: string) => Promise<string | null>
+  private readonly createRollbackBackup: (profileDir: string) => Promise<string | null>
   private readonly preflightRetryDelaysMs: readonly number[]
   private readonly retryDelaysMs: readonly number[]
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>
@@ -633,11 +789,14 @@ export class PluginUpdaterService {
   constructor(private readonly ctx: Context, deps: PluginUpdaterDeps) {
     this.pluginVersion = deps.pluginVersion
     this.statePath = join(deps.storageDir, 'update-state.json')
+    const backupRoot = deps.cacheDir ?? join(deps.storageDir, 'cache')
+    this.backupDir = resolve(join(backupRoot, 'rollback-backup', PACKAGE_NAME))
     this.now = deps.now ?? (() => Date.now())
     this.cooldownMs = deps.cooldownMs ?? UPDATE_CHECK_COOLDOWN_MS
     this.resolveGitHead = deps.resolveGitHead ?? defaultResolveGitHead
     this.verifyGitReachable = resolveVerifyGitReachable(deps)
     this.readLockfileCommit = deps.readLockfileCommit ?? readInstalledGitCommitFromLockfile
+    this.createRollbackBackup = deps.createRollbackBackup ?? (profileDir => createLocalRollbackBackup(profileDir, this.backupDir))
     this.preflightRetryDelaysMs = deps.preflightRetryDelaysMs ?? DEFAULT_PREFLIGHT_RETRY_DELAYS_MS
     this.retryDelaysMs = deps.retryDelaysMs ?? DEFAULT_INSTALL_RETRY_DELAYS_MS
     this.sleep = deps.sleep ?? defaultSleep
@@ -696,6 +855,7 @@ export class PluginUpdaterService {
     readonly profileDir: string | undefined
     readonly bundle: DshBundleInfoLike | undefined
     readonly sourceSpec: string | undefined
+    readonly recoveredFromBackup: PersistedRollbackOrigin | undefined
     readonly currentVersion: string
   }> {
     const manager = this.getPluginManager()
@@ -705,14 +865,53 @@ export class PluginUpdaterService {
       try {
         const list = await manager.listBundles()
         bundle = list.find(item => item.name === PACKAGE_NAME)
-      } catch {
+      } catch (_error) {
+        // Manager lookup failures degrade cleanly to profile manifest fallback.
         bundle = undefined
       }
     }
     const rawSourceSpec = bundle?.source ?? await this.readProfileDepSpec(profileDir)
-    const sourceSpec = rawSourceSpec !== undefined ? stripHttpUrlCredentials(rawSourceSpec) : undefined
+    const cleanSourceSpec = rawSourceSpec !== undefined ? stripHttpUrlCredentials(rawSourceSpec) : undefined
+    const persisted = await readPersistedFile(this.statePath)
+    const recoveredFromBackup = matchesManagedBackupSpec(cleanSourceSpec, persisted.rollbackOrigin)
+      ? persisted.rollbackOrigin
+      : undefined
+    const sourceSpec = recoveredFromBackup !== undefined
+      ? stripHttpUrlCredentials(recoveredFromBackup.sourceSpec)
+      : cleanSourceSpec
     const currentVersion = bundle?.version ?? this.pluginVersion
-    return { manager, profileDir, bundle, sourceSpec, currentVersion }
+    return { manager, profileDir, bundle, sourceSpec, recoveredFromBackup, currentVersion }
+  }
+
+  private async readInstalledIdentity(): Promise<InstalledIdentity> {
+    const { profileDir, bundle, sourceSpec, recoveredFromBackup, currentVersion } = await this.inspectInstallation()
+    const parsedGit = sourceSpec !== undefined ? parseGitInstallSpec(sourceSpec) : null
+    let currentCommit: string | null = null
+    if (parsedGit !== null || bundle?.update === 'git') {
+      const effectiveGit = parsedGit ?? parseGitInstallSpec(DEFAULT_GIT_REPO_URL)!
+      if (effectiveGit.pinnedCommit !== null) {
+        currentCommit = effectiveGit.pinnedCommit
+      } else if (recoveredFromBackup?.commit !== undefined && recoveredFromBackup.commit !== null) {
+        currentCommit = recoveredFromBackup.commit
+      } else if (profileDir !== undefined) {
+        currentCommit = await this.readLockfileCommit(profileDir)
+      }
+    }
+    return {
+      currentVersion,
+      currentCommit,
+      sourceSpec: sourceSpec ?? null,
+      installed: bundle?.installed === true,
+    }
+  }
+
+  private async clearPersistedCheckCache(): Promise<void> {
+    this.memoryCache = undefined
+    await this.enqueuePersist(prev => ({
+      version: 1,
+      ...(prev.lastStatus !== undefined ? { lastStatus: prev.lastStatus } : {}),
+      ...(prev.rollbackOrigin !== undefined ? { rollbackOrigin: prev.rollbackOrigin } : {}),
+    }))
   }
 
   private async readCachedCheck(): Promise<{ readonly result: PluginUpdateCheckResult; readonly cachedAt: number } | undefined> {
@@ -727,7 +926,10 @@ export class PluginUpdaterService {
 
   /**
    * Check whether a newer commit or release is available for `oh-my-knowledge`.
-   * Reuses a 1-hour persisted cached result unless `force: true` is passed.
+   * Reuses a 1-hour persisted cached result unless `force: true` is passed or the locally installed
+   * version, Git commit, or source specification changed (e.g., after manual uninstall and reinstall).
+   * @param options - Cache bypass and cancellation options.
+   * @returns Current installation identity and remote update availability.
    */
   async checkUpdate(options: { readonly force?: boolean; readonly signal?: AbortSignal } = {}): Promise<PluginUpdateCheckResult> {
     this.pluginAbort.signal.throwIfAborted()
@@ -737,10 +939,29 @@ export class PluginUpdaterService {
     combinedSignal.throwIfAborted()
 
     const force = options.force === true
+    const tracked = this.runCheckUpdate(force, combinedSignal)
+    this.activeChecks.add(tracked)
+    try {
+      return await tracked
+    } finally {
+      this.activeChecks.delete(tracked)
+    }
+  }
+
+  private async runCheckUpdate(force: boolean, combinedSignal: AbortSignal): Promise<PluginUpdateCheckResult> {
     if (!force) {
       const cached = await this.readCachedCheck()
+      combinedSignal.throwIfAborted()
       if (cached !== undefined && this.now() - cached.cachedAt < this.cooldownMs) {
-        return { ...cached.result, fromCache: true }
+        const currentIdentity = await this.readInstalledIdentity()
+        combinedSignal.throwIfAborted()
+        if (matchesCachedIdentity(cached.result, currentIdentity)) {
+          return { ...cached.result, fromCache: true }
+        }
+        // Installed package changed externally (e.g., manual uninstall + reinstall or HMR race):
+        // evict the stale cache immediately so even a subsequent offline check never resurrects it.
+        await this.clearPersistedCheckCache()
+        combinedSignal.throwIfAborted()
       }
       if (this.inflightCheck !== undefined) {
         return await this.inflightCheck
@@ -748,20 +969,31 @@ export class PluginUpdaterService {
     }
 
     const run = this.performCheck(combinedSignal)
-    this.activeChecks.add(run)
     if (!force) {
       this.inflightCheck = run
     }
     try {
       const result = await run
-      if (result.error === null && !this.pluginAbort.signal.aborted) {
-        const entry = { result, cachedAt: this.now() }
-        this.memoryCache = entry
-        await this.enqueuePersist(prev => ({ ...prev, checkCache: entry }))
+      if (!this.pluginAbort.signal.aborted) {
+        if (result.error === null) {
+          const entry = { result, cachedAt: this.now() }
+          this.memoryCache = entry
+          await this.enqueuePersist(prev => ({ ...prev, checkCache: entry }))
+        } else {
+          // If a forced check fails while offline, still evict any cached result belonging to an older install.
+          const cached = await this.readCachedCheck()
+          if (cached !== undefined && !matchesCachedIdentity(cached.result, {
+            currentVersion: result.currentVersion,
+            currentCommit: result.currentCommit,
+            sourceSpec: result.sourceSpec,
+            installed: result.sourceKind !== 'unavailable',
+          })) {
+            await this.clearPersistedCheckCache()
+          }
+        }
       }
       return result
     } finally {
-      this.activeChecks.delete(run)
       if (this.inflightCheck === run) {
         this.inflightCheck = undefined
       }
@@ -770,10 +1002,10 @@ export class PluginUpdaterService {
 
   private async performCheck(signal: AbortSignal): Promise<PluginUpdateCheckResult> {
     const checkedAt = this.now()
-    const { manager, profileDir, bundle, sourceSpec, currentVersion } = await this.inspectInstallation()
+    const { manager, profileDir, bundle, sourceSpec, recoveredFromBackup, currentVersion } = await this.inspectInstallation()
     signal.throwIfAborted()
 
-    if (sourceSpec !== undefined && isLocalPathSpec(sourceSpec)) {
+    if (recoveredFromBackup === undefined && sourceSpec !== undefined && isLocalPathSpec(sourceSpec)) {
       return {
         packageName: PACKAGE_NAME,
         currentVersion,
@@ -814,8 +1046,14 @@ export class PluginUpdaterService {
     const parsedGit = sourceSpec !== undefined ? parseGitInstallSpec(sourceSpec) : null
     if (parsedGit !== null || bundle.update === 'git') {
       const effectiveGit = parsedGit ?? parseGitInstallSpec(DEFAULT_GIT_REPO_URL)!
-      const currentCommit = effectiveGit.pinnedCommit
-        ?? (profileDir !== undefined ? await this.readLockfileCommit(profileDir) : null)
+      let currentCommit: string | null = null
+      if (effectiveGit.pinnedCommit !== null) {
+        currentCommit = effectiveGit.pinnedCommit
+      } else if (recoveredFromBackup?.commit !== undefined && recoveredFromBackup.commit !== null) {
+        currentCommit = recoveredFromBackup.commit
+      } else if (profileDir !== undefined) {
+        currentCommit = await this.readLockfileCommit(profileDir)
+      }
       signal.throwIfAborted()
 
       try {
@@ -1087,6 +1325,7 @@ export class PluginUpdaterService {
     }
 
     const hasHmr = this.hasHmr()
+    const profileDir = this.getProfileDir()
     const nowFn = this.now
     const enqueuePersist = (update: (prev: PersistedUpdateFile) => PersistedUpdateFile) => this.enqueuePersist(update)
     const rollbackSpec = (() => {
@@ -1113,9 +1352,11 @@ export class PluginUpdaterService {
       state,
       manager,
       hasHmr,
+      profileDir,
       ctx: this.ctx,
       preflightSignal: this.pluginAbort.signal,
       verifyGitReachable: this.verifyGitReachable,
+      createRollbackBackup: this.createRollbackBackup,
       preflightRetryDelaysMs: this.preflightRetryDelaysMs,
       retryDelaysMs: this.retryDelaysMs,
       sleepFn: this.sleep,
@@ -1136,9 +1377,11 @@ async function runScopedUpdate(params: {
   readonly state: MutableUpdateJobState
   readonly manager: DshPluginManagerLike
   readonly hasHmr: boolean
+  readonly profileDir: string | undefined
   readonly ctx: Context
   readonly preflightSignal: AbortSignal
   readonly verifyGitReachable: (parsed: ParsedGitSpec, signal?: AbortSignal) => Promise<void>
+  readonly createRollbackBackup: (profileDir: string) => Promise<string | null>
   readonly preflightRetryDelaysMs: readonly number[]
   readonly retryDelaysMs: readonly number[]
   readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>
@@ -1154,9 +1397,11 @@ async function runScopedUpdate(params: {
     state,
     manager,
     hasHmr,
+    profileDir,
     ctx,
     preflightSignal,
     verifyGitReachable,
+    createRollbackBackup,
     preflightRetryDelaysMs,
     retryDelaysMs,
     sleepFn,
@@ -1169,6 +1414,8 @@ async function runScopedUpdate(params: {
     rollbackSpec,
   } = params
 
+  let rollbackOriginUpdate: PersistedRollbackOrigin | null | undefined
+
   const persistState = (
     clearCheckCache = false,
     overrides?: Partial<PluginUpdateStatus>,
@@ -1177,11 +1424,20 @@ async function runScopedUpdate(params: {
       ...cloneJobStatus(state),
       ...overrides,
     }
-    return enqueuePersist(prev => ({
-      version: 1,
-      ...(!clearCheckCache && prev.checkCache !== undefined ? { checkCache: prev.checkCache } : {}),
-      lastStatus: snapshot,
-    }))
+    return enqueuePersist((prev) => {
+      let nextOrigin = prev.rollbackOrigin
+      if (rollbackOriginUpdate === null) {
+        nextOrigin = undefined
+      } else if (rollbackOriginUpdate !== undefined) {
+        nextOrigin = rollbackOriginUpdate
+      }
+      return {
+        version: 1,
+        ...(!clearCheckCache && prev.checkCache !== undefined ? { checkCache: prev.checkCache } : {}),
+        ...(nextOrigin !== undefined ? { rollbackOrigin: nextOrigin } : {}),
+        lastStatus: snapshot,
+      }
+    })
   }
 
   // Bind log-listener cleanup to `ctx.effect` and observe host-wide install logs via `{ global: true }` without
@@ -1199,13 +1455,17 @@ async function runScopedUpdate(params: {
   }, 'oh-my-knowledge: self-update observer')
 
   let clearCacheOnFinish = false
+  let localBackupDir: string | null = null
+  let keepLocalBackupOnExit = false
+  let removedBundle = false
 
   try {
     if (state.sourceKind === 'registry' && targetVersion !== null && typeof manager.updateBundle === 'function') {
       preflightSignal.throwIfAborted()
       state.step = 'installing'
       appendLog(state, `Updating ${PACKAGE_NAME} from ${state.fromVersion} to ${targetVersion}...`)
-      await persistState()
+      // Clear persisted checkCache before installing so the newly activated HMR instance never reads stale cache.
+      await persistState(true)
       preflightSignal.throwIfAborted()
       // Under HMR, DSH's `updateBundle` internally unloads this plugin fiber via `removeBundle`, so release the
       // pre-removal hold right before delegating to avoid `dispose()` awaiting the call that triggered it.
@@ -1218,11 +1478,13 @@ async function runScopedUpdate(params: {
         state.step = 'completed'
         state.restartRequired = false
         clearCacheOnFinish = true
+        rollbackOriginUpdate = null
         appendLog(state, `Updated to ${targetVersion}.`)
       } else if (outcome === 'restart-required') {
         state.step = 'restart-required'
         state.restartRequired = true
         clearCacheOnFinish = true
+        rollbackOriginUpdate = null
         appendLog(state, `Installed ${targetVersion}; restart DSH to activate.`)
       } else {
         state.restoredPrevious = res.restore?.application === 'applied' || res.restore?.application === 'restart-required'
@@ -1253,30 +1515,46 @@ async function runScopedUpdate(params: {
       }
     }
 
+    let tracksRemoval = false
+    const detectedExternalReinstall = async (): Promise<boolean> => {
+      if (!tracksRemoval) return false
+      return await isBundleInstalled(manager)
+    }
+
     // Retry transient network/timeout failures with exponential backoff. Post-removal sleeps intentionally do NOT
     // listen to `preflightSignal` because `removeBundle` disposes the outgoing plugin fiber mid-update.
-    const installWithRetry = async (spec: string, label: 'Install' | 'Restore'): Promise<DshChangeResultLike> => {
-      const totalAttempts = 1 + retryDelaysMs.length
+    const installWithRetry = async (
+      spec: string,
+      label: 'Install' | 'Restore',
+      delays: readonly number[] = retryDelaysMs,
+    ): Promise<{ readonly result: DshChangeResultLike; readonly externalReinstall: boolean }> => {
+      const totalAttempts = 1 + delays.length
       let lastResult: DshChangeResultLike = { application: 'failed', stage: 'install' }
       for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
+        if (attempt > 0 && await detectedExternalReinstall()) {
+          return { result: lastResult, externalReinstall: true }
+        }
         lastResult = await invokeInstallBundle(spec)
         if (lastResult.application === 'applied' || lastResult.application === 'restart-required') {
-          return lastResult
+          return { result: lastResult, externalReinstall: false }
         }
-        const delayMs = retryDelaysMs[attempt]
+        if (lastResult.error?.code === 'already-installed') {
+          return { result: lastResult, externalReinstall: true }
+        }
+        const delayMs = delays[attempt]
         if (delayMs !== undefined && isRetryableInstallFailure(lastResult)) {
           const reason = formatChangeError(lastResult, 'transient network error')
           appendLog(
             state,
             `${label} attempt ${attempt + 1}/${totalAttempts} hit a transient network/timeout error (${reason}); retrying in ${formatDelaySeconds(delayMs)}...`,
           )
-          void persistState()
+          void persistState(true)
           await sleepFn(delayMs)
           continue
         }
-        return lastResult
+        return { result: lastResult, externalReinstall: false }
       }
-      return lastResult
+      return { result: lastResult, externalReinstall: false }
     }
 
     if (hasHmr && typeof manager.removeBundle === 'function') {
@@ -1321,12 +1599,19 @@ async function runScopedUpdate(params: {
           appendLog(state, `Aborted before uninstall because Git repository is unreachable: ${preflightError}`)
           return
         }
+
+        if (profileDir !== undefined) {
+          preflightSignal.throwIfAborted()
+          localBackupDir = await createRollbackBackup(profileDir)
+          preflightSignal.throwIfAborted()
+        }
       }
 
       preflightSignal.throwIfAborted()
       state.step = 'removing'
       appendLog(state, `Removing installed ${PACKAGE_NAME} before installing update...`)
-      await persistState()
+      // Clear persisted checkCache before removal so the new instance activated by `installBundle` never reads stale cache.
+      await persistState(true)
       preflightSignal.throwIfAborted()
       // Release the pre-removal hold immediately before `removeBundle`: unloading the outgoing fiber triggers
       // `updater.dispose()`, which must not deadlock waiting on the continuation that persists the new install.
@@ -1339,14 +1624,28 @@ async function runScopedUpdate(params: {
         return
       }
 
+      removedBundle = true
+      tracksRemoval = !(await isBundleInstalled(manager))
+
       state.step = 'installing'
       appendLog(state, `Installing ${targetSpec}...`)
-      await persistState()
-      const installed = await installWithRetry(targetSpec, 'Install')
+      await persistState(true)
+      const installAttempt = await installWithRetry(targetSpec, 'Install')
+      if (installAttempt.externalReinstall) {
+        state.step = 'completed'
+        state.restartRequired = false
+        state.error = null
+        clearCacheOnFinish = true
+        rollbackOriginUpdate = null
+        appendLog(state, `Detected external installation of ${PACKAGE_NAME}; stopped background update retries.`)
+        return
+      }
+      const installed = installAttempt.result
       if (installed.application === 'applied') {
         state.step = 'completed'
         state.restartRequired = false
         clearCacheOnFinish = true
+        rollbackOriginUpdate = null
         appendLog(state, 'Update installed and reloaded.')
         return
       }
@@ -1354,22 +1653,77 @@ async function runScopedUpdate(params: {
         state.step = 'restart-required'
         state.restartRequired = true
         clearCacheOnFinish = true
+        rollbackOriginUpdate = null
         appendLog(state, 'Update installed; restart DSH to activate.')
         return
       }
 
       const installError = formatChangeError(installed, 'Failed to install updated plugin.')
       appendLog(state, `Install failed: ${installError}`)
+      // When activation failed at `stage === 'enable'`, our own broken install left the bundle present in
+      // `listBundles()`, so do NOT treat that as an external reinstall; remove it first before rollback.
+      if (installed.stage !== 'enable' && await detectedExternalReinstall()) {
+        state.step = 'completed'
+        state.restartRequired = false
+        state.error = null
+        clearCacheOnFinish = true
+        rollbackOriginUpdate = null
+        appendLog(state, `Detected external installation of ${PACKAGE_NAME}; skipped rollback.`)
+        return
+      }
       state.step = 'restoring'
-      await persistState()
+      await persistState(true)
       if (installed.stage === 'enable') {
         appendLog(state, 'Removing partially installed update before rollback...')
         await manager.removeBundle(PACKAGE_NAME).catch(() => undefined)
+        tracksRemoval = !(await isBundleInstalled(manager))
       }
+      let restoredOk = false
       if (rollbackSpec !== null) {
         appendLog(state, `Restoring previous version (${rollbackSpec})...`)
-        const restored = await installWithRetry(rollbackSpec, 'Restore')
-        state.restoredPrevious = restored.application === 'applied' || restored.application === 'restart-required'
+        const restoreAttempt = await installWithRetry(rollbackSpec, 'Restore')
+        if (restoreAttempt.externalReinstall) {
+          state.step = 'completed'
+          state.restartRequired = false
+          state.error = null
+          clearCacheOnFinish = true
+          rollbackOriginUpdate = null
+          appendLog(state, `Detected external installation of ${PACKAGE_NAME}; stopped background rollback.`)
+          return
+        }
+        restoredOk = restoreAttempt.result.application === 'applied' || restoreAttempt.result.application === 'restart-required'
+      }
+      if (!restoredOk && localBackupDir !== null) {
+        if (await detectedExternalReinstall()) {
+          state.step = 'completed'
+          state.restartRequired = false
+          state.error = null
+          clearCacheOnFinish = true
+          rollbackOriginUpdate = null
+          appendLog(state, `Detected external installation of ${PACKAGE_NAME}; skipped offline backup restore.`)
+          return
+        }
+        appendLog(state, 'Remote rollback failed; restoring previous version from local offline backup...')
+        // Persist `rollbackOrigin` BEFORE invoking `installBundle`: under HMR the restored plugin instance boots
+        // and runs `checkUpdate({ force: false })` before `installBundle` resolves, and must see its Git origin.
+        rollbackOriginUpdate = {
+          backupDir: localBackupDir,
+          sourceSpec: stripHttpUrlCredentials(rollbackSpec ?? targetSpec),
+          commit: state.fromCommit,
+        }
+        await persistState(true)
+        const offlineRes = await invokeInstallBundle(`file:${localBackupDir}`)
+        restoredOk = offlineRes.application === 'applied' || offlineRes.application === 'restart-required'
+        if (restoredOk) {
+          keepLocalBackupOnExit = true
+          clearCacheOnFinish = true
+          appendLog(state, 'Previous version restored from local offline backup; Git update source preserved.')
+        } else {
+          rollbackOriginUpdate = null
+        }
+      }
+      state.restoredPrevious = restoredOk
+      if (!keepLocalBackupOnExit) {
         appendLog(state, state.restoredPrevious ? 'Previous version restored.' : 'Could not automatically restore previous version.')
       }
       state.step = 'failed'
@@ -1380,18 +1734,21 @@ async function runScopedUpdate(params: {
     preflightSignal.throwIfAborted()
     state.step = 'installing'
     appendLog(state, `Installing ${targetSpec}...`)
-    await persistState()
+    await persistState(true)
     preflightSignal.throwIfAborted()
-    const installed = await installWithRetry(targetSpec, 'Install')
+    const installAttempt = await installWithRetry(targetSpec, 'Install')
+    const installed = installAttempt.result
     if (installed.application === 'applied') {
       state.step = 'completed'
       state.restartRequired = false
       clearCacheOnFinish = true
+      rollbackOriginUpdate = null
       appendLog(state, 'Update installed.')
     } else if (installed.application === 'restart-required') {
       state.step = 'restart-required'
       state.restartRequired = true
       clearCacheOnFinish = true
+      rollbackOriginUpdate = null
       appendLog(state, 'Update installed; restart DSH to activate.')
     } else {
       state.step = 'failed'
@@ -1403,6 +1760,9 @@ async function runScopedUpdate(params: {
     state.error = sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))
     appendLog(state, `Unexpected error: ${state.error}`)
   } finally {
+    if (localBackupDir !== null && removedBundle && !keepLocalBackupOnExit) {
+      await rm(localBackupDir, { recursive: true, force: true }).catch(() => undefined)
+    }
     const finishedAt = nowFn()
     state.finishedAt = finishedAt
     // Durably flush the terminal snapshot BEFORE advertising `running = false`
