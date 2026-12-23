@@ -7,11 +7,11 @@ export type DocPath = string & { readonly __brand: 'DocPath' }
 /** Optimistic concurrency version string (`mtimeMs:size:sha256Prefix`). */
 export type DocVersion = string & { readonly __brand: 'DocVersion' }
 
-/** Supported read-only reference document categories. */
+/** Supported read-only reference document categories with built-in rich extraction/preview. */
 export type SourceFileKind = 'pdf' | 'word' | 'excel' | 'csv' | 'ppt'
 
 /** All file categories surfaced in the knowledge base tree. */
-export type KnowledgeFileKind = 'markdown' | SourceFileKind
+export type KnowledgeFileKind = 'markdown' | SourceFileKind | 'text' | 'image' | 'file'
 
 /** Supported storage ownership mode for a knowledge base. */
 export type KnowledgeBaseKind = 'managed' | 'mounted'

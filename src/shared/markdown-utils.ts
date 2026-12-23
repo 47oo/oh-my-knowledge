@@ -1,5 +1,5 @@
 import yaml from 'js-yaml'
-import { classifyFileKind, normalizeRelativePath } from './path.ts'
+import { classifyAnyFileKind, normalizeRelativePath } from './path.ts'
 import type { DocPath, KnowledgeFileKind } from './types.ts'
 
 /** Parsed YAML frontmatter + Markdown body split. */
@@ -59,6 +59,24 @@ export function countMarkdownStats(source: string): MarkdownStats {
   const { body } = parseFrontmatter(normalized)
   let words = 0
   for (const _ of body.matchAll(MARKDOWN_WORD_TOKEN_RE)) {
+    words += 1
+  }
+  return { words, lines }
+}
+
+/**
+ * Count words and physical lines for a plain-text or source-code file without stripping leading `---` separators.
+ * @param source - raw UTF-8 text content.
+ * @returns word count and physical line count.
+ */
+export function countPlainTextStats(source: string): MarkdownStats {
+  if (source === '') {
+    return { words: 0, lines: 0 }
+  }
+  const normalized = source.replace(/\r\n/g, '\n')
+  const lines = normalized.split('\n').length
+  let words = 0
+  for (const _ of normalized.matchAll(MARKDOWN_WORD_TOKEN_RE)) {
     words += 1
   }
   return { words, lines }
@@ -190,7 +208,7 @@ export function resolveRelativeKbLink(
   } catch {
     return undefined
   }
-  if (cleanRel === '') return undefined
+  if (cleanRel === '' || cleanRel.endsWith('/')) return undefined
 
   const docClean = currentDocPath.replaceAll('\\', '/')
   const lastSlash = docClean.lastIndexOf('/')
@@ -213,8 +231,7 @@ export function resolveRelativeKbLink(
   } catch {
     return undefined
   }
-  const fileKind = classifyFileKind(normalized)
-  if (fileKind === undefined) return undefined
+  const fileKind = classifyAnyFileKind(normalized)
 
   let line = explicitLine
   if (line === undefined && hash !== undefined) {

@@ -16,6 +16,7 @@ import { LocalKnowledgeIndex } from '../../src/search/local-index.ts'
 import {
   canAiEditTextPath,
   canAiOrganizePath,
+  DEFAULT_VISIBLE_EXTENSIONS,
   ExtensionValidationError,
   normalizeExtensionToken,
   parseExtensionList,
@@ -91,6 +92,7 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
   it('persists settings updates across reloads and resets cleanly to defaults', async () => {
     const defaultVersionsDir = join(tmpRoot, 'storage', 'versions')
     expect(await settings.load()).toEqual({
+      visibleExtensions: [...DEFAULT_VISIBLE_EXTENSIONS],
       aiOrganizeExtensions: ['.md'],
       aiEditExtensions: ['.md'],
       versionsDir: defaultVersionsDir,
@@ -99,12 +101,14 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
 
     const customVersionsDir = join(tmpRoot, 'custom-versions')
     const updated = await settings.update({
+      visibleExtensions: 'md, pdf, txt, png',
       aiOrganizeExtensions: 'md, pdf, docx',
       aiEditExtensions: 'md txt json',
       versionsDir: customVersionsDir,
       maxFileVersions: 8,
     })
     expect(updated).toEqual({
+      visibleExtensions: ['.md', '.pdf', '.txt', '.png'],
       aiOrganizeExtensions: ['.md', '.pdf', '.docx'],
       aiEditExtensions: ['.md', '.txt', '.json'],
       versionsDir: customVersionsDir,
@@ -122,6 +126,7 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
 
     const reset = await reloaded.reset()
     expect(reset).toEqual({
+      visibleExtensions: [...DEFAULT_VISIBLE_EXTENSIONS],
       aiOrganizeExtensions: ['.md'],
       aiEditExtensions: ['.md'],
       versionsDir: defaultVersionsDir,
@@ -350,8 +355,8 @@ describe('AI extension policy, settings store, and tool enforcement', () => {
       entries: Array<{ name: string; fileKind: string; readOnly: boolean }>
     }
     expect(after.entries.map(e => ({ name: e.name, fileKind: e.fileKind, readOnly: e.readOnly }))).toEqual([
-      { name: 'diagram.png', fileKind: 'other', readOnly: true },
-      { name: 'notes.txt', fileKind: 'other', readOnly: false },
+      { name: 'diagram.png', fileKind: 'image', readOnly: true },
+      { name: 'notes.txt', fileKind: 'text', readOnly: false },
       { name: 'readme.md', fileKind: 'markdown', readOnly: false },
     ])
   })

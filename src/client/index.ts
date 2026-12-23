@@ -12,7 +12,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
 import type {} from '@deepseek-ai/dsh-client-ui-tool/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { parseKbCitationUrl } from '../shared/citation.ts'
-import { classifyFileKind } from '../shared/path.ts'
+import { classifyAnyFileKind } from '../shared/path.ts'
 import { KB_PANEL_ID } from '../shared/protocol.ts'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, TreeNode } from '../shared/types.ts'
 import { KB_PROJECTION_KEY, type KbProjectionView } from '../shared/projection.ts'
@@ -348,7 +348,7 @@ export function apply(ctx: ClientContext): void {
   }
 
   const openKbTarget = (kbId: KnowledgeBaseId, path: DocPath) => {
-    const fileKind = classifyFileKind(path) ?? 'markdown'
+    const fileKind = classifyAnyFileKind(path)
     nav.openTarget({ kbId, path, fileKind })
     openKnowledgePanel(kbId)
   }
@@ -519,7 +519,7 @@ export function apply(ctx: ClientContext): void {
         if (parsed === undefined) return
         event.preventDefault()
         event.stopPropagation()
-        const fileKind = classifyFileKind(parsed.path) ?? 'markdown'
+        const fileKind = parsed.fileKind
         nav.openTarget({
           kbId: parsed.kbId,
           path: parsed.path,

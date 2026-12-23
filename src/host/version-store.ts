@@ -5,7 +5,14 @@ import { promisify } from 'node:util'
 import { gunzip, gzip } from 'node:zlib'
 import { isKnownBinaryExtension } from '../shared/extension-policy.ts'
 import { countMarkdownStats } from '../shared/markdown-utils.ts'
-import { isInsideAssetsDir, isMarkdownPath, normalizeRelativePath, sourceMimeTypeForPath } from '../shared/path.ts'
+import {
+  hasBinaryNulByte,
+  imageMimeTypeForPath,
+  isInsideAssetsDir,
+  isMarkdownPath,
+  normalizeRelativePath,
+  sourceMimeTypeForPath,
+} from '../shared/path.ts'
 import type {
   FileVersionCreateResult,
   FileVersionEncoding,
@@ -86,14 +93,6 @@ function rewritePathPrefix(candidate: string, fromPrefix: string, toPrefix: stri
   return candidate
 }
 
-function hasBinaryNulByte(bytes: Uint8Array): boolean {
-  const probe = Math.min(bytes.byteLength, 8192)
-  for (let i = 0; i < probe; i += 1) {
-    if (bytes[i] === 0) return true
-  }
-  return false
-}
-
 function detectEncoding(docPath: DocPath, bytes: Uint8Array): { readonly encoding: FileVersionEncoding; readonly text: string | null } {
   if (isMarkdownPath(docPath)) {
     return { encoding: 'utf8', text: Buffer.from(bytes).toString('utf8') }
@@ -111,6 +110,8 @@ function resolveDownloadMimeType(relPath: DocPath, encoding: FileVersionEncoding
   if (isMarkdownPath(relPath)) return 'text/markdown; charset=utf-8'
   const sourceMime = sourceMimeTypeForPath(relPath)
   if (sourceMime !== undefined) return sourceMime
+  const imageMime = imageMimeTypeForPath(relPath)
+  if (imageMime !== undefined) return imageMime
   if (encoding === 'utf8') return 'text/plain; charset=utf-8'
   return 'application/octet-stream'
 }

@@ -4,6 +4,7 @@ import Schema from '@deepseek-ai/schemastery'
 import {
   DEFAULT_AI_EDIT_EXTENSIONS,
   DEFAULT_AI_ORGANIZE_EXTENSIONS,
+  DEFAULT_VISIBLE_EXTENSIONS,
   parseExtensionList,
 } from '../shared/extension-policy.ts'
 
@@ -21,6 +22,8 @@ export interface KnowledgePluginConfig {
   readonly maxIndexedTableRows: number
   /** Debounce window in milliseconds for filesystem watch events. */
   readonly watchDebounceMs: number
+  /** File extensions (or `*`) displayed in knowledge base directories and `kb_list`. Defaults to built-in Markdown and reference formats. */
+  readonly visibleExtensions: string[]
   /** File extensions (or `*`) AI organize tools (`kb_move`, `kb_delete`) may operate on. Defaults to `['.md']`. */
   readonly aiOrganizeExtensions: string[]
   /** File extensions (or `*`) AI text-editing tools (`kb_create`, `kb_write`, `kb_edit`) may operate on. Defaults to `['.md']`. */
@@ -41,6 +44,7 @@ export interface ResolvedKnowledgeConfig {
   readonly maxSourceFileBytes: number
   readonly maxIndexedTableRows: number
   readonly watchDebounceMs: number
+  readonly visibleExtensions: readonly string[]
   readonly aiOrganizeExtensions: readonly string[]
   readonly aiEditExtensions: readonly string[]
   readonly versionsDir: string
@@ -77,6 +81,9 @@ export const Config: Schema<Partial<KnowledgePluginConfig>, KnowledgePluginConfi
     .min(50)
     .default(DEFAULT_WATCH_DEBOUNCE_MS)
     .description('Debounce delay in milliseconds for directory watch updates.'),
+  visibleExtensions: Schema.array(Schema.string())
+    .default([...DEFAULT_VISIBLE_EXTENSIONS])
+    .description('File extensions (or "*") displayed in knowledge base directory trees and kb_list.'),
   aiOrganizeExtensions: Schema.array(Schema.string())
     .default([...DEFAULT_AI_ORGANIZE_EXTENSIONS])
     .description('Allowed file extensions (or "*") for AI move and delete tools (kb_move, kb_delete).'),
@@ -159,6 +166,9 @@ export function resolveKnowledgeConfig(
     throw new Error(`oh-my-knowledge: invalid versionAutoCoalesceMs "${String(versionAutoCoalesceMs)}"`)
   }
 
+  const visibleExtensions = input.visibleExtensions !== undefined
+    ? parseExtensionList(input.visibleExtensions)
+    : [...DEFAULT_VISIBLE_EXTENSIONS]
   const aiOrganizeExtensions = input.aiOrganizeExtensions !== undefined
     ? parseExtensionList(input.aiOrganizeExtensions)
     : [...DEFAULT_AI_ORGANIZE_EXTENSIONS]
@@ -173,6 +183,7 @@ export function resolveKnowledgeConfig(
     maxSourceFileBytes,
     maxIndexedTableRows,
     watchDebounceMs,
+    visibleExtensions,
     aiOrganizeExtensions,
     aiEditExtensions,
     versionsDir,

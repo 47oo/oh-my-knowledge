@@ -1,7 +1,11 @@
 import { lstat, readFile, stat } from 'node:fs/promises'
 import { posix } from 'node:path'
+import { matchesExtensionAllowlist } from '../shared/extension-policy.ts'
 import {
+  classifyAnyFileKind,
   classifySourceKind,
+  imageMimeTypeForPath,
+  isExcludedKbPath,
   isInsideAssetsDir,
   lowerExtension,
   sanitizeSegment,
@@ -172,23 +176,52 @@ export async function saveSourceFile(
 }
 
 /**
- * Serve an original reference document from a knowledge base for preview or download.
+ * Serve an original reference document or visible custom file from a knowledge base for preview or download.
+ * Built-in reference documents remain servable unconditionally; other files (such as images, plain text,
+ * or binary downloads) require matching `options.allowedExtensions`.
  * @param kb - target knowledge base.
  * @param rawPath - relative path inside the knowledge base.
  * @param request - incoming Fetch request.
- * @param options - whether to send `Content-Disposition: attachment`.
+ * @param options - download disposition and optional visible-extension allowlist.
  * @returns Fetch Response carrying the original file bytes.
  */
 export async function serveSourceFile(
   kb: KnowledgeBaseRecord,
   rawPath: string,
   request: Request,
-  options: { readonly download?: boolean } = {},
+  options: {
+    readonly download?: boolean
+    readonly allowedExtensions?: readonly string[]
+  } = {},
 ): Promise<Response> {
   const target = await resolveKbPath(kb, rawPath, { mustExist: true })
-  const mimeType = sourceMimeTypeForPath(target.relPath)
+  if (
+    isInsideAssetsDir(target.relPath, kb.assetsDir)
+    || isInsideAssetsDir(target.canonicalRelPath, kb.assetsDir)
+    || isExcludedKbPath(target.relPath)
+    || isExcludedKbPath(target.canonicalRelPath)
+  ) {
+    throw new KbError('kb/path-outside-root', `Cannot serve hidden, ignored, or assets file: "${target.relPath}"`, {
+      path: target.relPath,
+    })
+  }
+  let mimeType = sourceMimeTypeForPath(target.canonicalRelPath)
   if (mimeType === undefined) {
-    throw new KbError('source/unsupported-type', `File is not a supported reference document: "${target.relPath}"`)
+    const allowed = options.allowedExtensions
+    const isPermittedCustom = allowed !== undefined
+      && matchesExtensionAllowlist(target.relPath, allowed)
+      && matchesExtensionAllowlist(target.canonicalRelPath, allowed)
+    if (!isPermittedCustom) {
+      throw new KbError('source/unsupported-type', `File is not a supported reference document: "${target.relPath}"`)
+    }
+    const imageMime = imageMimeTypeForPath(target.canonicalRelPath)
+    if (imageMime !== undefined) {
+      mimeType = imageMime
+    } else if (classifyAnyFileKind(target.canonicalRelPath) === 'text' || classifyAnyFileKind(target.canonicalRelPath) === 'markdown') {
+      mimeType = 'text/plain; charset=utf-8'
+    } else {
+      mimeType = 'application/octet-stream'
+    }
   }
   const info = await stat(target.absPath)
   if (!info.isFile()) {
@@ -204,6 +237,9 @@ export async function serveSourceFile(
     'Cache-Control': 'private, no-cache',
     'X-Content-Type-Options': 'nosniff',
   })
+  if (mimeType === 'image/svg+xml' && options.download !== true) {
+    headers.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+  }
   if (options.download === true) {
     headers.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`)
   }

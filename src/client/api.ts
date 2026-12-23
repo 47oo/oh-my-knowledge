@@ -419,6 +419,7 @@ export class KnowledgeClientApi {
 
   async updateSettings(
     patch: {
+      readonly visibleExtensions?: string | readonly string[]
       readonly aiOrganizeExtensions?: string | readonly string[]
       readonly aiEditExtensions?: string | readonly string[]
       readonly versionsDir?: string

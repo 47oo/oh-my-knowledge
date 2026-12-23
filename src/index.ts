@@ -50,16 +50,18 @@ export async function apply(ctx: Context, input: Partial<KnowledgePluginConfig> 
   const storageDir = join(dshHome, 'storage', 'oh-my-knowledge')
   const registryPath = join(storageDir, 'registry.json')
   const cacheDir = join(dshHome, 'cache', 'oh-my-knowledge')
-  const registry = new KnowledgeBaseRegistry(config, createFileRegistryStore(registryPath))
   const settings = new KnowledgeSettingsStore(storageDir, {
+    visibleExtensions: config.visibleExtensions,
     aiOrganizeExtensions: config.aiOrganizeExtensions,
     aiEditExtensions: config.aiEditExtensions,
     versionsDir: config.versionsDir,
     maxFileVersions: config.maxFileVersions,
     baseDir: dshHome,
   })
+  const loadVisibleExtensions = async () => (await settings.load()).visibleExtensions
+  const registry = new KnowledgeBaseRegistry(config, createFileRegistryStore(registryPath), loadVisibleExtensions)
   const extractor = new SourceExtractorService(cacheDir, config, () => resolveOptionalOfficeKit(ctx))
-  const searchIndex = new LocalKnowledgeIndex(registry, extractor)
+  const searchIndex = new LocalKnowledgeIndex(registry, extractor, loadVisibleExtensions)
   const undoLog = new KbUndoLog(cacheDir)
   const versions = new FileVersionStore({
     getVersionsDir: async () => (await settings.load()).versionsDir,
@@ -90,7 +92,12 @@ export async function apply(ctx: Context, input: Partial<KnowledgePluginConfig> 
     trackTask(task)
   }
 
-  const watcher = new KnowledgeWatcher(events, config.watchDebounceMs, (kbId, path) => syncPath(kbId, path))
+  const watcher = new KnowledgeWatcher(
+    events,
+    config.watchDebounceMs,
+    (kbId, path) => syncPath(kbId, path),
+    () => settings.getSnapshot().visibleExtensions,
+  )
   const kbSessions = new KbEditorSessionService(ctx, storageDir, {
     registry,
     undoLog,
@@ -110,6 +117,8 @@ export async function apply(ctx: Context, input: Partial<KnowledgePluginConfig> 
     sessionState,
     getAiPolicy: () => settings.getSnapshot(),
     loadAiPolicy: () => settings.load(),
+    getVisibleExtensions: () => settings.getSnapshot().visibleExtensions,
+    loadVisibleExtensions,
   })
   trackTask(settings.load().catch(() => undefined))
   trackTask(registry.preload().catch(() => undefined))

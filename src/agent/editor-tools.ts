@@ -25,7 +25,7 @@ import {
   isKnownBinaryExtension,
   type KnowledgeAiPolicy,
 } from '../shared/extension-policy.ts'
-import { isInsideAssetsDir, lowerExtension } from '../shared/path.ts'
+import { hasBinaryNulByte, isInsideAssetsDir, lowerExtension } from '../shared/path.ts'
 import type { KbEditMeta } from '../shared/projection.ts'
 import type { DocPath, KnowledgeBaseId } from '../shared/types.ts'
 import { detachString } from './projection.ts'
@@ -48,14 +48,6 @@ function formatByteSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-}
-
-function hasBinaryNulByte(bytes: Uint8Array): boolean {
-  const probe = Math.min(bytes.byteLength, 8192)
-  for (let i = 0; i < probe; i += 1) {
-    if (bytes[i] === 0) return true
-  }
-  return false
 }
 
 function buildBoundedEditMeta(input: {

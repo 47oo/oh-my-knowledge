@@ -3,8 +3,11 @@ import { constants, copyFile, link, lstat, mkdir, readdir, readFile, realpath, r
 import { tmpdir } from 'node:os'
 import { dirname, join, posix, relative, resolve, win32 } from 'node:path'
 import {
+  classifyAnyFileKind,
   classifyFileKind,
   classifySourceKind,
+  hasBinaryNulByte,
+  isExcludedKbPath,
   isInsideAssetsDir,
   isMarkdownPath,
   lowerExtension,
@@ -13,6 +16,7 @@ import {
 import {
   canAiEditTextPath,
   canAiOrganizePath,
+  DEFAULT_VISIBLE_EXTENSIONS,
   isKnownBinaryExtension,
   matchesExtensionAllowlist,
   type KnowledgeAiPolicy,
@@ -514,12 +518,17 @@ export function countTreeFiles(nodes: readonly TreeNode[]): { markdownCount: num
 }
 
 /**
- * Recursively list a knowledge base's mixed Markdown + reference-document tree.
- * Skips hidden directories, `node_modules`, configured `assetsDir`, and unsupported file extensions.
+ * Recursively list visible files and folders inside a knowledge base according to `visibleExtensions`.
+ * Always skips hidden directories/files, `node_modules`, configured `assetsDir`, and symlinks escaping the KB root
+ * or targeting `assetsDir`.
  * @param kb - target knowledge base record.
+ * @param visibleExtensions - normalized lowercase extensions (or `*`) to display; defaults to built-in Markdown and reference formats.
  * @returns sorted tree nodes (folders first, then files).
  */
-export async function listKnowledgeTree(kb: KnowledgeBaseRecord): Promise<TreeNode[]> {
+export async function listKnowledgeTree(
+  kb: KnowledgeBaseRecord,
+  visibleExtensions: readonly string[] = DEFAULT_VISIBLE_EXTENSIONS,
+): Promise<TreeNode[]> {
   const { realRoot } = await resolveKbPath(kb, '', { allowEmpty: true, mustExist: true })
   const visitedDirs = new Set<string>([realRoot])
 
@@ -537,17 +546,19 @@ export async function listKnowledgeTree(kb: KnowledgeBaseRecord): Promise<TreeNo
       let realEntry: string
       try {
         realEntry = await realpath(abs)
-      } catch {
+      } catch (_brokenSymlink) {
         // Skip broken symlinks silently rather than failing the whole tree scan.
         continue
       }
       if (!isWithinRoot(realRoot, realEntry)) continue
-      if (isInsideAssetsDir(canonicalRelativePath(realRoot, realEntry), kb.assetsDir)) continue
+      const canonicalRel = canonicalRelativePath(realRoot, realEntry)
+      if (isInsideAssetsDir(canonicalRel, kb.assetsDir) || isExcludedKbPath(canonicalRel)) continue
 
       let info
       try {
         info = await stat(realEntry)
-      } catch {
+      } catch (_unstatableEntry) {
+        // Entry disappeared or became inaccessible during directory scan.
         continue
       }
 
@@ -557,14 +568,19 @@ export async function listKnowledgeTree(kb: KnowledgeBaseRecord): Promise<TreeNo
         const children = await walk(realEntry, rel)
         folders.push({ kind: 'folder', name: entry.name, path: rel, children })
       } else if (info.isFile()) {
-        const fileKind = classifyFileKind(entry.name)
-        if (fileKind === undefined) continue
+        if (
+          !matchesExtensionAllowlist(rel, visibleExtensions)
+          || !matchesExtensionAllowlist(canonicalRel, visibleExtensions)
+        ) {
+          continue
+        }
+        const fileKind = classifyAnyFileKind(canonicalRel)
         files.push({
           kind: 'file',
           name: entry.name,
           path: rel,
           fileKind,
-          readOnly: fileKind !== 'markdown',
+          readOnly: fileKind !== 'markdown' && fileKind !== 'text',
           size: info.size,
           mtimeMs: info.mtimeMs,
         })
@@ -581,7 +597,7 @@ export async function listKnowledgeTree(kb: KnowledgeBaseRecord): Promise<TreeNo
   return walk(realRoot, '')
 }
 
-/** Directory tree node returned for AI agent tools (`kb_list`), including custom-policy extensions as `'other'`. */
+/** Directory tree node returned for AI agent tools (`kb_list`). */
 export type AgentTreeNode =
   | {
     readonly kind: 'folder'
@@ -593,23 +609,25 @@ export type AgentTreeNode =
     readonly kind: 'file'
     readonly name: string
     readonly path: DocPath
-    readonly fileKind: KnowledgeFileKind | 'other'
+    readonly fileKind: KnowledgeFileKind
     readonly readOnly: boolean
     readonly size: number
     readonly mtimeMs: number
   }
 
 /**
- * Recursively list files visible to AI tools inside a knowledge base: built-in Markdown/reference files
- * plus any additional files permitted by the active AI extension policy (`aiOrganizeExtensions` / `aiEditExtensions`).
- * Always skips hidden directories, `node_modules`, `assetsDir`, and symlinks targeting `assetsDir` or outside root.
+ * Recursively list files visible to AI tools inside a knowledge base: files matching `visibleExtensions`
+ * united with any additional files permitted by the active AI extension policy (`aiOrganizeExtensions` / `aiEditExtensions`).
+ * Always skips hidden directories/files, `node_modules`, `assetsDir`, and symlinks targeting `assetsDir` or outside root.
  * @param kb - target knowledge base record.
  * @param policy - optional active AI extension policy.
+ * @param visibleExtensions - normalized lowercase extensions (or `*`) visible in the KB directory; defaults to built-in formats.
  * @returns sorted agent tree nodes (folders first, then files).
  */
 export async function listAgentKnowledgeTree(
   kb: KnowledgeBaseRecord,
   policy?: KnowledgeAiPolicy,
+  visibleExtensions: readonly string[] = DEFAULT_VISIBLE_EXTENSIONS,
 ): Promise<AgentTreeNode[]> {
   const { realRoot } = await resolveKbPath(kb, '', { allowEmpty: true, mustExist: true })
   const visitedDirs = new Set<string>([realRoot])
@@ -628,18 +646,19 @@ export async function listAgentKnowledgeTree(
       let realEntry: string
       try {
         realEntry = await realpath(abs)
-      } catch {
+      } catch (_brokenSymlink) {
         // Skip broken symlinks silently rather than failing the whole tree scan.
         continue
       }
       if (!isWithinRoot(realRoot, realEntry)) continue
       const canonicalRel = canonicalRelativePath(realRoot, realEntry)
-      if (isInsideAssetsDir(canonicalRel, kb.assetsDir)) continue
+      if (isInsideAssetsDir(canonicalRel, kb.assetsDir) || isExcludedKbPath(canonicalRel)) continue
 
       let info
       try {
         info = await stat(realEntry)
-      } catch {
+      } catch (_unstatableEntry) {
+        // Entry disappeared or became inaccessible during directory scan.
         continue
       }
 
@@ -649,31 +668,21 @@ export async function listAgentKnowledgeTree(
         const children = await walk(realEntry, rel)
         folders.push({ kind: 'folder', name: entry.name, path: rel, children })
       } else if (info.isFile()) {
-        const builtinKind = classifyFileKind(entry.name)
-        if (builtinKind !== undefined) {
-          const editable = policy !== undefined
-            ? canAiEditTextPath(rel, policy) && canAiEditTextPath(canonicalRel, policy)
-            : builtinKind === 'markdown'
-          files.push({
-            kind: 'file',
-            name: entry.name,
-            path: rel,
-            fileKind: builtinKind,
-            readOnly: !editable,
-            size: info.size,
-            mtimeMs: info.mtimeMs,
-          })
-          continue
-        }
-        if (policy === undefined) continue
-        const editable = canAiEditTextPath(rel, policy) && canAiEditTextPath(canonicalRel, policy)
-        const organizable = canAiOrganizePath(rel, policy) && canAiOrganizePath(canonicalRel, policy)
-        if (!editable && !organizable) continue
+        const visible = matchesExtensionAllowlist(rel, visibleExtensions)
+          && matchesExtensionAllowlist(canonicalRel, visibleExtensions)
+        const editable = policy !== undefined
+          ? canAiEditTextPath(rel, policy) && canAiEditTextPath(canonicalRel, policy)
+          : isMarkdownPath(rel) && isMarkdownPath(canonicalRel)
+        const organizable = policy !== undefined
+          ? canAiOrganizePath(rel, policy) && canAiOrganizePath(canonicalRel, policy)
+          : false
+        if (!visible && !editable && !organizable) continue
+        const fileKind = classifyAnyFileKind(canonicalRel)
         files.push({
           kind: 'file',
           name: entry.name,
           path: rel,
-          fileKind: 'other',
+          fileKind,
           readOnly: !editable,
           size: info.size,
           mtimeMs: info.mtimeMs,
@@ -719,7 +728,14 @@ export async function readTextDoc(
   if (!info.isFile()) {
     throw new KbError('doc/not-found', `Path is not a regular file: "${relPath}"`, { path: relPath })
   }
-  const content = await readFile(absPath, 'utf8')
+  const rawBytes = await readFile(absPath)
+  if (options.allowAnyText === true && hasBinaryNulByte(rawBytes)) {
+    throw new KbError('doc/invalid-extension', `Binary file cannot be opened as UTF-8 text: "${relPath}"`, {
+      path: relPath,
+      binaryDetected: true,
+    })
+  }
+  const content = rawBytes.toString('utf8')
   const version = computeDocVersion(info.mtimeMs, info.size, content)
   return {
     kbId: kb.id,
@@ -933,6 +949,21 @@ export async function moveEntry(
     })
   }
 
+  if (
+    options.allowedExtensions !== undefined
+    && (
+      isExcludedKbPath(from.relPath)
+      || isExcludedKbPath(from.canonicalRelPath)
+      || isExcludedKbPath(to.relPath)
+      || isExcludedKbPath(to.canonicalRelPath)
+    )
+  ) {
+    throw new KbError('kb/path-outside-root', 'Cannot move hidden or excluded directory entries', {
+      fromPath: from.relPath,
+      toPath: to.relPath,
+    })
+  }
+
   return withFileLock(from.absPath, () => moveResolved(kb, from, to, options))
 }
 
@@ -962,6 +993,11 @@ async function moveResolved(
         !matchesExtensionAllowlist(from.relPath, options.allowedExtensions)
         || !matchesExtensionAllowlist(from.canonicalRelPath, options.allowedExtensions)
       ) {
+        if (options.allowSource === true) {
+          throw new KbError('doc/invalid-extension', `File "${from.relPath}" is not permitted by configured visible file extensions`, {
+            path: from.relPath,
+          })
+        }
         throw new KbError('kb/source-read-only', `File "${from.relPath}" is not permitted by configured AI move/delete extensions`, {
           path: from.relPath,
         })
@@ -970,6 +1006,11 @@ async function moveResolved(
         !matchesExtensionAllowlist(to.relPath, options.allowedExtensions)
         || !matchesExtensionAllowlist(to.canonicalRelPath, options.allowedExtensions)
       ) {
+        if (options.allowSource === true) {
+          throw new KbError('doc/invalid-extension', `Destination "${to.relPath}" is not permitted by configured visible file extensions`, {
+            path: to.relPath,
+          })
+        }
         throw new KbError('kb/source-read-only', `Destination "${to.relPath}" is not permitted by configured AI move/delete extensions`, {
           path: to.relPath,
         })
@@ -1080,6 +1121,12 @@ export async function deleteEntry(
   if (isInsideAssetsDir(target.relPath, kb.assetsDir) || isInsideAssetsDir(target.canonicalRelPath, kb.assetsDir)) {
     throw new KbError('kb/path-outside-root', 'Cannot delete reserved assets directory entries directly', { path: target.relPath })
   }
+  if (
+    options.allowedExtensions !== undefined
+    && (isExcludedKbPath(target.relPath) || isExcludedKbPath(target.canonicalRelPath))
+  ) {
+    throw new KbError('kb/path-outside-root', 'Cannot delete hidden or excluded directory entries', { path: target.relPath })
+  }
   const info = await stat(target.absPath)
   if (info.isFile()) {
     if (options.allowedExtensions !== undefined) {
@@ -1087,6 +1134,11 @@ export async function deleteEntry(
         !matchesExtensionAllowlist(target.relPath, options.allowedExtensions)
         || !matchesExtensionAllowlist(target.canonicalRelPath, options.allowedExtensions)
       ) {
+        if (options.allowSource === true) {
+          throw new KbError('doc/invalid-extension', `File "${target.relPath}" is not permitted by configured visible file extensions`, {
+            path: target.relPath,
+          })
+        }
         throw new KbError('kb/source-read-only', `File "${target.relPath}" is not permitted by configured AI move/delete extensions`, {
           path: target.relPath,
         })

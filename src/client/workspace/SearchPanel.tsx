@@ -17,16 +17,29 @@ export interface SearchPanelProps {
   readonly onSelectHit: (target: KnowledgeNavTarget) => void
 }
 
-type FilterOption = 'all' | 'markdown' | 'pdf' | 'word' | 'table' | 'ppt'
+type FilterOption = 'all' | 'markdown' | 'text' | 'pdf' | 'word' | 'table' | 'ppt'
 
 function kindsForFilter(filter: FilterOption): KnowledgeFileKind[] | undefined {
   switch (filter) {
     case 'all': return undefined
     case 'markdown': return ['markdown']
+    case 'text': return ['text']
     case 'pdf': return ['pdf']
     case 'word': return ['word']
     case 'table': return ['excel', 'csv']
     case 'ppt': return ['ppt']
+  }
+}
+
+function labelForFilter(filter: FilterOption, t: TranslateNS<typeof NS>): string {
+  switch (filter) {
+    case 'all': return t('searchFilterAll')
+    case 'markdown': return t('searchFilterMd')
+    case 'text': return t('searchFilterText')
+    case 'pdf': return t('searchFilterPdf')
+    case 'word': return t('searchFilterWord')
+    case 'table': return t('searchFilterTable')
+    case 'ppt': return t('searchFilterPpt')
   }
 }
 
@@ -130,19 +143,14 @@ export function SearchPanel({ api, activeKbId, refreshEvent = null, t, onSelectH
             >
               {t('searchScopeCurrent')}
             </button>
-            {(['all', 'markdown', 'pdf', 'word', 'table', 'ppt'] as const).map(opt => (
+            {(['all', 'markdown', 'text', 'pdf', 'word', 'table', 'ppt'] as const).map(opt => (
               <button
                 key={opt}
                 type="button"
                 className={`${css.chip} ${filter === opt ? css.chipActive : ''}`}
                 onClick={() => setFilter(opt)}
               >
-                {opt === 'all' ? t('searchFilterAll')
-                  : opt === 'markdown' ? t('searchFilterMd')
-                    : opt === 'pdf' ? t('searchFilterPdf')
-                      : opt === 'word' ? t('searchFilterWord')
-                        : opt === 'table' ? t('searchFilterTable')
-                          : t('searchFilterPpt')}
+                {labelForFilter(opt, t)}
               </button>
             ))}
           </div>

@@ -1,13 +1,17 @@
 import { readFile, stat } from 'node:fs/promises'
 import type { ExtractedSection } from '../extract/types.ts'
 import type { SourceExtractorService } from '../extract/service.ts'
+import { DEFAULT_VISIBLE_EXTENSIONS, matchesExtensionAllowlist } from '../shared/extension-policy.ts'
 import { extractHeadings, parseFrontmatter } from '../shared/markdown-utils.ts'
-import { classifyFileKind, isInsideAssetsDir } from '../shared/path.ts'
+import { classifyAnyFileKind, hasBinaryNulByte, isExcludedKbPath, isInsideAssetsDir } from '../shared/path.ts'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseRecord, KnowledgeFileKind, SourceFileKind, TreeNode } from '../shared/types.ts'
 import { listKnowledgeTree, resolveKbPath } from '../host/fs-store.ts'
 import type { KnowledgeBaseRegistry } from '../host/registry.ts'
 import type { KnowledgeRetriever, SearchHit, SearchQuery, SearchSnippet, SnippetHighlight } from './seam.ts'
 import { parseSearchQuery, tokenizeText } from './tokenizer.ts'
+
+/** Maximum size in bytes for indexing custom plain-text/code files into the in-memory full-text search index. */
+const MAX_INDEXED_TEXT_FILE_BYTES = 2 * 1024 * 1024
 
 interface IndexScope {
   readonly kb: KnowledgeBaseRecord
@@ -103,7 +107,13 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
   constructor(
     private readonly registry: KnowledgeBaseRegistry,
     private readonly extractor: SourceExtractorService,
+    private readonly getVisibleExtensions?: () => readonly string[] | Promise<readonly string[]>,
   ) {}
+
+  private async resolveVisibleExtensions(): Promise<readonly string[]> {
+    if (this.getVisibleExtensions === undefined) return DEFAULT_VISIBLE_EXTENSIONS
+    return await this.getVisibleExtensions()
+  }
 
   private addTokens(docKey: string, tokens: ReadonlySet<string>): void {
     for (const token of tokens) {
@@ -232,6 +242,71 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
     })
   }
 
+  /**
+   * Index a plain-text or source-code file with 1-based line-numbered chunks for unified search.
+   * @param kbId - owning knowledge base ID.
+   * @param kbName - owning knowledge base display name.
+   * @param path - normalized relative file path.
+   * @param content - UTF-8 text content.
+   * @param mtimeMs - last modified timestamp in milliseconds.
+   * @param sizeBytes - optional file byte length.
+   */
+  async indexTextFile(
+    kbId: KnowledgeBaseId,
+    kbName: string,
+    path: DocPath,
+    content: string,
+    mtimeMs: number,
+    sizeBytes?: number,
+  ): Promise<void> {
+    const lines = content.replace(/\r\n/g, '\n').split('\n')
+    const basename = path.split('/').pop() ?? path
+    const sections: IndexedSectionEntry[] = []
+    let blockStart = 1
+    let buffer: string[] = []
+
+    const flush = () => {
+      const text = buffer.join('\n').trim()
+      if (text !== '') {
+        sections.push({
+          line: blockStart,
+          text,
+          lowerText: text.toLowerCase(),
+        })
+      }
+      buffer = []
+    }
+
+    for (let i = 0; i < lines.length; i += 1) {
+      if (buffer.length === 0) blockStart = i + 1
+      buffer.push(lines[i] ?? '')
+      if (buffer.length >= 20) flush()
+    }
+    flush()
+
+    const allTokens = new Set<string>([
+      ...tokenizeText(path),
+      ...tokenizeText(basename),
+      ...tokenizeText(content),
+    ])
+
+    this.upsertRecord({
+      key: makeDocKey(kbId, path),
+      kbId,
+      kbName,
+      path,
+      fileKind: 'text',
+      title: basename,
+      mtimeMs,
+      size: sizeBytes ?? Buffer.byteLength(content, 'utf8'),
+      filenameLower: path.toLowerCase(),
+      frontmatterLower: '',
+      headingsLower: '',
+      sections,
+      tokens: allTokens,
+    })
+  }
+
   async indexExtractedSource(
     kbId: KnowledgeBaseId,
     kbName: string,
@@ -289,6 +364,15 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
     this.invalidate(kbId)
   }
 
+  /**
+   * Drop all indexed documents and sync scopes so the next search or sync rescans with updated visibility settings.
+   */
+  invalidateAll(): void {
+    this.scopes.clear()
+    this.docs.clear()
+    this.inverted.clear()
+  }
+
   private invalidate(kbId: KnowledgeBaseId): void {
     this.scopes.delete(kbId)
     for (const [key, doc] of [...this.docs.entries()]) {
@@ -326,13 +410,28 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
 
   private async syncScopedFile(scope: IndexScope, path: DocPath, force: boolean): Promise<void> {
     const { kb } = scope
-    const fileKind = classifyFileKind(path)
-    if (fileKind === undefined) return
+    const visibleExtensions = await this.resolveVisibleExtensions()
+    if (!matchesExtensionAllowlist(path, visibleExtensions)) {
+      if (this.isCurrent(scope)) await this.removeDocument(kb.id, path)
+      return
+    }
     try {
       const target = await resolveKbPath(kb, path, { mustExist: true })
       const info = await stat(target.absPath)
       if (!this.isCurrent(scope)) return
-      if (!info.isFile() || isInsideAssetsDir(path, kb.assetsDir) || isInsideAssetsDir(target.canonicalRelPath, kb.assetsDir)) {
+      if (
+        !info.isFile()
+        || isInsideAssetsDir(path, kb.assetsDir)
+        || isInsideAssetsDir(target.canonicalRelPath, kb.assetsDir)
+        || isExcludedKbPath(path)
+        || isExcludedKbPath(target.canonicalRelPath)
+        || !matchesExtensionAllowlist(target.canonicalRelPath, visibleExtensions)
+      ) {
+        await this.removeDocument(kb.id, path)
+        return
+      }
+      const fileKind = classifyAnyFileKind(target.canonicalRelPath)
+      if (fileKind === 'image' || fileKind === 'file') {
         await this.removeDocument(kb.id, path)
         return
       }
@@ -344,18 +443,32 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
         const content = await readFile(target.absPath, 'utf8')
         if (!this.isCurrent(scope)) return
         await this.indexMarkdown(kb.id, kb.name, path, content, info.mtimeMs, info.size)
+      } else if (fileKind === 'text') {
+        if (info.size > MAX_INDEXED_TEXT_FILE_BYTES) {
+          await this.removeDocument(kb.id, path)
+          return
+        }
+        const rawBytes = await readFile(target.absPath)
+        if (!this.isCurrent(scope)) return
+        if (hasBinaryNulByte(rawBytes)) {
+          await this.removeDocument(kb.id, path)
+          return
+        }
+        await this.indexTextFile(kb.id, kb.name, path, rawBytes.toString('utf8'), info.mtimeMs, info.size)
       } else {
         const extracted = await this.extractor.extract(kb, path)
         if (!this.isCurrent(scope)) return
         await this.indexExtractedSource(kb.id, kb.name, path, fileKind, extracted.sections, info.mtimeMs, info.size)
       }
-    } catch {
+    } catch (_unindexableFile) {
+      // Missing, unreadable, or unsupported files are pruned from the search index.
       if (this.isCurrent(scope)) await this.removeDocument(kb.id, path)
     }
   }
 
   /**
-   * Synchronize all supported `.md` and reference files for one knowledge base (reindexing only modified files).
+   * Synchronize all visible indexable files (Markdown, reference documents, and plain-text/code files)
+   * for one knowledge base (reindexing only modified files).
    * @param kb - target knowledge base.
    * @param force - when true, reindexes every file regardless of cached mtime.
    */
@@ -369,10 +482,12 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
 
   private async scan(scope: IndexScope, force: boolean): Promise<void> {
     const { kb } = scope
+    const visibleExtensions = await this.resolveVisibleExtensions()
     let tree: TreeNode[]
     try {
-      tree = await listKnowledgeTree(kb)
-    } catch {
+      tree = await listKnowledgeTree(kb, visibleExtensions)
+    } catch (_unscannableKb) {
+      // Unavailable KB directory cannot be scanned; existing entries will reconcile on next availability check.
       return
     }
     const files = flattenFiles(tree)
@@ -380,6 +495,7 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
 
     for (const file of files) {
       if (!this.isCurrent(scope)) return
+      if (file.fileKind === 'image' || file.fileKind === 'file') continue
       const key = makeDocKey(kb.id, file.path)
       liveKeys.add(key)
       const existing = this.docs.get(key)
@@ -486,9 +602,9 @@ export class LocalKnowledgeIndex implements KnowledgeRetriever {
 
       if (score <= 0) continue
 
-      // Refine exact 1-based line number for Markdown hits inside the matched section
+      // Refine exact 1-based line number for Markdown and plain-text hits inside the matched section
       let hitLine = bestSection?.line
-      if (doc.fileKind === 'markdown' && bestSection !== undefined && bestSection.line !== undefined) {
+      if ((doc.fileKind === 'markdown' || doc.fileKind === 'text') && bestSection !== undefined && bestSection.line !== undefined) {
         const secLines = bestSection.text.split('\n')
         for (let i = 0; i < secLines.length; i += 1) {
           const lineLower = secLines[i]!.toLowerCase()

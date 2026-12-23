@@ -4,6 +4,7 @@ import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-cli
 import {
   COMMON_EDIT_EXTENSION_PRESETS,
   COMMON_ORGANIZE_EXTENSION_PRESETS,
+  COMMON_VISIBLE_EXTENSION_PRESETS,
   ExtensionValidationError,
   parseExtensionList,
 } from '../../shared/extension-policy.ts'
@@ -70,10 +71,12 @@ function toggleExtensionInDraft(raw: string, ext: string): string {
 
 /**
  * Plugin configuration panel mounted on DSH's `plugins.bundle.config` slot for `oh-my-knowledge`.
- * Allows users to customize allowed file suffixes for AI move/delete and text-editing operations live.
+ * Allows users to customize visible directory file types, AI move/delete/edit suffix permissions,
+ * and file version history storage live without restarting.
  */
 export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
   const [snapshot, setSnapshot] = useState<PluginSettingsSnapshot | null>(null)
+  const [visibleDraft, setVisibleDraft] = useState('')
   const [organizeDraft, setOrganizeDraft] = useState('')
   const [editDraft, setEditDraft] = useState('')
   const [versionsDirDraft, setVersionsDirDraft] = useState('')
@@ -85,6 +88,7 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
 
   const applySnapshot = useCallback((next: PluginSettingsSnapshot) => {
     setSnapshot(next)
+    setVisibleDraft(next.visibleExtensions.join(', '))
     setOrganizeDraft(next.aiOrganizeExtensions.join(', '))
     setEditDraft(next.aiEditExtensions.join(', '))
     setVersionsDirDraft(next.versionsDir === next.defaults.versionsDir ? '' : next.versionsDir)
@@ -112,6 +116,7 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
     return () => controller.abort()
   }, [api, applySnapshot, t])
 
+  const activeVisibleSet = useMemo(() => safeParseSet(visibleDraft), [visibleDraft])
   const activeOrganizeSet = useMemo(() => safeParseSet(organizeDraft), [organizeDraft])
   const activeEditSet = useMemo(() => safeParseSet(editDraft), [editDraft])
 
@@ -125,6 +130,7 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
 
   const validationError = useMemo(() => {
     try {
+      parseExtensionList(visibleDraft)
       parseExtensionList(organizeDraft)
       parseExtensionList(editDraft, { rejectBinary: true })
     } catch (error: unknown) {
@@ -139,7 +145,7 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
       return t('settingsErrorInvalidMaxVersions')
     }
     return null
-  }, [organizeDraft, editDraft, parsedMaxVersions, t])
+  }, [visibleDraft, organizeDraft, editDraft, parsedMaxVersions, t])
 
   const isDirty = useMemo(() => {
     if (snapshot === null) return false
@@ -149,16 +155,18 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
     if (effectiveVersionsDir !== snapshot.versionsDir) return true
     if (parsedMaxVersions === null || parsedMaxVersions !== snapshot.maxFileVersions) return true
     try {
+      const nextVisible = parseExtensionList(visibleDraft)
       const nextOrg = parseExtensionList(organizeDraft)
       const nextEdit = parseExtensionList(editDraft, { rejectBinary: true })
       return (
-        nextOrg.join(',') !== snapshot.aiOrganizeExtensions.join(',')
+        nextVisible.join(',') !== snapshot.visibleExtensions.join(',')
+        || nextOrg.join(',') !== snapshot.aiOrganizeExtensions.join(',')
         || nextEdit.join(',') !== snapshot.aiEditExtensions.join(',')
       )
     } catch (_invalidDraft) {
       return true
     }
-  }, [snapshot, organizeDraft, editDraft, versionsDirDraft, parsedMaxVersions])
+  }, [snapshot, visibleDraft, organizeDraft, editDraft, versionsDirDraft, parsedMaxVersions])
 
   const handleSave = async () => {
     if (saving || validationError !== null || parsedMaxVersions === null) return
@@ -167,6 +175,7 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
     setErrorMessage(null)
     try {
       const updated = await api.updateSettings({
+        visibleExtensions: visibleDraft,
         aiOrganizeExtensions: organizeDraft,
         aiEditExtensions: editDraft,
         versionsDir: versionsDirDraft.trim(),
@@ -202,30 +211,30 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
       <PluginUpdateCard api={api} t={t} />
       <div className={css.card}>
         <div className={css.header}>
-          <h4 className={css.title}>{t('settingsTitle')}</h4>
-          <p className={css.subtitle}>{t('settingsSubtitle')}</p>
+          <h4 className={css.title}>{t('settingsVisibleTitle')}</h4>
+          <p className={css.subtitle}>{t('settingsVisibleSubtitle')}</p>
         </div>
 
       {loading ? (
         <p className={css.loading} role="status">{t('settingsLoading')}</p>
       ) : (
         <>
-          <div className={css.field}>
-            <label className={css.label} htmlFor="omk-organize-ext">{t('settingsOrganizeLabel')}</label>
+          <div className={css.field} data-omk-visible-settings="">
+            <label className={css.label} htmlFor="omk-visible-ext">{t('settingsVisibleLabel')}</label>
             <Input
-              id="omk-organize-ext"
-              value={organizeDraft}
-              placeholder={t('settingsOrganizePlaceholder')}
+              id="omk-visible-ext"
+              value={visibleDraft}
+              placeholder={t('settingsVisiblePlaceholder')}
               onChange={(event) => {
-                setOrganizeDraft(event.target.value)
+                setVisibleDraft(event.target.value)
                 setSavedNotice(false)
                 setErrorMessage(null)
               }}
             />
             <div className={css.chipsRow}>
               <span className={css.chipsLabel}>{t('settingsQuickToggle')}</span>
-              {COMMON_ORGANIZE_EXTENSION_PRESETS.map((ext) => {
-                const active = activeOrganizeSet.has(ext)
+              {COMMON_VISIBLE_EXTENSION_PRESETS.map((ext) => {
+                const active = activeVisibleSet.has(ext)
                 return (
                   <button
                     key={ext}
@@ -233,7 +242,7 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
                     aria-pressed={active}
                     className={active ? `${css.chip} ${css.chipActive}` : css.chip}
                     onClick={() => {
-                      setOrganizeDraft(prev => toggleExtensionInDraft(prev, ext))
+                      setVisibleDraft(prev => toggleExtensionInDraft(prev, ext))
                       setSavedNotice(false)
                       setErrorMessage(null)
                     }}
@@ -243,43 +252,86 @@ export function PluginConfigPanel({ api, t }: PluginConfigPanelProps) {
                 )
               })}
             </div>
-            <p className={css.hint}>{t('settingsOrganizeHint')}</p>
+            <p className={css.hint}>{t('settingsVisibleHint')}</p>
           </div>
 
-          <div className={css.field}>
-            <label className={css.label} htmlFor="omk-edit-ext">{t('settingsEditLabel')}</label>
-            <Input
-              id="omk-edit-ext"
-              value={editDraft}
-              placeholder={t('settingsEditPlaceholder')}
-              onChange={(event) => {
-                setEditDraft(event.target.value)
-                setSavedNotice(false)
-                setErrorMessage(null)
-              }}
-            />
-            <div className={css.chipsRow}>
-              <span className={css.chipsLabel}>{t('settingsQuickToggle')}</span>
-              {COMMON_EDIT_EXTENSION_PRESETS.map((ext) => {
-                const active = activeEditSet.has(ext)
-                return (
-                  <button
-                    key={ext}
-                    type="button"
-                    aria-pressed={active}
-                    className={active ? `${css.chip} ${css.chipActive}` : css.chip}
-                    onClick={() => {
-                      setEditDraft(prev => toggleExtensionInDraft(prev, ext))
-                      setSavedNotice(false)
-                      setErrorMessage(null)
-                    }}
-                  >
-                    {ext}
-                  </button>
-                )
-              })}
+          <div className={css.sectionDivider}>
+            <div className={css.header}>
+              <h4 className={css.title}>{t('settingsTitle')}</h4>
+              <p className={css.subtitle}>{t('settingsSubtitle')}</p>
             </div>
-            <p className={css.hint}>{t('settingsEditHint')}</p>
+
+            <div className={css.field}>
+              <label className={css.label} htmlFor="omk-organize-ext">{t('settingsOrganizeLabel')}</label>
+              <Input
+                id="omk-organize-ext"
+                value={organizeDraft}
+                placeholder={t('settingsOrganizePlaceholder')}
+                onChange={(event) => {
+                  setOrganizeDraft(event.target.value)
+                  setSavedNotice(false)
+                  setErrorMessage(null)
+                }}
+              />
+              <div className={css.chipsRow}>
+                <span className={css.chipsLabel}>{t('settingsQuickToggle')}</span>
+                {COMMON_ORGANIZE_EXTENSION_PRESETS.map((ext) => {
+                  const active = activeOrganizeSet.has(ext)
+                  return (
+                    <button
+                      key={ext}
+                      type="button"
+                      aria-pressed={active}
+                      className={active ? `${css.chip} ${css.chipActive}` : css.chip}
+                      onClick={() => {
+                        setOrganizeDraft(prev => toggleExtensionInDraft(prev, ext))
+                        setSavedNotice(false)
+                        setErrorMessage(null)
+                      }}
+                    >
+                      {ext}
+                    </button>
+                  )
+                })}
+              </div>
+              <p className={css.hint}>{t('settingsOrganizeHint')}</p>
+            </div>
+
+            <div className={css.field}>
+              <label className={css.label} htmlFor="omk-edit-ext">{t('settingsEditLabel')}</label>
+              <Input
+                id="omk-edit-ext"
+                value={editDraft}
+                placeholder={t('settingsEditPlaceholder')}
+                onChange={(event) => {
+                  setEditDraft(event.target.value)
+                  setSavedNotice(false)
+                  setErrorMessage(null)
+                }}
+              />
+              <div className={css.chipsRow}>
+                <span className={css.chipsLabel}>{t('settingsQuickToggle')}</span>
+                {COMMON_EDIT_EXTENSION_PRESETS.map((ext) => {
+                  const active = activeEditSet.has(ext)
+                  return (
+                    <button
+                      key={ext}
+                      type="button"
+                      aria-pressed={active}
+                      className={active ? `${css.chip} ${css.chipActive}` : css.chip}
+                      onClick={() => {
+                        setEditDraft(prev => toggleExtensionInDraft(prev, ext))
+                        setSavedNotice(false)
+                        setErrorMessage(null)
+                      }}
+                    >
+                      {ext}
+                    </button>
+                  )
+                })}
+              </div>
+              <p className={css.hint}>{t('settingsEditHint')}</p>
+            </div>
           </div>
 
           <div className={css.sectionDivider} data-omk-version-settings="">

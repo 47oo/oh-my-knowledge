@@ -13,10 +13,12 @@
   - **镜像模式（Mirror）**（CodeMirror 6 源码 + 实时预览，支持双向滚动同步）
   - **阅读模式（Read）**（纯净阅读视图 + 可折叠大纲目录）
   - 支持 GFM 表格/任务列表、Shiki 代码高亮、KaTeX 数学公式、按需加载 Mermaid 图表、YAML Frontmatter 属性卡片、全模式可见的**底部固定字数与行数实时状态栏**、图片灯箱预览、粘贴/拖拽/上传图片自动落盘至便携相对路径 `<kb>/assets/`、内部文档链接跳转、前进/后退浏览历史、防抖自动保存与基于版本号的 CAS 冲突保护。
-- **只读参考资料库**：支持与 Markdown 笔记混排上传和浏览 `.pdf`、`.doc`、`.docx`、`.xls`、`.xlsx`、`.csv`、`.tsv`、`.ppt`、`.pptx` 文件。
+- **参考资料库与自定义目录展示文件类型**：默认在文件树、`@` 提及补全与 AI `kb_list` 中展示 `.md`、`.pdf`、`.doc`、`.docx`、`.xls`、`.xlsx`、`.csv`、`.tsv`、`.ppt`、`.pptx`。可在 **插件 → oh-my-knowledge**（或 `cordis.yml`）中实时自定义 `visibleExtensions`，新增自定义后缀（如 `.txt`、`.json`、`.yaml`、`.ts`、`.py`、`.png`、`.zip` 或 `*`）或删减默认后缀；隐藏文件（`.` 开头）、`node_modules` 与 `assetsDir` 始终排除。
+  - 可见的纯文本与代码文件使用内置 CodeMirror 6 纯文本编辑器（`TextEditorPane`）打开，支持防抖自动保存、`Cmd/Ctrl+S`、实时字数/行数统计、统一全文检索、AI `kb_read` 只读读取与单文件历史版本（含 NUL 字节二进制误判防护）。
+  - 可见图片文件支持居中预览与点击灯箱放大；其他二进制文件展示元信息与下载/另存为卡片。
   - 自动文本与结构提取（PDF 按页提取并识别扫描页、Word `.docx`、PowerPoint `.pptx`、Excel `.xlsx`、自动检测 UTF-8/UTF-16/GB18030·GBK 编码的 CSV/TSV，以及通过可选 DSH `officeKit` 支持旧版 Office）。
   - 内置 PDF 预览器、Office 可视化预览（不可用时自动降级为结构化提取文本）以及面向 Excel 与 CSV/TSV 的分页虚拟滚动 `TableViewer`（工作表切换、编码徽标、首行表头开关、原始文本视图）。
-  - 参考资料不可直接手工文本编辑，但可参与全文检索、引用跳转、AI 视觉读图（`kb_render_page`）以及一键交由 AI 整理为 Markdown 笔记。若在插件设置（`aiOrganizeExtensions`）中开启，AI 工具也可对其进行移动/重命名或删除（需二次确认并自动保留二进制撤销备份）。
+  - 参考资料不可直接手工文本编辑，但可参与全文检索、引用跳转、AI 视觉读图（`kb_render_page`）以及一键交由 AI 整理为 Markdown 笔记。AI 的编辑与移动/删除权限仍由 `aiEditExtensions` 与 `aiOrganizeExtensions` 独立控制（删除需二次确认并保留二进制撤销备份）。
 - **统一跨库全文检索**：内置增量式中文/CJK 友好（`Intl.Segmenter('zh-CN')` + 二元切词）与短语检索，同时覆盖 Markdown 笔记与已提取的参考资料文本，精准定位至 `line`、`page`、`sheet` 与 `row`。
 - **主对话多知识库问答**：在主对话输入框底部一键挂载一个或多个知识库，以可移除标签展示已挂载库，并支持点击 `kb://` 引用链接直达具体行号、页码、工作表或表格行。
 - **知识库页 AI 笔记编辑（每文件独立会话、完整 DSH 对话能力与自定义后缀权限）**：右侧可折叠 AI 编辑栏（默认收起，点击「AI 编辑」展开）基于 DSH `origin: 'side'` 隔离会话（不混入主会话侧边栏），**按文件维度持久化会话**——打开时自动恢复当前文件的上一次对话（无历史则新建），切换文件时实时跟随切换，并在文件或目录重命名/移动时自动迁移绑定。会话挂载 DSH 默认 Agent 预设，因此外部插件、技能（`/skill`）、MCP 工具、联网搜索与标准工具均可像普通新对话一样使用，同时叠加 `kb_*` 写工具（`kb_edit`、`kb_write`、`kb_create`、`kb_move`、`kb_delete`）、编辑器实时热刷新、内联 `DiffBlock` 卡片与一键持久化撤销（含已删文件的二进制快照恢复）。编辑当前知识库时，还可从输入框选择器额外挂载其他知识库作为只读参考。AI 允许操作的文件后缀默认为 `.md`，可在 **插件 → oh-my-knowledge** 中热修改即时生效。
@@ -84,6 +86,7 @@ dsh plugin --profile desktop add /absolute/path/to/oh-my-knowledge-0.1.2.tgz
 | `maxSourceFileBytes` | `52428800`（50 MiB） | 单个参考资料上传文件或 AI 删除备份允许的最大字节数。 |
 | `maxIndexedTableRows` | `10000` | 每个 Excel 工作表或 CSV/TSV 文件参与全文检索的最大行数上限。 |
 | `watchDebounceMs` | `300` | 文件系统监听器变更防抖窗口（毫秒）。 |
+| `visibleExtensions` | `[".md", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".csv", ".tsv", ".ppt", ".pptx"]` | 知识库目录树、`@` 提及补全、全文检索与 AI `kb_list`（与 AI 权限并集）展示的文件后缀（或 `["*"]`）；隐藏文件、`node_modules` 与 `assetsDir` 始终排除。可在 **插件 → oh-my-knowledge** 实时覆盖。 |
 | `aiOrganizeExtensions` | `[".md"]` | AI `kb_move` 与 `kb_delete` 工具默认允许操作的文件后缀列表（或 `["*"]`），可在 **插件 → oh-my-knowledge** 实时覆盖。 |
 | `aiEditExtensions` | `[".md"]` | AI `kb_create`、`kb_write`、`kb_edit` 默认允许编辑的 UTF-8 文本后缀（或 `["*"]`，始终拦截已知二进制格式），可在 **插件 → oh-my-knowledge** 实时覆盖。 |
 | `versionsDir` | `<DSH_HOME>/storage/oh-my-knowledge/versions` | 单文件历史快照与去重 blob 的持久存储目录，可在 **插件 → oh-my-knowledge** 实时覆盖。 |

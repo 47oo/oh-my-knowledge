@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { Button, ImageLightbox } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ExtractedSourceDocument } from '../../extract/types.ts'
-import { sourceMimeTypeForPath } from '../../shared/path.ts'
-import type { DocPath, KnowledgeBaseId, SourceFileKind } from '../../shared/types.ts'
+import { imageMimeTypeForPath, lowerExtension, sourceMimeTypeForPath } from '../../shared/path.ts'
+import type { DocPath, KnowledgeBaseId, KnowledgeFileKind } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
 import { isDesktopScheme, saveReferenceFile, type SourceFileSaveResult } from '../desktop.ts'
 import type { NS } from '../locales.ts'
@@ -17,12 +17,15 @@ import { TableViewer } from './TableViewer.tsx'
 import { VersionHistoryModal } from './VersionHistoryModal.tsx'
 import css from './SourcePreviewPane.module.css'
 
+/** Non-text file categories rendered by {@link SourcePreviewPane}. */
+export type PreviewableFileKind = Exclude<KnowledgeFileKind, 'markdown' | 'text'>
+
 export interface SourcePreviewPaneProps {
   readonly api: KnowledgeClientApi
   readonly kbId: KnowledgeBaseId
   readonly kbName: string
   readonly path: DocPath
-  readonly fileKind: SourceFileKind
+  readonly fileKind: PreviewableFileKind
   readonly targetPage?: number
   readonly targetSheet?: string
   readonly targetRow?: number
@@ -50,10 +53,17 @@ export interface SourcePreviewPaneProps {
   readonly onError: (message: string) => void
 }
 
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
 /**
- * Read-only reference document previewer for PDF, Word, Excel, CSV/TSV, and PowerPoint files.
+ * Read-only previewer for reference documents (PDF, Word, Excel, CSV/TSV, PowerPoint),
+ * custom visible images, and non-text binary files.
  * Uses native PDF iframe for PDFs, `dsh-office-kit` PDF preview with automatic extracted-text fallback for Word/PPT,
- * and shared paginated `TableViewer` for Excel & CSV/TSV.
+ * paginated `TableViewer` for Excel & CSV/TSV, centered zoomable image preview for images, and metadata/download card for binary files.
  */
 export function SourcePreviewPane({
   api,
@@ -85,6 +95,9 @@ export function SourcePreviewPane({
   const isTabular = fileKind === 'excel' || fileKind === 'csv'
   const isPdfNative = fileKind === 'pdf'
   const isOfficeDoc = fileKind === 'word' || fileKind === 'ppt'
+  const isImage = fileKind === 'image'
+  const isGenericBinary = fileKind === 'file'
+  const isRichReference = !isImage && !isGenericBinary
   const desktopScheme = isDesktopScheme()
 
   const [extracted, setExtracted] = useState<ExtractedSourceDocument | null>(null)
@@ -92,10 +105,17 @@ export function SourcePreviewPane({
   const [pdfAvailable, setPdfAvailable] = useState<boolean>(fileKind === 'pdf')
   const [desktopPdfBlobUrl, setDesktopPdfBlobUrl] = useState<string | null>(null)
   const [pdfLoading, setPdfLoading] = useState<boolean>(() => desktopScheme && (isPdfNative || isOfficeDoc))
+  const [desktopImageBlobUrl, setDesktopImageBlobUrl] = useState<string | null>(null)
+  const [imageLoading, setImageLoading] = useState<boolean>(() => desktopScheme && isImage)
+  const [imageError, setImageError] = useState<boolean>(false)
+  const [lightboxOpen, setLightboxOpen] = useState<boolean>(false)
+  const [binaryFileSize, setBinaryFileSize] = useState<number | null>(null)
   const [saving, setSaving] = useState<boolean>(false)
   const [showHistory, setShowHistory] = useState<boolean>(false)
   const [restoreSeq, setRestoreSeq] = useState<number>(0)
   const saveAbortRef = useRef<AbortController | null>(null)
+  const webImageProbeAbortRef = useRef<AbortController | null>(null)
+  const webImageSettledSeqRef = useRef<number>(0)
   const onFileDeletedRef = useRef(onFileDeleted)
   onFileDeletedRef.current = onFileDeleted
   const onErrorRef = useRef(onError)
@@ -131,6 +151,83 @@ export function SourcePreviewPane({
     setPdfAvailable(isPdfNative)
     setDesktopPdfBlobUrl(null)
     setPdfLoading(false)
+    setDesktopImageBlobUrl(null)
+    setImageLoading(false)
+    setImageError(false)
+    setLightboxOpen(false)
+    setBinaryFileSize(null)
+
+    if (isImage) {
+      const imageUrl = api.buildSourceUrl(kbId, path, { cacheTag })
+      if (desktopScheme) {
+        setImageLoading(true)
+        void fetch(imageUrl, { credentials: 'same-origin', signal: controller.signal })
+          .then(async (res) => {
+            if (res.status === 404) {
+              if (!controller.signal.aborted) {
+                onFileDeletedRef.current?.(kbId, path)
+                reportSettled('deleted')
+              }
+              return
+            }
+            if (!res.ok) throw new Error(`Image preview unavailable (${res.status})`)
+            const blob = await res.blob()
+            if (controller.signal.aborted) return
+            createdBlobUrl = URL.createObjectURL(blob)
+            setDesktopImageBlobUrl(createdBlobUrl)
+            setImageLoading(false)
+            reportSettled('synced')
+          })
+          .catch(() => {
+            if (!controller.signal.aborted) {
+              setImageLoading(false)
+              setImageError(true)
+              reportSettled('error')
+            }
+          })
+        return () => {
+          controller.abort()
+          reportSettled('error')
+          if (createdBlobUrl !== undefined) {
+            URL.revokeObjectURL(createdBlobUrl)
+          }
+        }
+      }
+      // On Web, the <img> element itself performs the GET; onLoad/onError settle refreshes and probe 404 on failure.
+      return () => {
+        webImageProbeAbortRef.current?.abort()
+        webImageProbeAbortRef.current = null
+        if (matchedRefreshSeq > 0 && webImageSettledSeqRef.current !== matchedRefreshSeq) {
+          webImageSettledSeqRef.current = matchedRefreshSeq
+          onRefreshSettledRef.current?.(matchedRefreshSeq, 'error')
+        }
+      }
+    }
+
+    if (isGenericBinary) {
+      const probeUrl = api.buildSourceUrl(kbId, path, { cacheTag })
+      void fetch(probeUrl, { method: 'HEAD', credentials: 'same-origin', signal: controller.signal })
+        .then((res) => {
+          if (controller.signal.aborted) return
+          if (res.status === 404) {
+            onFileDeletedRef.current?.(kbId, path)
+            reportSettled('deleted')
+            return
+          }
+          const len = res.headers.get('content-length')
+          if (len !== null && /^\d+$/.test(len)) {
+            setBinaryFileSize(Number(len))
+          }
+          reportSettled('synced')
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) reportSettled('error')
+        })
+      return () => {
+        controller.abort()
+        reportSettled('error')
+      }
+    }
 
     void api.getSourceExtracted(kbId, path, controller.signal).then(
       (doc) => {
@@ -198,10 +295,14 @@ export function SourcePreviewPane({
         URL.revokeObjectURL(createdBlobUrl)
       }
     }
-  }, [api, kbId, path, isPdfNative, isOfficeDoc, desktopScheme, matchedRefreshSeq, cacheTag])
+  }, [api, kbId, path, isImage, isGenericBinary, isPdfNative, isOfficeDoc, desktopScheme, matchedRefreshSeq, cacheTag])
 
   const downloadUrl = api.buildSourceUrl(kbId, path, { download: true, cacheTag })
   const filename = path.split('/').pop() ?? path
+  const ext = lowerExtension(path)
+  const imageSrc = desktopScheme
+    ? desktopImageBlobUrl
+    : api.buildSourceUrl(kbId, path, { cacheTag })
   const visualPdfBase = desktopScheme
     ? desktopPdfBlobUrl
     : api.buildSourceUrl(kbId, path, { pdf: isOfficeDoc, cacheTag })
@@ -219,7 +320,7 @@ export function SourcePreviewPane({
       await saveFn({
         url: downloadUrl,
         filename,
-        mediaType: sourceMimeTypeForPath(path),
+        mediaType: sourceMimeTypeForPath(path) ?? imageMimeTypeForPath(path) ?? 'application/octet-stream',
         signal: controller.signal,
       })
     } catch (error: unknown) {
@@ -252,7 +353,103 @@ export function SourcePreviewPane({
     saveButtonLabel = t('sourceDownload')
   }
 
+  let badgeKindLabel: string
+  if (isImage) {
+    badgeKindLabel = ext !== '' ? ext.slice(1) : t('sourceKindImage')
+  } else if (isGenericBinary) {
+    badgeKindLabel = ext !== '' ? ext.slice(1) : t('sourceKindFile')
+  } else {
+    badgeKindLabel = fileKind
+  }
+
+  const settleWebImageRefresh = (outcome: DocumentRefreshOutcome) => {
+    if (desktopScheme || matchedRefreshSeq <= 0 || webImageSettledSeqRef.current === matchedRefreshSeq) return
+    webImageSettledSeqRef.current = matchedRefreshSeq
+    onRefreshSettledRef.current?.(matchedRefreshSeq, outcome)
+  }
+
+  const handleWebImageError = () => {
+    if (desktopScheme || imageSrc === null) {
+      setImageError(true)
+      return
+    }
+    webImageProbeAbortRef.current?.abort()
+    const probeController = new AbortController()
+    webImageProbeAbortRef.current = probeController
+    void fetch(imageSrc, { method: 'HEAD', credentials: 'same-origin', signal: probeController.signal })
+      .then((res) => {
+        if (probeController.signal.aborted) return
+        if (res.status === 404) {
+          onFileDeletedRef.current?.(kbId, path)
+          settleWebImageRefresh('deleted')
+          return
+        }
+        setImageError(true)
+        settleWebImageRefresh('error')
+      })
+      .catch(() => {
+        if (!probeController.signal.aborted) {
+          setImageError(true)
+          settleWebImageRefresh('error')
+        }
+      })
+  }
+
   const renderPreviewBody = () => {
+    if (isImage) {
+      if (imageLoading) {
+        return <div className={css.pdfLoading} role="status">{t('sourceImageLoading')}</div>
+      }
+      if (imageError || imageSrc === null) {
+        return <div className={css.pdfLoading} role="alert">{t('sourceImageLoadError')}</div>
+      }
+      return (
+        <div className={css.imageStage} data-omk-image-preview="">
+          <button
+            type="button"
+            className={css.imagePreviewBtn}
+            onClick={() => setLightboxOpen(true)}
+            aria-label={t('mdImagePreview')}
+          >
+            <img
+              className={css.imagePreview}
+              src={imageSrc}
+              alt={filename}
+              onLoad={() => settleWebImageRefresh('synced')}
+              onError={handleWebImageError}
+            />
+          </button>
+          <span className={css.imageHint}>{t('sourceImageZoomHint')}</span>
+          {lightboxOpen && (
+            <ImageLightbox
+              src={imageSrc}
+              alt={filename}
+              labels={{ dialog: filename || t('mdImagePreview'), close: t('mdClose') }}
+              onClose={() => setLightboxOpen(false)}
+            />
+          )}
+        </div>
+      )
+    }
+    if (isGenericBinary) {
+      return (
+        <div className={css.binaryStage} data-omk-binary-preview="">
+          <div className={css.binaryCard}>
+            <div className={css.binaryFileName}>{filename}</div>
+            {binaryFileSize !== null && (
+              <div className={css.binaryMeta}>{formatByteSize(binaryFileSize)}</div>
+            )}
+            <h4 className={css.binaryTitle}>{t('sourceBinaryTitle')}</h4>
+            <p className={css.binaryDesc}>
+              {ext !== '' ? t('sourceBinaryDesc', { ext }) : t('sourceBinaryDescNoExt')}
+            </p>
+            <Button variant="primary" disabled={saving} onClick={() => void handleSaveFile()}>
+              {saveButtonLabel}
+            </Button>
+          </div>
+        </div>
+      )
+    }
     if (isTabular) {
       return (
         <TableViewer
@@ -311,10 +508,10 @@ export function SourcePreviewPane({
           <span className={css.statusText} role="status">{statusText}</span>
         )}
 
-        <span className={css.badge}>{fileKind} · {t('readOnlyBadge')}</span>
+        <span className={css.badge}>{badgeKindLabel} · {t('readOnlyBadge')}</span>
 
         <div className={css.actions}>
-          {!isTabular && pdfAvailable && (
+          {isRichReference && !isTabular && pdfAvailable && (
             <Button variant="outline" onClick={() => setViewMode(m => (m === 'visual' ? 'text' : 'visual'))}>
               {viewMode === 'visual' ? t('sourceViewText') : t('sourceViewVisual')}
             </Button>
@@ -333,23 +530,25 @@ export function SourcePreviewPane({
           >
             {t('versionHistory')}
           </Button>
-          <Button
-            variant="primary"
-            onClick={() => onCreateNoteWithAi(t('sourceCreateNotePrompt', { path }))}
-          >
-            {t('sourceToNote')}
-          </Button>
+          {isRichReference && (
+            <Button
+              variant="primary"
+              onClick={() => onCreateNoteWithAi(t('sourceCreateNotePrompt', { path }))}
+            >
+              {t('sourceToNote')}
+            </Button>
+          )}
           <Button variant={showAiPanel ? 'outline' : 'ghost'} onClick={onToggleAiPanel}>
             {t('aiAssistant')}
           </Button>
         </div>
       </div>
 
-      {extracted !== null && extracted.lowTextPages.length > 0 && (
+      {isRichReference && extracted !== null && extracted.lowTextPages.length > 0 && (
         <div className={css.noticeBanner}>{t('sourceLowTextWarning')}</div>
       )}
 
-      {!isTabular && !pdfAvailable && !pdfLoading && (
+      {isRichReference && !isTabular && !pdfAvailable && !pdfLoading && (
         <div className={css.noticeBanner}>{t('sourcePreviewFallback')}</div>
       )}
 

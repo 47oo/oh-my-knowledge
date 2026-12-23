@@ -42,6 +42,8 @@ import type { KbEditorSessionService } from '../agent/kb-session.ts'
 import type { KbSessionStateService } from '../agent/projection.ts'
 import type { SourceExtractorService } from '../extract/service.ts'
 import type { LocalKnowledgeIndex } from '../search/local-index.ts'
+import { matchesExtensionAllowlist } from '../shared/extension-policy.ts'
+import { classifyAnyFileKind, isExcludedKbPath, isInsideAssetsDir, isMarkdownPath } from '../shared/path.ts'
 import type { DocPath, DocVersion, KnowledgeBaseId } from '../shared/types.ts'
 import type { ResolvedKnowledgeConfig } from './config.ts'
 import { httpStatusForKbError, KbError } from './errors.ts'
@@ -50,12 +52,15 @@ import type { KnowledgeEventBus } from './events-stream.ts'
 import {
   createFolder,
   createMarkdownDoc,
+  createTextDoc,
   deleteEntry,
   listKnowledgeTree,
   moveEntry,
   readMarkdownDoc,
+  readTextDoc,
   resolveKbPath,
   saveMarkdownDoc,
+  saveTextDoc,
 } from './fs-store.ts'
 import type { KnowledgeBaseRegistry } from './registry.ts'
 import type { KnowledgeSettingsStore } from './settings-store.ts'
@@ -167,16 +172,54 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
   ): PluginSettingsSnapshot => {
     const defaults = deps.settings.getDefaults()
     return {
+      visibleExtensions: [...current.visibleExtensions],
       aiOrganizeExtensions: [...current.aiOrganizeExtensions],
       aiEditExtensions: [...current.aiEditExtensions],
       versionsDir: current.versionsDir,
       maxFileVersions: current.maxFileVersions,
       defaults: {
+        visibleExtensions: [...defaults.visibleExtensions],
         aiOrganizeExtensions: [...defaults.aiOrganizeExtensions],
         aiEditExtensions: [...defaults.aiEditExtensions],
         versionsDir: defaults.versionsDir,
         maxFileVersions: defaults.maxFileVersions,
       },
+    }
+  }
+
+  const refreshAfterVisibleExtensionsChange = async (): Promise<void> => {
+    deps.searchIndex.invalidateAll()
+    const summaries = await registry.list()
+    for (const summary of summaries) {
+      events.emit({ type: 'kb/changed', reason: 'updated', kbId: summary.id })
+      events.emit({ type: 'tree/changed', kbId: summary.id })
+    }
+  }
+
+  const verifyEditableCustomTextPath = async (
+    kb: Awaited<ReturnType<KnowledgeBaseRegistry['get']>>,
+    rawPath: string,
+    options: { readonly mustExist?: boolean } = { mustExist: true },
+  ): Promise<void> => {
+    const { visibleExtensions } = await deps.settings.load()
+    const resolved = await resolveKbPath(kb, rawPath, { mustExist: options.mustExist })
+    if (
+      isInsideAssetsDir(resolved.relPath, kb.assetsDir)
+      || isInsideAssetsDir(resolved.canonicalRelPath, kb.assetsDir)
+      || isExcludedKbPath(resolved.relPath)
+      || isExcludedKbPath(resolved.canonicalRelPath)
+    ) {
+      throw new KbError('kb/path-outside-root', `Cannot access hidden, ignored, or assets path: "${resolved.relPath}"`, {
+        path: resolved.relPath,
+      })
+    }
+    const allowed = matchesExtensionAllowlist(resolved.relPath, visibleExtensions)
+      && matchesExtensionAllowlist(resolved.canonicalRelPath, visibleExtensions)
+      && classifyAnyFileKind(resolved.canonicalRelPath) === 'text'
+    if (!allowed) {
+      throw new KbError('doc/invalid-extension', `Only .md and visible plain-text files can be opened in the text editor: "${resolved.relPath}"`, {
+        path: resolved.relPath,
+      })
     }
   }
 
@@ -262,28 +305,42 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
         case KB_RPC_METHODS.docTree: {
           const req = docTreeRequestSchema.parse(payload)
           const kb = await registry.get(req.kbId)
-          const tree = await listKnowledgeTree(kb)
+          const { visibleExtensions } = await deps.settings.load()
+          const tree = await listKnowledgeTree(kb, visibleExtensions)
           return { ok: true, value: tree }
         }
         case KB_RPC_METHODS.docRead: {
           const req = docReadRequestSchema.parse(payload)
           const kb = await registry.get(req.kbId)
-          const doc = await readMarkdownDoc(kb, req.path)
+          if (isMarkdownPath(req.path)) {
+            const doc = await readMarkdownDoc(kb, req.path)
+            return { ok: true, value: doc }
+          }
+          await verifyEditableCustomTextPath(kb, req.path)
+          const doc = await readTextDoc(kb, req.path, { allowAnyText: true })
           return { ok: true, value: doc }
         }
         case KB_RPC_METHODS.docSave: {
           const req = docSaveRequestSchema.parse(payload)
           const kb = await registry.get(req.kbId)
+          const isMarkdown = isMarkdownPath(req.path)
+          if (!isMarkdown) {
+            await verifyEditableCustomTextPath(kb, req.path)
+          }
           let previousContent: string | null = null
           if (deps.versions !== undefined) {
             try {
-              previousContent = (await readMarkdownDoc(kb, req.path)).content
+              previousContent = isMarkdown
+                ? (await readMarkdownDoc(kb, req.path)).content
+                : (await readTextDoc(kb, req.path, { allowAnyText: true })).content
             } catch (_unreadablePriorDoc) {
-              // Missing or unreadable prior file; saveMarkdownDoc enforces existence/conflict rules next.
+              // Missing or unreadable prior file; save enforces existence/conflict rules next.
             }
           }
           watcher.markInternalWrite(kb.id, req.path)
-          const saved = await saveMarkdownDoc(kb, req.path, req.content, req.expectedVersion)
+          const saved = isMarkdown
+            ? await saveMarkdownDoc(kb, req.path, req.content, req.expectedVersion)
+            : await saveTextDoc(kb, req.path, req.content, req.expectedVersion, { allowAnyText: true })
           if (deps.versions !== undefined) {
             const versionsStore = deps.versions
             const saveOrigin = req.saveOrigin ?? 'manual'
@@ -317,8 +374,14 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
         case KB_RPC_METHODS.docCreate: {
           const req = docCreateRequestSchema.parse(payload)
           const kb = await registry.get(req.kbId)
+          const isMarkdown = isMarkdownPath(req.path)
+          if (!isMarkdown) {
+            await verifyEditableCustomTextPath(kb, req.path, { mustExist: false })
+          }
           watcher.markInternalWrite(kb.id, req.path)
-          const created = await createMarkdownDoc(kb, req.path, req.content ?? '')
+          const created = isMarkdown
+            ? await createMarkdownDoc(kb, req.path, req.content ?? '')
+            : await createTextDoc(kb, req.path, req.content ?? '', { allowAnyText: true })
           events.emit({ type: 'tree/changed', kbId: kb.id, path: created.path })
           deps.onDocumentChanged?.(kb.id, created.path)
           return { ok: true, value: created }
@@ -333,9 +396,13 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
         case KB_RPC_METHODS.docMove: {
           const req = docMoveRequestSchema.parse(payload)
           const kb = await registry.get(req.kbId)
+          const { visibleExtensions } = await deps.settings.load()
           watcher.markInternalWrite(kb.id, req.fromPath)
           watcher.markInternalWrite(kb.id, req.toPath)
-          const moved = await moveEntry(kb, req.fromPath, req.toPath, { allowSource: true })
+          const moved = await moveEntry(kb, req.fromPath, req.toPath, {
+            allowSource: true,
+            allowedExtensions: visibleExtensions,
+          })
           await syncSecondaryState(
             'doc.move (sessions)',
             { kbId: kb.id, fromPath: moved.fromPath, toPath: moved.toPath },
@@ -355,8 +422,13 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
         case KB_RPC_METHODS.docDelete: {
           const req = docDeleteRequestSchema.parse(payload)
           const kb = await registry.get(req.kbId)
+          const { visibleExtensions } = await deps.settings.load()
           watcher.markInternalWrite(kb.id, req.path)
-          const deleted = await deleteEntry(kb, req.path, { allowSource: true, recursive: req.recursive })
+          const deleted = await deleteEntry(kb, req.path, {
+            allowSource: true,
+            recursive: req.recursive,
+            allowedExtensions: visibleExtensions,
+          })
           await syncSecondaryState(
             'doc.delete (sessions)',
             { kbId: kb.id, path: deleted.path },
@@ -584,10 +656,22 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
         case KB_RPC_METHODS.settingsUpdate: {
           const req = settingsUpdateRequestSchema.parse(payload)
           const updated = await deps.settings.update(req)
+          if (req.visibleExtensions !== undefined) {
+            await syncSecondaryState(
+              'settings.update (visibleExtensions refresh)',
+              {},
+              () => refreshAfterVisibleExtensionsChange(),
+            )
+          }
           return { ok: true, value: buildSettingsSnapshot(updated) }
         }
         case KB_RPC_METHODS.settingsReset: {
           const reset = await deps.settings.reset()
+          await syncSecondaryState(
+            'settings.reset (visibleExtensions refresh)',
+            {},
+            () => refreshAfterVisibleExtensionsChange(),
+          )
           return { ok: true, value: buildSettingsSnapshot(reset) }
         }
         case KB_RPC_METHODS.pluginUpdateCheck: {
@@ -803,7 +887,8 @@ export function registerHostTransport(ctx: Context, deps: HostTransportDeps): vo
           const path = url.searchParams.get('path') ?? ''
           const download = url.searchParams.get('download') === '1'
           const kb = await registry.get(kbId)
-          return await serveSourceFile(kb, path, request, { download })
+          const { visibleExtensions } = await deps.settings.load()
+          return await serveSourceFile(kb, path, request, { download, allowedExtensions: visibleExtensions })
         } catch (error: unknown) {
           return errorToJsonResponse(error)
         }

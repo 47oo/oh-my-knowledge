@@ -6,8 +6,14 @@ import { KbError, KbToolError, toKbToolError } from '../host/errors.ts'
 import { type AgentTreeNode, listAgentKnowledgeTree, readMarkdownDoc, readTextDoc, resolveKbPath } from '../host/fs-store.ts'
 import type { KnowledgeBaseRegistry } from '../host/registry.ts'
 import type { LocalKnowledgeIndex } from '../search/local-index.ts'
-import { canAiEditTextPath, type KnowledgeAiPolicy } from '../shared/extension-policy.ts'
-import { classifyFileKind, isInsideAssetsDir } from '../shared/path.ts'
+import {
+  canAiEditTextPath,
+  DEFAULT_VISIBLE_EXTENSIONS,
+  isKnownBinaryExtension,
+  matchesExtensionAllowlist,
+  type KnowledgeAiPolicy,
+} from '../shared/extension-policy.ts'
+import { classifyAnyFileKind, classifyFileKind, isExcludedKbPath, isInsideAssetsDir } from '../shared/path.ts'
 import type { KnowledgeBaseId, KnowledgeBaseRecord, KnowledgeFileKind } from '../shared/types.ts'
 import type { KbSessionStateService } from './projection.ts'
 
@@ -68,6 +74,8 @@ export interface ReadOnlyToolDeps {
   readonly fixedKbId?: KnowledgeBaseId
   /** Optional live reader for configured AI file-extension permissions (allows listing and reading custom-policy files). */
   readonly getAiPolicy?: () => KnowledgeAiPolicy | Promise<KnowledgeAiPolicy>
+  /** Optional live reader for configured visible directory file extensions (controls `kb_list` and `kb_read` for plain text). */
+  readonly getVisibleExtensions?: () => readonly string[] | Promise<readonly string[]>
   /** Optional attachment persistence callback (wired to `ctx.attachments.saveImage`). */
   readonly saveImage?: (input: { data: Uint8Array; mediaType: 'image/png'; name: string }) => Promise<ToolImageAttachmentRef | undefined>
 }
@@ -134,10 +142,13 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
   const resolvePolicy = async (): Promise<KnowledgeAiPolicy | undefined> => (
     deps.getAiPolicy !== undefined ? await deps.getAiPolicy() : undefined
   )
+  const resolveVisibleExtensions = async (): Promise<readonly string[]> => (
+    deps.getVisibleExtensions !== undefined ? await deps.getVisibleExtensions() : DEFAULT_VISIBLE_EXTENSIONS
+  )
 
   const kbList = defineTool({
     name: 'kb_list',
-    description: 'List attached knowledge bases, or list Markdown notes, reference files (PDF/Word/Excel/CSV/PPT), and any additional files permitted by plugin extension settings inside an attached knowledge base directory.',
+    description: 'List attached knowledge bases, or list files matching the configured visible directory file types and AI extension settings inside an attached knowledge base directory.',
     parameters: {
       kbId: { type: 'string', description: 'Optional attached knowledge base ID. Omit to list attached knowledge bases.' },
       dirPath: { type: 'string', description: 'Optional relative folder path inside the knowledge base.' },
@@ -169,8 +180,8 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
           throw new KbToolError('KB_NOT_ATTACHED', `Knowledge base "${targetId}" is not attached to this conversation.`)
         }
         const kb = await deps.registry.get(targetId)
-        const policy = await resolvePolicy()
-        const tree = await listAgentKnowledgeTree(kb, policy)
+        const [policy, visibleExtensions] = await Promise.all([resolvePolicy(), resolveVisibleExtensions()])
+        const tree = await listAgentKnowledgeTree(kb, policy, visibleExtensions)
         let dir = (args.dirPath ?? '').trim().replace(/^\/+|\/+$/g, '')
         let entries = findDirSubtree(tree, dir)
         if (entries === undefined) {
@@ -206,13 +217,13 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
 
   const kbSearch = defineTool({
     name: 'kb_search',
-    description: 'Full-text search across Markdown notes and extracted PDF/Word/Excel/CSV/PPT reference files in the attached knowledge bases.',
+    description: 'Full-text search across Markdown notes, visible plain-text/code files, and extracted PDF/Word/Excel/CSV/PPT reference files in the attached knowledge bases.',
     parameters: {
       query: { type: 'string', required: true, description: 'Keywords or "exact phrase" to search for.' },
       kbIds: { type: 'array', items: { type: 'string' }, description: 'Optional subset of attached knowledge base IDs.' },
       fileKinds: {
         type: 'array',
-        items: { type: 'string', enum: ['markdown', 'pdf', 'word', 'excel', 'csv', 'ppt'] },
+        items: { type: 'string', enum: ['markdown', 'text', 'pdf', 'word', 'excel', 'csv', 'ppt'] },
         description: 'Optional file type filter.',
       },
       limit: { type: 'number', description: 'Maximum hits to return (1–30, default 10).' },
@@ -280,12 +291,12 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
 
   const kbRead = defineTool({
     name: 'kb_read',
-    description: 'Read a Markdown note (by line range) or a reference file (PDF/Word/PPT by page range, Excel by sheet, CSV/TSV by row range) from an attached knowledge base.',
+    description: 'Read a Markdown note or visible plain-text/code file (by line range), or a reference file (PDF/Word/PPT by page range, Excel by sheet, CSV/TSV by row range) from an attached knowledge base.',
     parameters: {
       kbId: { type: 'string', required: true, description: 'Attached knowledge base ID.' },
       path: { type: 'string', required: true, description: 'Relative file path inside the knowledge base.' },
-      startLine: { type: 'number', description: '1-based start line for .md files.' },
-      endLine: { type: 'number', description: '1-based inclusive end line for .md files.' },
+      startLine: { type: 'number', description: '1-based start line for Markdown or plain-text files.' },
+      endLine: { type: 'number', description: '1-based inclusive end line for Markdown or plain-text files.' },
       pageStart: { type: 'number', description: '1-based start page for PDF/Word/PPT files.' },
       pageEnd: { type: 'number', description: '1-based inclusive end page for PDF/Word/PPT files.' },
       sheet: { type: 'string', description: 'Worksheet name for Excel files.' },
@@ -307,15 +318,28 @@ export function createReadOnlyKbTools(deps: ReadOnlyToolDeps) {
         const targetPath = await resolveToolFilePath(kb, args.path)
         const fileKind = classifyFileKind(targetPath)
         if (fileKind === undefined) {
-          const policy = await resolvePolicy()
-          if (policy === undefined || !canAiEditTextPath(targetPath, policy)) {
+          const [policy, visibleExtensions] = await Promise.all([resolvePolicy(), resolveVisibleExtensions()])
+          if (isExcludedKbPath(targetPath)) {
+            throw new KbToolError('KB_PATH_OUTSIDE_ROOT', `Cannot read hidden or excluded file: "${targetPath}".`)
+          }
+          const canReadCustomText = (candidate: string): boolean => {
+            if (isKnownBinaryExtension(candidate)) return false
+            if (policy !== undefined && canAiEditTextPath(candidate, policy)) return true
+            return classifyAnyFileKind(candidate) === 'text' && matchesExtensionAllowlist(candidate, visibleExtensions)
+          }
+          if (!canReadCustomText(targetPath)) {
             throw new KbToolError('KB_INVALID_EXTENSION', `Unsupported file type: "${targetPath}"`)
           }
           const resolved = await resolveKbPath(kb, targetPath, { mustExist: true })
-          if (isInsideAssetsDir(resolved.relPath, kb.assetsDir) || isInsideAssetsDir(resolved.canonicalRelPath, kb.assetsDir)) {
-            throw new KbToolError('KB_PATH_OUTSIDE_ROOT', `Cannot read files inside reserved assets directory "${kb.assetsDir}".`)
+          if (
+            isInsideAssetsDir(resolved.relPath, kb.assetsDir)
+            || isInsideAssetsDir(resolved.canonicalRelPath, kb.assetsDir)
+            || isExcludedKbPath(resolved.relPath)
+            || isExcludedKbPath(resolved.canonicalRelPath)
+          ) {
+            throw new KbToolError('KB_PATH_OUTSIDE_ROOT', `Cannot read hidden, ignored, or assets file: "${resolved.relPath}".`)
           }
-          if (!canAiEditTextPath(resolved.canonicalRelPath, policy)) {
+          if (!canReadCustomText(resolved.canonicalRelPath)) {
             throw new KbToolError('KB_INVALID_EXTENSION', `Unsupported file type: "${targetPath}"`)
           }
           const doc = await readTextDoc(kb, resolved.relPath, { allowAnyText: true })

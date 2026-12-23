@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type { ProjectionDefinition, ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { z } from 'zod'
+import { knowledgeFileKindSchema } from '../shared/protocol.ts'
 import { KB_PROJECTION_KEY, type KbEditorContext, type KbProjectionView } from '../shared/projection.ts'
 import type { KnowledgeBaseId } from '../shared/types.ts'
 import { loadRecordApi, type RecordApi } from './session-records.ts'
@@ -25,7 +26,7 @@ declare module '@deepseek-ai/dsh-session' {
 
 export const editorContextSchema = z.object({
   path: z.string(),
-  fileKind: z.enum(['markdown', 'pdf', 'word', 'excel', 'csv', 'ppt']),
+  fileKind: knowledgeFileKindSchema,
   selection: z.object({
     startLine: z.number().int().positive(),
     endLine: z.number().int().positive(),

@@ -247,6 +247,17 @@ export function KbAiSidebar({
     }
   }
 
+  let activeContextLabel: string | null = null
+  if (activeDocPath !== null && activeFileKind !== null) {
+    if (activeFileKind === 'markdown') {
+      activeContextLabel = t('kbAiContextDoc', { path: activeDocPath })
+    } else if (activeFileKind === 'text') {
+      activeContextLabel = t('kbAiContextText', { path: activeDocPath })
+    } else {
+      activeContextLabel = t('kbAiContextSource', { path: activeDocPath })
+    }
+  }
+
   return (
     <div className={css.root} data-oh-my-knowledge-ai="">
       <header className={css.header}>
@@ -272,13 +283,11 @@ export function KbAiSidebar({
         </div>
       </header>
 
-      {(activeDocPath !== null || selection !== null) && (
+      {(activeContextLabel !== null || selection !== null) && (
         <div className={css.contextBar}>
-          {activeDocPath !== null && activeFileKind !== null && (
-            <span className={css.contextPill} title={activeDocPath}>
-              {activeFileKind === 'markdown'
-                ? t('kbAiContextDoc', { path: activeDocPath })
-                : t('kbAiContextSource', { path: activeDocPath })}
+          {activeContextLabel !== null && (
+            <span className={css.contextPill} title={activeDocPath ?? undefined}>
+              {activeContextLabel}
             </span>
           )}
           {selection !== null && (

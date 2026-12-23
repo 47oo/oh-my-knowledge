@@ -24,6 +24,7 @@ import {
 import { SearchPanel } from './SearchPanel.tsx'
 import { SidebarTree } from './SidebarTree.tsx'
 import { SourcePreviewPane } from './SourcePreviewPane.tsx'
+import { TextEditorPane } from './TextEditorPane.tsx'
 import { pruneExpandedFoldersOnDelete, rewriteExpandedFoldersOnMove } from './tree-actions.ts'
 import css from './KnowledgePage.module.css'
 
@@ -187,7 +188,7 @@ export function KnowledgePage({
   const emitTargetRefresh = useCallback((target: KnowledgeNavTarget, mode: 'external' | 'manual'): number => {
     refreshSeqRef.current += 1
     const seq = refreshSeqRef.current
-    if (target.fileKind === 'markdown') {
+    if (target.fileKind === 'markdown' || target.fileKind === 'text') {
       setDocRefreshRequest({ seq, kbId: target.kbId, path: target.path, mode })
     } else {
       setSourceRefreshRequest({ seq, kbId: target.kbId, path: target.path })
@@ -606,7 +607,7 @@ export function KnowledgePage({
     const target = latestNavRef.current.activeTarget
     if (
       target === null
-      || target.fileKind !== 'markdown'
+      || (target.fileKind !== 'markdown' && target.fileKind !== 'text')
       || target.kbId !== kbId
       || (target.path !== path && !target.path.startsWith(`${path}/`))
     ) {
@@ -636,6 +637,116 @@ export function KnowledgePage({
   const aiKb = targetKb ?? activeKb
   const canGoBack = navState.historyIndex > 0
   const canGoForward = navState.historyIndex >= 0 && navState.historyIndex < navState.history.length - 1
+
+  const renderCenterPane = () => {
+    if (activeTarget === null || targetKb === null) {
+      return (
+        <div className={css.emptyCenter}>
+          <p>{t('selectDocPrompt')}</p>
+        </div>
+      )
+    }
+    const isRefreshingTarget = refreshingDoc || refreshingAll || refreshingKbIds.has(activeTarget.kbId)
+    if (activeTarget.fileKind === 'markdown') {
+      return (
+        <EditorPane
+          key={`${activeTarget.kbId}:${activeTarget.path}`}
+          api={api}
+          kbId={activeTarget.kbId}
+          kbName={targetKb.name}
+          docPath={activeTarget.path}
+          targetLine={activeTarget.line}
+          colorScheme={colorScheme}
+          mode={navState.editorMode}
+          showOutline={navState.showOutline}
+          showAiPanel={navState.showAiPanel}
+          canGoBack={canGoBack}
+          canGoForward={canGoForward}
+          refreshRequest={docRefreshRequest}
+          refreshing={isRefreshingTarget}
+          syncedNotice={docNotice.visible}
+          t={t}
+          onModeChange={mode => navActions.setEditorMode(mode)}
+          onToggleOutline={() => navActions.toggleOutline()}
+          onToggleAiPanel={() => navActions.toggleAiPanel()}
+          onGoBack={() => navActions.goBack()}
+          onGoForward={() => navActions.goForward()}
+          onRefreshDoc={() => void handleRefreshActiveDoc()}
+          onRefreshSettled={settlePendingDocRefresh}
+          onFileDeleted={handleTargetFileDeleted}
+          onRegisterFlushSave={handleRegisterEditorFlush}
+          onSelectionChange={sel => navActions.setSelection(sel)}
+          onOpenInternalLink={target => navActions.openTarget({
+            kbId: activeTarget.kbId,
+            path: target.path,
+            fileKind: target.fileKind,
+            line: target.line,
+          })}
+          onError={setErrorMessage}
+        />
+      )
+    }
+    if (activeTarget.fileKind === 'text') {
+      return (
+        <TextEditorPane
+          key={`${activeTarget.kbId}:${activeTarget.path}`}
+          api={api}
+          kbId={activeTarget.kbId}
+          kbName={targetKb.name}
+          docPath={activeTarget.path}
+          targetLine={activeTarget.line}
+          showAiPanel={navState.showAiPanel}
+          canGoBack={canGoBack}
+          canGoForward={canGoForward}
+          refreshRequest={docRefreshRequest}
+          refreshing={isRefreshingTarget}
+          syncedNotice={docNotice.visible}
+          canSaveAs={desktopState.canSaveAs}
+          onSaveSourceFile={desktop?.saveSourceFile}
+          t={t}
+          onToggleAiPanel={() => navActions.toggleAiPanel()}
+          onGoBack={() => navActions.goBack()}
+          onGoForward={() => navActions.goForward()}
+          onRefreshDoc={() => void handleRefreshActiveDoc()}
+          onRefreshSettled={settlePendingDocRefresh}
+          onFileDeleted={handleTargetFileDeleted}
+          onRegisterFlushSave={handleRegisterEditorFlush}
+          onSelectionChange={sel => navActions.setSelection(sel)}
+          onError={setErrorMessage}
+        />
+      )
+    }
+    return (
+      <SourcePreviewPane
+        key={`${activeTarget.kbId}:${activeTarget.path}`}
+        api={api}
+        kbId={activeTarget.kbId}
+        kbName={targetKb.name}
+        path={activeTarget.path}
+        fileKind={activeTarget.fileKind}
+        targetPage={activeTarget.page}
+        targetSheet={activeTarget.sheet}
+        targetRow={activeTarget.row}
+        showAiPanel={navState.showAiPanel}
+        canGoBack={canGoBack}
+        canGoForward={canGoForward}
+        refreshRequest={sourceRefreshRequest}
+        refreshing={isRefreshingTarget}
+        syncedNotice={docNotice.visible}
+        canSaveAs={desktopState.canSaveAs}
+        onSaveSourceFile={desktop?.saveSourceFile}
+        t={t}
+        onGoBack={() => navActions.goBack()}
+        onGoForward={() => navActions.goForward()}
+        onRefreshDoc={() => void handleRefreshActiveDoc()}
+        onRefreshSettled={settlePendingDocRefresh}
+        onFileDeleted={handleTargetFileDeleted}
+        onToggleAiPanel={() => navActions.toggleAiPanel()}
+        onCreateNoteWithAi={prompt => navActions.requestAiPrompt(prompt)}
+        onError={setErrorMessage}
+      />
+    )
+  }
 
   return (
     <div className={css.page} data-oh-my-knowledge-page="">
@@ -688,76 +799,7 @@ export function KnowledgePage({
           <PluginUpdateSidebarBar api={api} t={t} />
         </div>
         <main className={css.centerColumn}>
-          {activeTarget === null || targetKb === null ? (
-            <div className={css.emptyCenter}>
-              <p>{t('selectDocPrompt')}</p>
-            </div>
-          ) : activeTarget.fileKind === 'markdown' ? (
-            <EditorPane
-              key={`${activeTarget.kbId}:${activeTarget.path}`}
-              api={api}
-              kbId={activeTarget.kbId}
-              kbName={targetKb.name}
-              docPath={activeTarget.path}
-              targetLine={activeTarget.line}
-              colorScheme={colorScheme}
-              mode={navState.editorMode}
-              showOutline={navState.showOutline}
-              showAiPanel={navState.showAiPanel}
-              canGoBack={canGoBack}
-              canGoForward={canGoForward}
-              refreshRequest={docRefreshRequest}
-              refreshing={refreshingDoc || refreshingAll || refreshingKbIds.has(activeTarget.kbId)}
-              syncedNotice={docNotice.visible}
-              t={t}
-              onModeChange={mode => navActions.setEditorMode(mode)}
-              onToggleOutline={() => navActions.toggleOutline()}
-              onToggleAiPanel={() => navActions.toggleAiPanel()}
-              onGoBack={() => navActions.goBack()}
-              onGoForward={() => navActions.goForward()}
-              onRefreshDoc={() => void handleRefreshActiveDoc()}
-              onRefreshSettled={settlePendingDocRefresh}
-              onFileDeleted={handleTargetFileDeleted}
-              onRegisterFlushSave={handleRegisterEditorFlush}
-              onSelectionChange={sel => navActions.setSelection(sel)}
-              onOpenInternalLink={target => navActions.openTarget({
-                kbId: activeTarget.kbId,
-                path: target.path,
-                fileKind: target.fileKind,
-                line: target.line,
-              })}
-              onError={setErrorMessage}
-            />
-          ) : (
-            <SourcePreviewPane
-              key={`${activeTarget.kbId}:${activeTarget.path}`}
-              api={api}
-              kbId={activeTarget.kbId}
-              kbName={targetKb.name}
-              path={activeTarget.path}
-              fileKind={activeTarget.fileKind}
-              targetPage={activeTarget.page}
-              targetSheet={activeTarget.sheet}
-              targetRow={activeTarget.row}
-              showAiPanel={navState.showAiPanel}
-              canGoBack={canGoBack}
-              canGoForward={canGoForward}
-              refreshRequest={sourceRefreshRequest}
-              refreshing={refreshingDoc || refreshingAll || refreshingKbIds.has(activeTarget.kbId)}
-              syncedNotice={docNotice.visible}
-              canSaveAs={desktopState.canSaveAs}
-              onSaveSourceFile={desktop?.saveSourceFile}
-              t={t}
-              onGoBack={() => navActions.goBack()}
-              onGoForward={() => navActions.goForward()}
-              onRefreshDoc={() => void handleRefreshActiveDoc()}
-              onRefreshSettled={settlePendingDocRefresh}
-              onFileDeleted={handleTargetFileDeleted}
-              onToggleAiPanel={() => navActions.toggleAiPanel()}
-              onCreateNoteWithAi={prompt => navActions.requestAiPrompt(prompt)}
-              onError={setErrorMessage}
-            />
-          )}
+          {renderCenterPane()}
         </main>
         {navState.showAiPanel && aiKb !== null && (
           <aside className={css.rightColumn}>

@@ -12,6 +12,7 @@ import {
 } from 'react'
 import { Button, FileTypeIcon, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { lowerExtension } from '../../shared/path.ts'
 import { formatKnowledgeBaseTags, normalizeManagedFolderName, parseKnowledgeBaseTags } from '../../shared/tags.ts'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseSummary, KnowledgeFileKind, TreeNode } from '../../shared/types.ts'
 import type { KnowledgeClientApi } from '../api.ts'
@@ -933,6 +934,11 @@ export function SidebarTree({
         && draggingEntry.kbId === kbId
         && draggingEntry.path === node.path
       const fileTarget: TreeContextTarget = { kind: 'file', kbId, kbName: kb.name, path: node.path }
+      let fileKindBadge: string = node.fileKind
+      if (node.fileKind === 'file' || node.fileKind === 'image') {
+        const extLabel = lowerExtension(node.name).slice(1)
+        if (extLabel !== '') fileKindBadge = extLabel
+      }
       return (
         <div
           key={node.path}
@@ -962,7 +968,7 @@ export function SidebarTree({
         >
           <FileTypeIcon path={node.name} size={16} />
           <span className={css.rowLabel} title={node.path}>{node.name}</span>
-          {node.readOnly && <span className={css.kindTag}>{node.fileKind}</span>}
+          {node.readOnly && <span className={css.kindTag}>{fileKindBadge}</span>}
           <span className={css.rowActions} onClick={e => e.stopPropagation()}>
             <button
               type="button"

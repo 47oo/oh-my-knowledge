@@ -81,6 +81,7 @@ export class KnowledgeBaseRegistry {
   constructor(
     private readonly config: ResolvedKnowledgeConfig,
     private readonly store: RegistryStoreAdapter,
+    private readonly getVisibleExtensions?: () => readonly string[] | Promise<readonly string[]>,
   ) {}
 
   private async ensureLoaded(): Promise<void> {
@@ -127,6 +128,9 @@ export class KnowledgeBaseRegistry {
    */
   async list(): Promise<KnowledgeBaseSummary[]> {
     await this.ensureLoaded()
+    const visibleExtensions = this.getVisibleExtensions !== undefined
+      ? await this.getVisibleExtensions()
+      : undefined
     const items = [...this.records.values()].sort((a, b) => b.updatedAt - a.updatedAt)
     const summaries: KnowledgeBaseSummary[] = []
     for (const record of items) {
@@ -136,10 +140,11 @@ export class KnowledgeBaseRegistry {
           summaries.push({ ...record, available: false, markdownCount: 0, sourceCount: 0 })
           continue
         }
-        const tree = await listKnowledgeTree(record)
+        const tree = await listKnowledgeTree(record, visibleExtensions)
         const counts = countTreeFiles(tree)
         summaries.push({ ...record, available: true, ...counts })
-      } catch {
+      } catch (_unavailableDir) {
+        // Missing or unreadable directory is surfaced as `available: false` in the KB list.
         summaries.push({ ...record, available: false, markdownCount: 0, sourceCount: 0 })
       }
     }

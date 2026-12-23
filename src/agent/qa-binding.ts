@@ -26,6 +26,10 @@ export interface QaBindingDeps {
   readonly getAiPolicy?: () => KnowledgeAiPolicy
   /** Async policy loader awaited by read-only tools (`kb_list`, `kb_read`) to eliminate cold-start races. */
   readonly loadAiPolicy?: () => Promise<KnowledgeAiPolicy>
+  /** Synchronous snapshot reader for configured visible directory extensions. */
+  readonly getVisibleExtensions?: () => readonly string[]
+  /** Async loader for configured visible directory extensions awaited by `kb_list` and `kb_read`. */
+  readonly loadVisibleExtensions?: () => Promise<readonly string[]>
 }
 
 const KB_MENTION_PROMPT_GUIDANCE =
@@ -49,6 +53,7 @@ export function installMainChatQaBinding(ctx: Context, deps: QaBindingDeps): voi
   const readOnlyTools = createReadOnlyKbTools({
     ...deps,
     getAiPolicy: deps.loadAiPolicy ?? deps.getAiPolicy,
+    getVisibleExtensions: deps.loadVisibleExtensions ?? deps.getVisibleExtensions,
     saveImage,
   })
   const readOnlyToolNames = readOnlyTools.map(tool => tool.name)

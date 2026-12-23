@@ -1,5 +1,6 @@
 import { statSync, watch, type FSWatcher } from 'node:fs'
-import { classifyFileKind, isInsideAssetsDir, isMarkdownPath } from '../shared/path.ts'
+import { DEFAULT_VISIBLE_EXTENSIONS, matchesExtensionAllowlist } from '../shared/extension-policy.ts'
+import { classifyAnyFileKind, isExcludedKbPath, isInsideAssetsDir } from '../shared/path.ts'
 import type { DocPath, KnowledgeBaseId, KnowledgeBaseRecord } from '../shared/types.ts'
 import type { KnowledgeEventBus } from './events-stream.ts'
 
@@ -37,6 +38,7 @@ export class KnowledgeWatcher {
     private readonly events: KnowledgeEventBus,
     private readonly debounceMs: number,
     private readonly onExternalFileChange?: (kbId: KnowledgeBaseId, path?: DocPath) => void,
+    private readonly getVisibleExtensions?: () => readonly string[],
   ) {}
 
   /**
@@ -115,7 +117,7 @@ export class KnowledgeWatcher {
           const rel = typeof filename === 'string'
             ? filename.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
             : ''
-          if (rel === '' || rel.startsWith('.') || rel.includes('/.') || rel.includes('node_modules')) return
+          if (rel === '' || isExcludedKbPath(rel)) return
           if (isInsideAssetsDir(rel, record.assetsDir)) return
 
           const suppressKey = suppressionKey(record.id, rel)
@@ -134,14 +136,15 @@ export class KnowledgeWatcher {
           const timer = setTimeout(() => {
             this.timers.delete(timerKey)
             if (this.disposed) return
-            const kind = classifyFileKind(rel)
-            if (kind === undefined) {
+            const visibleExtensions = this.getVisibleExtensions?.() ?? DEFAULT_VISIBLE_EXTENSIONS
+            if (!matchesExtensionAllowlist(rel, visibleExtensions)) {
               this.events.emit({ type: 'tree/changed', kbId: record.id })
               this.onExternalFileChange?.(record.id)
               return
             }
+            const kind = classifyAnyFileKind(rel)
             const docPath = rel as DocPath
-            if (isMarkdownPath(rel)) {
+            if (kind === 'markdown' || kind === 'text') {
               this.events.emit({ type: 'doc/changed', kbId: record.id, path: docPath, origin: 'external' })
             }
             this.events.emit({ type: 'tree/changed', kbId: record.id, path: docPath })

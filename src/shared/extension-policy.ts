@@ -1,4 +1,37 @@
-import { lowerExtension } from './path.ts'
+import { BINARY_TEXT_EDIT_BLOCKLIST, lowerExtension } from './path.ts'
+
+export { BINARY_TEXT_EDIT_BLOCKLIST }
+
+/** Default file extensions displayed in knowledge base directories and `kb_list`. */
+export const DEFAULT_VISIBLE_EXTENSIONS: readonly string[] = [
+  '.md',
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.csv',
+  '.tsv',
+  '.ppt',
+  '.pptx',
+]
+
+/** Common quick-select extension chips offered in the plugin settings UI for directory visibility. */
+export const COMMON_VISIBLE_EXTENSION_PRESETS: readonly string[] = [
+  '.md',
+  '.pdf',
+  '.docx',
+  '.xlsx',
+  '.pptx',
+  '.csv',
+  '.txt',
+  '.json',
+  '.yaml',
+  '.ts',
+  '.py',
+  '.png',
+  '*',
+]
 
 /** Default extensions allowed for AI file-organization tools (`kb_move`, `kb_delete`). */
 export const DEFAULT_AI_ORGANIZE_EXTENSIONS: readonly string[] = ['.md']
@@ -33,57 +66,6 @@ export const COMMON_EDIT_EXTENSION_PRESETS: readonly string[] = [
   '.xml',
   '.html',
 ]
-
-/** Known binary formats blocked from UTF-8 text-editing tools even when `*` is configured. */
-export const BINARY_TEXT_EDIT_BLOCKLIST: ReadonlySet<string> = new Set([
-  '.pdf',
-  '.doc',
-  '.docx',
-  '.xls',
-  '.xlsx',
-  '.ppt',
-  '.pptx',
-  '.png',
-  '.jpg',
-  '.jpeg',
-  '.gif',
-  '.webp',
-  '.avif',
-  '.ico',
-  '.bmp',
-  '.tif',
-  '.tiff',
-  '.zip',
-  '.tar',
-  '.gz',
-  '.tgz',
-  '.7z',
-  '.rar',
-  '.mp3',
-  '.mp4',
-  '.wav',
-  '.flac',
-  '.ogg',
-  '.mov',
-  '.avi',
-  '.mkv',
-  '.webm',
-  '.exe',
-  '.dll',
-  '.so',
-  '.dylib',
-  '.wasm',
-  '.bin',
-  '.class',
-  '.pyc',
-  '.sqlite',
-  '.db',
-  '.woff',
-  '.woff2',
-  '.ttf',
-  '.otf',
-  '.eot',
-])
 
 /** Live AI file-extension permission policy applied across all knowledge bases. */
 export interface KnowledgeAiPolicy {

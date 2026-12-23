@@ -187,10 +187,22 @@ export const sourceTablePageRequestSchema = z.object({
   pageSize: z.number().int().positive().max(1000).optional(),
 })
 
+export const knowledgeFileKindSchema = z.enum([
+  'markdown',
+  'pdf',
+  'word',
+  'excel',
+  'csv',
+  'ppt',
+  'text',
+  'image',
+  'file',
+])
+
 export const searchQueryRequestSchema = z.object({
   query: z.string().max(400),
   kbIds: z.array(z.string().min(1)).optional(),
-  fileKinds: z.array(z.enum(['markdown', 'pdf', 'word', 'excel', 'csv', 'ppt'])).optional(),
+  fileKinds: z.array(knowledgeFileKindSchema).optional(),
   limit: z.number().int().positive().max(100).optional(),
 })
 
@@ -217,7 +229,7 @@ export const kbSessionContextRequestSchema = z.object({
   sessionId: z.string().min(1),
   context: z.object({
     path: z.string().min(1),
-    fileKind: z.enum(['markdown', 'pdf', 'word', 'excel', 'csv', 'ppt']),
+    fileKind: knowledgeFileKindSchema,
     selection: z.object({
       startLine: z.number().int().positive(),
       endLine: z.number().int().positive(),
@@ -322,6 +334,7 @@ export const versionsRestoreResponseSchema = z.object({
 export type FileVersionRestoreResult = z.infer<typeof versionsRestoreResponseSchema>
 
 export const settingsUpdateRequestSchema = z.object({
+  visibleExtensions: z.union([z.string().max(1000), z.array(z.string().max(64)).max(200)]).optional(),
   aiOrganizeExtensions: z.union([z.string().max(1000), z.array(z.string().max(64)).max(200)]).optional(),
   aiEditExtensions: z.union([z.string().max(1000), z.array(z.string().max(64)).max(200)]).optional(),
   versionsDir: z.string().max(1000).optional(),
@@ -329,11 +342,13 @@ export const settingsUpdateRequestSchema = z.object({
 })
 
 export const settingsResponseSchema = z.object({
+  visibleExtensions: z.array(z.string()),
   aiOrganizeExtensions: z.array(z.string()),
   aiEditExtensions: z.array(z.string()),
   versionsDir: z.string(),
   maxFileVersions: z.number().int().positive(),
   defaults: z.object({
+    visibleExtensions: z.array(z.string()),
     aiOrganizeExtensions: z.array(z.string()),
     aiEditExtensions: z.array(z.string()),
     versionsDir: z.string(),

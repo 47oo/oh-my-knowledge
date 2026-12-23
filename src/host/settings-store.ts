@@ -1,11 +1,17 @@
 import { access, constants, mkdir, readFile, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
-import { parseExtensionList, type KnowledgeAiPolicy } from '../shared/extension-policy.ts'
+import {
+  DEFAULT_VISIBLE_EXTENSIONS,
+  parseExtensionList,
+  type KnowledgeAiPolicy,
+} from '../shared/extension-policy.ts'
 import { KbError } from './errors.ts'
 import { atomicWriteFile } from './fs-store.ts'
 
 /** Runtime-editable plugin preferences persisted in `<storageDir>/settings.json`. */
 export interface KnowledgeRuntimeSettings extends KnowledgeAiPolicy {
+  /** Normalized lowercase extensions (or `*`) displayed in knowledge base directories and `kb_list`. */
+  readonly visibleExtensions: readonly string[]
   /** Directory storing durable per-file version snapshots. */
   readonly versionsDir: string
   /** Maximum number of historical version snapshots retained per file. */
@@ -14,6 +20,7 @@ export interface KnowledgeRuntimeSettings extends KnowledgeAiPolicy {
 
 interface SettingsFile {
   readonly version: 1
+  readonly visibleExtensions?: readonly string[]
   readonly aiOrganizeExtensions?: readonly string[]
   readonly aiEditExtensions?: readonly string[]
   readonly versionsDir?: string
@@ -79,6 +86,7 @@ export class KnowledgeSettingsStore {
   constructor(
     storageDir: string,
     defaults: KnowledgeAiPolicy & {
+      readonly visibleExtensions?: readonly string[]
       readonly versionsDir?: string
       readonly maxFileVersions?: number
       /** Base directory used to resolve relative `versionsDir` values (defaults to `storageDir`). */
@@ -87,15 +95,20 @@ export class KnowledgeSettingsStore {
   ) {
     this.filePath = join(storageDir, 'settings.json')
     this.baseResolveDir = defaults.baseDir ?? storageDir
+    const resolvedVisibleExtensions = defaults.visibleExtensions !== undefined
+      ? [...defaults.visibleExtensions]
+      : [...DEFAULT_VISIBLE_EXTENSIONS]
     const resolvedVersionsDir = defaults.versionsDir ?? join(storageDir, 'versions')
     const resolvedMaxFileVersions = defaults.maxFileVersions ?? DEFAULT_MAX_FILE_VERSIONS
     this.defaults = {
+      visibleExtensions: resolvedVisibleExtensions,
       aiOrganizeExtensions: [...defaults.aiOrganizeExtensions],
       aiEditExtensions: [...defaults.aiEditExtensions],
       versionsDir: resolvedVersionsDir,
       maxFileVersions: resolvedMaxFileVersions,
     }
     this.current = {
+      visibleExtensions: [...resolvedVisibleExtensions],
       aiOrganizeExtensions: [...defaults.aiOrganizeExtensions],
       aiEditExtensions: [...defaults.aiEditExtensions],
       versionsDir: resolvedVersionsDir,
@@ -147,6 +160,9 @@ export class KnowledgeSettingsStore {
 
     try {
       const parsed = JSON.parse(raw) as Partial<SettingsFile>
+      const visibleExtensions = Array.isArray(parsed.visibleExtensions)
+        ? parseExtensionList(parsed.visibleExtensions.filter((x): x is string => typeof x === 'string'))
+        : [...this.defaults.visibleExtensions]
       const aiOrganizeExtensions = Array.isArray(parsed.aiOrganizeExtensions)
         ? parseExtensionList(parsed.aiOrganizeExtensions.filter((x): x is string => typeof x === 'string'))
         : [...this.defaults.aiOrganizeExtensions]
@@ -162,10 +178,11 @@ export class KnowledgeSettingsStore {
       const maxFileVersions = typeof parsed.maxFileVersions === 'number'
         ? parseMaxFileVersions(parsed.maxFileVersions)
         : this.defaults.maxFileVersions
-      this.current = { aiOrganizeExtensions, aiEditExtensions, versionsDir, maxFileVersions }
+      this.current = { visibleExtensions, aiOrganizeExtensions, aiEditExtensions, versionsDir, maxFileVersions }
     } catch (_corruptSettings) {
       // Keep safe defaults if a hand-edited settings file contains invalid JSON or disallowed values.
       this.current = {
+        visibleExtensions: [...this.defaults.visibleExtensions],
         aiOrganizeExtensions: [...this.defaults.aiOrganizeExtensions],
         aiEditExtensions: [...this.defaults.aiEditExtensions],
         versionsDir: this.defaults.versionsDir,
@@ -177,11 +194,12 @@ export class KnowledgeSettingsStore {
   }
 
   /**
-   * Validate, apply, and persist updated plugin settings (AI extension policies and version history options).
+   * Validate, apply, and persist updated plugin settings (visible directory types, AI extension policies, and version history options).
    * @param patch - partial settings patch; empty `versionsDir` resets to the configured default path.
    * @returns newly effective settings snapshot.
    */
   update(patch: {
+    readonly visibleExtensions?: string | readonly string[]
     readonly aiOrganizeExtensions?: string | readonly string[]
     readonly aiEditExtensions?: string | readonly string[]
     readonly versionsDir?: string
@@ -189,11 +207,15 @@ export class KnowledgeSettingsStore {
   }): Promise<KnowledgeRuntimeSettings> {
     return this.enqueue(async () => {
       await this.loadFromDiskIfNeeded()
+      let visibleExtensions = this.current.visibleExtensions
       let aiOrganizeExtensions = this.current.aiOrganizeExtensions
       let aiEditExtensions = this.current.aiEditExtensions
       let versionsDir = this.current.versionsDir
       let maxFileVersions = this.current.maxFileVersions
       try {
+        if (patch.visibleExtensions !== undefined) {
+          visibleExtensions = parseExtensionList(patch.visibleExtensions)
+        }
         if (patch.aiOrganizeExtensions !== undefined) {
           aiOrganizeExtensions = parseExtensionList(patch.aiOrganizeExtensions)
         }
@@ -216,6 +238,7 @@ export class KnowledgeSettingsStore {
       }
 
       const next: KnowledgeRuntimeSettings = {
+        visibleExtensions,
         aiOrganizeExtensions,
         aiEditExtensions,
         versionsDir,
@@ -231,6 +254,7 @@ export class KnowledgeSettingsStore {
   reset(): Promise<KnowledgeRuntimeSettings> {
     return this.enqueue(async () => {
       const next: KnowledgeRuntimeSettings = {
+        visibleExtensions: [...this.defaults.visibleExtensions],
         aiOrganizeExtensions: [...this.defaults.aiOrganizeExtensions],
         aiEditExtensions: [...this.defaults.aiEditExtensions],
         versionsDir: this.defaults.versionsDir,
@@ -246,6 +270,7 @@ export class KnowledgeSettingsStore {
   private async persist(settings: KnowledgeRuntimeSettings): Promise<void> {
     const payload: SettingsFile = {
       version: 1,
+      visibleExtensions: [...settings.visibleExtensions],
       aiOrganizeExtensions: [...settings.aiOrganizeExtensions],
       aiEditExtensions: [...settings.aiEditExtensions],
       versionsDir: settings.versionsDir,

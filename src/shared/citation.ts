@@ -1,4 +1,4 @@
-import { classifyFileKind, normalizeRelativePath } from './path.ts'
+import { classifyAnyFileKind, normalizeRelativePath } from './path.ts'
 import type { DocPath, KnowledgeBaseId, KnowledgeFileKind } from './types.ts'
 
 /** Parsed `kb://<kbId>/<encodedPath>#...` citation target. */
@@ -39,14 +39,15 @@ export function parseKbCitationUrl(href: string): ParsedKbCitation | undefined {
   const rawRel = safeDecode(pathPart.slice(slashIdx + 1))
   if (rawKbId === undefined || rawRel === undefined || rawKbId === '' || rawRel === '') return undefined
 
+  if (rawRel.endsWith('/')) return undefined
+
   let path: DocPath
   try {
     path = normalizeRelativePath(rawRel)
   } catch {
     return undefined
   }
-  const fileKind = classifyFileKind(path)
-  if (fileKind === undefined) return undefined
+  const fileKind = classifyAnyFileKind(path)
 
   let line: number | undefined
   let page: number | undefined

@@ -60,6 +60,57 @@ const SOURCE_MIME_MAP: ReadonlyMap<string, string> = new Map([
   ['.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
 ])
 
+/** Known binary formats blocked from UTF-8 text editing even when `*` is configured. */
+export const BINARY_TEXT_EDIT_BLOCKLIST: ReadonlySet<string> = new Set([
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.avif',
+  '.ico',
+  '.bmp',
+  '.tif',
+  '.tiff',
+  '.zip',
+  '.tar',
+  '.gz',
+  '.tgz',
+  '.7z',
+  '.rar',
+  '.mp3',
+  '.mp4',
+  '.wav',
+  '.flac',
+  '.ogg',
+  '.mov',
+  '.avi',
+  '.mkv',
+  '.webm',
+  '.exe',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.wasm',
+  '.bin',
+  '.class',
+  '.pyc',
+  '.sqlite',
+  '.db',
+  '.woff',
+  '.woff2',
+  '.ttf',
+  '.otf',
+  '.eot',
+])
+
 /**
  * Extract lowercased file extension (including leading dot), or empty string when absent.
  * @param filename - file name or path.
@@ -73,14 +124,45 @@ export function lowerExtension(filename: string): string {
 }
 
 /**
- * Classify a file path into a supported knowledge base file kind, or `undefined` if unsupported.
+ * Classify a file path into a built-in knowledge base file kind (Markdown or rich reference document),
+ * or `undefined` for custom/other file extensions.
  * @param filename - file name or relative path.
- * @returns classified file kind or undefined.
+ * @returns built-in file kind or undefined.
  */
-export function classifyFileKind(filename: string): KnowledgeFileKind | undefined {
+export function classifyFileKind(filename: string): 'markdown' | SourceFileKind | undefined {
   const ext = lowerExtension(filename)
   if (MARKDOWN_EXTENSIONS.has(ext)) return 'markdown'
   return SOURCE_EXTENSION_MAP.get(ext)
+}
+
+/**
+ * Classify any file path into a concrete knowledge base file kind.
+ * Built-in Markdown and rich reference formats map to their specialized kinds; supported images map to `'image'`;
+ * known binary formats map to `'file'`; all other files (such as `.txt`, `.json`, `.yaml`, `.ts`, `.py`) map to `'text'`.
+ * @param filename - file name or relative path.
+ * @returns classified knowledge file kind.
+ */
+export function classifyAnyFileKind(filename: string): KnowledgeFileKind {
+  const builtin = classifyFileKind(filename)
+  if (builtin !== undefined) return builtin
+  const ext = lowerExtension(filename)
+  if (IMAGE_MIME_MAP.has(ext)) return 'image'
+  if (ext !== '' && BINARY_TEXT_EDIT_BLOCKLIST.has(ext)) return 'file'
+  return 'text'
+}
+
+/**
+ * Probe the leading bytes of a buffer for raw NUL bytes that indicate a binary payload rather than UTF-8 text.
+ * @param bytes - raw file bytes.
+ * @param probeLimit - maximum leading bytes to scan (defaults to 8192).
+ * @returns `true` when a NUL byte is present in the inspected prefix.
+ */
+export function hasBinaryNulByte(bytes: Uint8Array, probeLimit = 8192): boolean {
+  const limit = Math.min(bytes.byteLength, probeLimit)
+  for (let i = 0; i < limit; i += 1) {
+    if (bytes[i] === 0) return true
+  }
+  return false
 }
 
 /**
@@ -184,6 +266,24 @@ export function relativeAssetReference(docPath: string, assetRelPath: string): s
   const assetNorm = normalizeRelativePath(assetRelPath)
   const rel = posixRelative(docDir, assetNorm)
   return rel.startsWith('.') ? rel : `./${rel}`
+}
+
+const EXCLUDED_KB_SEGMENTS = new Set(['node_modules', '.git', '.obsidian', '.svn', '.hg'])
+
+/**
+ * Check whether any segment of a relative path belongs to a permanently excluded hidden entry
+ * (dot-prefixed) or ignored directory (`node_modules`, `.git`, `.obsidian`, `.svn`, `.hg`).
+ * @param relPath - relative path inside a knowledge base.
+ * @returns `true` when the path must never be listed, read, edited, indexed, or served.
+ */
+export function isExcludedKbPath(relPath: string): boolean {
+  const clean = relPath.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
+  if (clean === '') return false
+  for (const segment of clean.split('/')) {
+    if (segment === '') continue
+    if (segment.startsWith('.') || EXCLUDED_KB_SEGMENTS.has(segment)) return true
+  }
+  return false
 }
 
 /**
