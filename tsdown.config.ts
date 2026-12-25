@@ -33,7 +33,6 @@ function isPlatformExternal(specifier: string): boolean {
 
 const HOST_RUNTIME_DEPS = new Set([
   'zod',
-  'exceljs',
   'fflate',
   'iconv-lite',
   'js-yaml',

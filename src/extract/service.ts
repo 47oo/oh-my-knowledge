@@ -210,11 +210,21 @@ export class SourceExtractorService {
     const rawBuffer = await readFile(target.absPath)
     const bytes = new Uint8Array(rawBuffer.buffer, rawBuffer.byteOffset, rawBuffer.byteLength)
 
-    if (ext === '.csv' || ext === '.tsv') {
-      return readCsvTablePage(bytes, { isTsv: ext === '.tsv', rowOffset: options.rowOffset, pageSize: options.pageSize })
-    }
-    if (ext === '.xlsx') {
-      return readXlsxTablePage(bytes, options)
+    try {
+      if (ext === '.csv' || ext === '.tsv') {
+        return readCsvTablePage(bytes, { isTsv: ext === '.tsv', rowOffset: options.rowOffset, pageSize: options.pageSize })
+      }
+      if (ext === '.xlsx') {
+        return await readXlsxTablePage(bytes, options)
+      }
+    } catch (error: unknown) {
+      if (error instanceof KbError) throw error
+      throw new KbError(
+        'source/extract-failed',
+        `Failed to read table "${target.relPath}": ${error instanceof Error ? error.message : String(error)}`,
+        { path: target.relPath },
+        { cause: error },
+      )
     }
     throw new KbError('source/preview-unavailable', `Tabular preview is only available for .xlsx, .csv, and .tsv files`)
   }

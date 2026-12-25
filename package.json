@@ -69,7 +69,6 @@
     "clean": "rm -rf lib coverage"
   },
   "dependencies": {
-    "exceljs": "4.4.0",
     "fflate": "^0.8.3",
     "iconv-lite": "^0.6.3",
     "js-yaml": "^4.3.2",

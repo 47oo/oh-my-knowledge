@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import vm from 'node:vm'
+import yaml from 'js-yaml'
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import { KB_LOCALE_NS, KB_PANEL_ID, KB_RPC_METHODS } from '../../src/shared/protocol.ts'
@@ -91,6 +92,59 @@ describe('oh-my-knowledge package & client bundle (M0)', () => {
       }).trim().split(/\r?\n/).filter(Boolean)
       expect(tracked).toEqual(['lib/client.js', 'lib/index.js'])
     }
+  })
+
+  it('keeps runtime dependencies free of deprecated subdependencies in pnpm-lock.yaml', () => {
+    const manifest = JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>
+    }
+    const lock = yaml.load(readFileSync(resolve(ROOT, 'pnpm-lock.yaml'), 'utf8')) as {
+      importers?: Record<string, { dependencies?: Record<string, { version: string }> }>
+      packages?: Record<string, { deprecated?: string }>
+      snapshots?: Record<string, { dependencies?: Record<string, string>; optionalDependencies?: Record<string, string> }>
+    }
+
+    const prodDeps = manifest.dependencies ?? {}
+    expect(prodDeps).not.toHaveProperty('exceljs')
+
+    const lockDeps = lock.importers?.['.']?.dependencies ?? {}
+    const snapshots = lock.snapshots ?? {}
+    const packages = lock.packages ?? {}
+
+    const visited = new Set<string>()
+    const queue: string[] = []
+    for (const depName of Object.keys(prodDeps)) {
+      const entry = lockDeps[depName]
+      expect(entry, `missing ${depName} in pnpm-lock.yaml`).toBeDefined()
+      const key = `${depName}@${entry!.version}`
+      visited.add(key)
+      queue.push(key)
+    }
+
+    const deprecatedFound: string[] = []
+    while (queue.length > 0) {
+      const current = queue.shift()!
+      const parenIdx = current.indexOf('(')
+      const pkgKey = parenIdx === -1 ? current : current.slice(0, parenIdx)
+      const deprecated = packages[pkgKey]?.deprecated
+      if (deprecated !== undefined) {
+        deprecatedFound.push(`${pkgKey}: ${deprecated}`)
+      }
+      const snap = snapshots[current]
+      expect(snap, `missing snapshot for ${current} in pnpm-lock.yaml`).toBeDefined()
+      const children = { ...(snap!.dependencies ?? {}), ...(snap!.optionalDependencies ?? {}) }
+      for (const [childName, childVer] of Object.entries(children)) {
+        const firstParen = childVer.indexOf('(')
+        const head = firstParen === -1 ? childVer : childVer.slice(0, firstParen)
+        const childKey = head.lastIndexOf('@') > 0 ? childVer : `${childName}@${childVer}`
+        if (!visited.has(childKey)) {
+          visited.add(childKey)
+          queue.push(childKey)
+        }
+      }
+    }
+
+    expect(deprecatedFound).toEqual([])
   })
 
   it('loads built lib/client.js into DSH __ModuleLoader__ and registers sidebar + main panel', async () => {
